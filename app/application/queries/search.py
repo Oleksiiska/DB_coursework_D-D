@@ -26,7 +26,7 @@ from app.application.dto import (
     dto_to_dict,
 )
 from app.domain.entities import Adventure, Encounter, Monster, SearchLogEntry
-from app.domain.errors import ValidationError
+from app.domain.errors import PartialRead, ValidationError
 from app.domain.ports import CacheStore, CrudRepository, MetricsSink, SearchIndex
 from app.domain.services import QueryNormalizer
 from app.domain.values import (
@@ -105,7 +105,8 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
                 result.cache_hit = True
             else:
                 result = await self._from_storage(query)
-                await self._to_cache(key, result)
+                if not result.unavailable:
+                    await self._to_cache(key, result)
         result.latency_ms = round((time.perf_counter() - started) * 1000)
         await self._record(query, result)
         return result
@@ -162,7 +163,16 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
         """
         text = self._normalizer.search_text(query.raw_text)
         hits = await self._index.search(text, query.filters, query.page, query.sort)
-        entities = await self._repository.get_many(list(hits.ids))
+        unavailable: list[str] = []
+        partitions: list[str] = []
+        try:
+            entities = await self._repository.get_many(list(hits.ids))
+        except PartialRead as partial:
+            # Розділ документного сховища недоступний (п. 4.4): видача з решти
+            # розділів, позначена неповною й без кешування
+            entities, unavailable, partitions = partial.found, partial.missing_keys, list(partial.partitions)
+            log.warning("%s «%s»: розділи %s недоступні — не показано %d із %d знайдених на сторінці",
+                        self.KIND.plural, query.raw_text, ", ".join(partitions), len(unavailable), len(hits.ids))
         items = [self._to_card(entity, list(hits.snippets.get(self._id_of(entity), ()))) for entity in entities]
         return SearchResultDTO(
             items=items,
@@ -171,6 +181,8 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
             page_size=query.page.size,
             normalized_query=self._normalizer.normalize(query.raw_text),
             tag_counts=dict(hits.tag_counts),
+            unavailable=len(unavailable),
+            unavailable_partitions=partitions,
         )
 
     async def _record(self, query: SearchQueryDTO, result: SearchResultDTO[TCard]) -> None:

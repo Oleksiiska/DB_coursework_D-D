@@ -78,7 +78,8 @@ def render_markdown(environment: dict, summary: list[dict], results: list[RunRes
         "",
         f"Замір {environment['finished_at']} (тривалість {environment['duration_min']:.1f} хв). "
         "Колекція з ключем { shard_key: 1, _id: 1 }, вторинними індексами колекції пригод і шляхом "
-        "запису MongoAdventureRepository: невпорядкований bulkWrite із заміною зі вставкою.",
+        "запису MongoAdventureRepository: невпорядкований bulkWrite умовних оновлень зі вставкою "
+        "(конвеєр $replaceWith з правилом версій).",
         "",
         "## Умови",
         "",

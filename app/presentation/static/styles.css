@@ -493,6 +493,39 @@ td.q { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space:
 .qstats { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-bottom: 10px; font-size: 15px; color: var(--muted); }
 .qstats b { color: #f2dfbe; font-weight: 500; }
 
+/* ------------------------------------------------------------ стан зон і неповна видача (п. 4.4) */
+.notice { margin: 0 0 12px; padding: 10px 14px; border-left: 3px solid var(--gold-lo); background: rgba(242, 195, 91, .06); font-size: 15px; color: #d8c6ae; }
+.notice.warn { border-color: var(--bad); background: rgba(255, 122, 100, .08); }
+.notice.ok { border-color: var(--moss); background: rgba(156, 207, 127, .07); }
+.notice b { color: #f2dfbe; font-weight: 500; }
+
+/* ------------------------------------------------------------ журнал подій (сервісне вікно) */
+.journal-filters { align-items: end; }
+.journal-filters label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
+.journal-filters .grow { flex: 1; min-width: 220px; }
+.journal-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.levels-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px 18px; margin: 14px 0 26px; }
+.levels-grid .lvl { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--seam); border-radius: 3px; }
+.levels-grid .lvl.set { border-color: var(--gold-lo); background: rgba(242, 195, 91, .05); }
+.levels-grid .lvl span { font-size: 15px; }
+.levels-grid .lvl small { display: block; color: var(--muted); font-size: 12.5px; }
+.levels-grid select.field { padding-top: 6px; padding-bottom: 6px; font-size: 15px; }
+.journal { display: grid; max-height: 64vh; overflow-y: auto; font: 14px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; border-top: 1px solid var(--seam); }
+.jrow { display: grid; grid-template-columns: 104px 78px minmax(110px, 190px) minmax(80px, 130px) 1fr; gap: 10px; padding: 5px 8px; border-bottom: 1px solid rgba(59, 40, 27, .7); align-items: start; }
+.jrow:hover { background: rgba(255, 106, 26, .04); }
+.jtime { color: var(--muted); font-variant-numeric: tabular-nums; }
+.jproc, .jlogger { color: #c9b69c; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jlevel { font-weight: 600; }
+.jmsg { color: var(--text); white-space: pre-wrap; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
+.jmsg.open { display: block; }
+.jmsg mark { background: rgba(242, 195, 91, .35); color: #fff6dd; }
+.lvl-DEBUG .jlevel { color: var(--muted); }
+.lvl-INFO .jlevel { color: var(--storm); }
+.lvl-WARNING .jlevel { color: var(--ember); }
+.lvl-WARNING { background: rgba(255, 179, 71, .04); }
+.lvl-ERROR .jlevel, .lvl-CRITICAL .jlevel { color: var(--bad); }
+.lvl-ERROR, .lvl-CRITICAL { background: rgba(255, 122, 100, .08); }
+
 /* ------------------------------------------------------------ атлас ніш (map-reduce по шардах) */
 .mr { display: grid; gap: 14px; }
 .mr-note { margin: 0; color: #d8c6ae; max-width: none; }
@@ -556,6 +589,8 @@ td.q { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space:
   .rate-read { justify-items: start; text-align: left; }
   .crawl { grid-template-columns: 1fr 1fr; }
   .shard { grid-template-columns: 1fr; gap: 4px; }
+  .jrow { grid-template-columns: 1fr 1fr; }
+  .jrow .jmsg { grid-column: 1 / -1; }
   .ranks li { grid-template-columns: 28px 1fr 60px; }
   .ranks li .bar { display: none; }
   .medians { grid-template-columns: 1fr; }

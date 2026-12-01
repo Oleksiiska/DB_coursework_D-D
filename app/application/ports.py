@@ -20,11 +20,18 @@ from app.application.dto import (
     CharacterCardDTO,
     IngestReport,
     LiveStatsDTO,
+    LogLevelSettingDTO,
+    LogLevelsDTO,
+    LogPageDTO,
+    LogQueryDTO,
+    LogTailDTO,
     MonsterCardDTO,
     NicheQueryDTO,
     NicheReportDTO,
     PlayStatisticsDTO,
     PlayStatisticsQueryDTO,
+    PurgeReportDTO,
+    PurgeRequestDTO,
     RateSettingDTO,
     RecommendationDTO,
     SearchQueryDTO,
@@ -145,6 +152,60 @@ class ConfigureRateUseCase(Protocol):
         ...
 
 
+# --------------------------------------------------------------------------
+# Обслуговування: журнал подій, розмір сховищ, видалення даних
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class SearchLogsUseCase(Protocol):
+    """Пошук у спільному журналі всіх процесів (сервісне вікно «Журнал», п. 4.10)."""
+
+    async def handle(self, query: LogQueryDTO) -> LogPageDTO:
+        ...
+
+
+@runtime_checkable
+class TailLogsUseCase(Protocol):
+    """Нові записи журналу для потоку SSE: від курсора, з тими самими умовами,
+    що й пошук; перший виклик без курсора лише ставить курсор на кінець журналу."""
+
+    async def handle(self, query: LogQueryDTO, cursor: str | None) -> LogTailDTO:
+        ...
+
+
+@runtime_checkable
+class GetLogLevelsUseCase(Protocol):
+    """Підсистеми, перевизначені рівні й процеси, що пишуть у журнал."""
+
+    async def handle(self) -> LogLevelsDTO:
+        ...
+
+
+@runtime_checkable
+class ConfigureLogLevelUseCase(Protocol):
+    """Зміна рівня журналу підсистеми на льоту — без перезапуску процесів."""
+
+    async def handle(self, setting: LogLevelSettingDTO) -> LogLevelsDTO:
+        ...
+
+
+@runtime_checkable
+class MonitorStorageUseCase(Protocol):
+    """Зріз розміру сховищ і диска для панелі й журналу (п. 4.8)."""
+
+    async def handle(self) -> dict:
+        ...
+
+
+@runtime_checkable
+class PurgeDocumentsUseCase(Protocol):
+    """Часткове або повне видалення даних з усіх сховищ (консольний засіб tools/purge)."""
+
+    async def handle(self, request: PurgeRequestDTO) -> PurgeReportDTO:
+        ...
+
+
 #: Відповідність груп запитів (таблиця 1.2) вхідним портам.
 #: Перевіряється тестом: кожна група має обслуговуватися хоча б одним портом.
 QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
@@ -163,16 +224,22 @@ QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
 
 
 __all__ = [
+    "ConfigureLogLevelUseCase",
     "ConfigureRateUseCase",
     "GetAdventureCardUseCase",
     "GetAuthorCardUseCase",
     "GetCharacterCardUseCase",
     "GetLiveStatsUseCase",
+    "GetLogLevelsUseCase",
     "GetMonsterCardUseCase",
     "GetNicheAnalyticsUseCase",
     "GetPlayStatisticsUseCase",
     "GetRecommendationsUseCase",
     "IngestDocumentUseCase",
+    "MonitorStorageUseCase",
+    "PurgeDocumentsUseCase",
     "QUERY_GROUP_COVERAGE",
+    "SearchLogsUseCase",
     "SearchUseCase",
+    "TailLogsUseCase",
 ]

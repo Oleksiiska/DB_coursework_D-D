@@ -16,6 +16,8 @@ from app.domain.values import (
     CatalogDimension,
     CatalogScope,
     DocumentKind,
+    LogRecord,
+    PurgeCriteria,
     MergedAggregate,
     QueuedBatch,
     ReadSnapshot,
@@ -71,6 +73,41 @@ class InMemoryRepository(Generic[T]):
         if spec is None or spec.is_empty():
             return len(self._items)
         return sum(1 for item in self._items.values() if item.matches(spec))  # type: ignore[attr-defined]
+
+    # --- порт DocumentEraser ---
+
+    def _matches(self, item: T, criteria: PurgeCriteria) -> bool:
+        provenance = getattr(item, "provenance", None)
+        if criteria.origins and (provenance is None or provenance.origin not in criteria.origins):
+            return False
+        if criteria.created_before is not None:
+            created = getattr(item, "created_at", None)
+            if created is None or created >= criteria.created_before:
+                return False
+        if criteria.zone_bounds is not None:
+            key = getattr(item, "shard_key", None) or ""
+            lower, upper = criteria.zone_bounds.lower, criteria.zone_bounds.upper
+            if (lower is not None and key < lower) or (upper is not None and key >= upper):
+                return False
+        return not criteria.tag or criteria.tag in getattr(item, "tags", ())
+
+    async def count_matching(self, criteria: PurgeCriteria) -> int:
+        return sum(1 for item in self._items.values() if self._matches(item, criteria))
+
+    async def key_batches(self, criteria: PurgeCriteria, batch_size: int,
+                          fields: Sequence[str] = ()) -> AsyncIterator[list[dict]]:
+        keys = sorted(k for k, item in self._items.items() if self._matches(item, criteria))
+        for start in range(0, len(keys), batch_size):
+            yield [{"_id": k, **{f: getattr(self._items[k], f, None) for f in fields}}
+                   for k in keys[start:start + batch_size]]
+
+    async def delete_keys(self, keys: Sequence[str]) -> int:
+        return sum(self._items.pop(k, None) is not None for k in keys)
+
+    async def delete_all(self) -> int:
+        count = len(self._items)
+        self._items.clear()
+        return count
 
 
 class InMemoryAdventureRepository(InMemoryRepository[Adventure]):
@@ -147,6 +184,7 @@ class FakeSearchIndex:
         self.queries: list[str] = []
         self.specs: list[SearchSpecification] = []
         self.indexed: list[dict] = []
+        self.deleted: list[str] = []
 
     async def search(self, text, spec, page, sort=SortOrder.RELEVANCE) -> SearchHits:
         self.queries.append(text)
@@ -159,6 +197,14 @@ class FakeSearchIndex:
 
     async def delete(self, document_id: str) -> bool:
         return True
+
+    async def delete_many(self, document_ids: Sequence[str]) -> int:
+        self.deleted.extend(document_ids)
+        return len(document_ids)
+
+    async def delete_all(self) -> int:
+        self.deleted.append("*")
+        return len(self.indexed)
 
 
 class FakeCacheStore:
@@ -184,6 +230,12 @@ class FakeCacheStore:
 
     async def push_capped(self, key: str, value: bytes, max_length: int) -> None:
         pass
+
+    async def delete_prefix(self, prefix: str) -> int:
+        keys = [k for k in self.store if k.startswith(prefix)]
+        for key in keys:
+            del self.store[key]
+        return len(keys)
 
     async def heartbeat(self, group: str, member: str, window_seconds: int) -> int:
         now = time.time()
@@ -217,6 +269,11 @@ class FakeMetricsSink:
     async def inc(self, counter: str, amount: int = 1) -> None:
         self.counters[counter] = self.counters.get(counter, 0) + amount
 
+    async def inc_many(self, counters: dict[str, int]) -> None:
+        for counter, amount in counters.items():
+            if amount:
+                await self.inc(counter, amount)
+
     async def observe_latency(self, operation: str, milliseconds: int) -> None:
         self.latencies.append((operation, milliseconds))
 
@@ -239,6 +296,8 @@ class FakeGraphRepository:
         self._similar = similar or []
         self._chain = chain or []
         self.merged: list[dict] = []
+        self.deleted: list[tuple[str, str]] = []
+        self.pruned: list[str] = []
 
     async def similar_adventures(self, adventure_id: str, limit: int = 10) -> list[str]:
         return self._similar[:limit]
@@ -261,15 +320,35 @@ class FakeGraphRepository:
         self.merged.extend(batch)
         return len(batch)
 
+    # --- порт GraphEraser ---
+
+    async def delete_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> int:
+        self.deleted.extend((kind.value, i) for i in ids)
+        return len(ids)
+
+    async def remove_participations(self, rows: Sequence[dict]) -> int:
+        self.deleted.extend(("participation", r.get("instance_label")) for r in rows)
+        return len(rows)
+
+    async def prune_co_authors(self, author_ids: Sequence[str]) -> int:
+        self.pruned.extend(author_ids)
+        return 0
+
+    async def delete_all(self) -> int:
+        self.deleted.append(("*", "*"))
+        return len(self.merged)
+
 
 class FakeQueue:
-    """Задовольняє обидва порти черги: `EventPublisher` і `EventConsumer`."""
+    """Задовольняє три порти черги: `EventPublisher`, `EventConsumer` і `DeferredQueue`."""
 
     def __init__(self) -> None:
         self.published: list[dict] = []
         self.batches: list[list[dict]] = []
         self.acknowledged: list[str] = []
         self.depth = 0
+        self.parked: dict[str, dict] = {}
+        self.released: list[str] = []
 
     async def publish(self, topic: str, batch: Sequence[dict]) -> None:
         self.published.extend(batch)
@@ -284,6 +363,30 @@ class FakeQueue:
 
     async def acknowledge(self, topic: str, batch_id: str) -> None:
         self.acknowledged.append(batch_id)
+
+    # --- порт DeferredQueue ---
+
+    async def defer(self, topic: str, documents: Sequence[dict], partitions: Sequence[str],
+                    attempt: int, delay_seconds: float, reason: str) -> None:
+        entry_id = f"d{len(self.parked) + len(self.released)}"
+        self.parked[entry_id] = {"id": entry_id, "documents": list(documents), "partitions": sorted(partitions),
+                                 "attempt": attempt, "due": time.time() + delay_seconds, "reason": reason}
+
+    async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
+        entries = sorted(self.parked.values(), key=lambda e: e["due"])[:limit]
+        return [{k: v for k, v in e.items() if k != "documents"} | {"documents_count": len(e["documents"])}
+                for e in entries]
+
+    async def release(self, topic: str, entry_id: str) -> bool:
+        entry = self.parked.pop(entry_id, None)
+        if entry is None:
+            return False
+        self.released.append(entry_id)
+        self.batches.append(entry["documents"])
+        return True
+
+    async def deferred_depth(self, topic: str) -> tuple[int, int]:
+        return len(self.parked), sum(len(e["documents"]) for e in self.parked.values())
 
 
 class FakeDataQualityLog:
@@ -327,3 +430,47 @@ def repository_registry() -> dict[DocumentKind, InMemoryRepository]:
     registry[DocumentKind.PARTICIPATION] = InMemoryRepository("encounter_id+instance_label")
     registry[DocumentKind.ADVENTURE] = InMemoryAdventureRepository()
     return registry
+
+
+class FakeLogJournal:
+    """Задовольняє порт `LogJournal`: записи в пам'яті, від старіших до новіших."""
+
+    def __init__(self, records: list[LogRecord] | None = None) -> None:
+        self.records: list[LogRecord] = list(records or [])
+        self.overrides: dict[str, str] = {}
+        self.forward_calls: list[str] = []
+
+    async def read_backward(self, before: str | None, count: int) -> list[LogRecord]:
+        older = [r for r in self.records if before is None or _sequence(r.record_id) < _sequence(before)]
+        return list(reversed(older))[:count]
+
+    async def read_forward(self, after: str, count: int, block_ms: int) -> list[LogRecord]:
+        self.forward_calls.append(after)
+        return [r for r in self.records if _sequence(r.record_id) > _sequence(after)][:count]
+
+    async def levels(self) -> dict[str, str]:
+        return dict(sorted(self.overrides.items()))
+
+    async def set_level(self, logger: str, level: str | None) -> None:
+        if level is None:
+            self.overrides.pop(logger, None)
+        else:
+            self.overrides[logger] = level
+
+    async def processes(self) -> list[dict]:
+        return [{"process": "api", "host": "h", "seconds_ago": 0.5, "alive": True, "applied": dict(self.overrides)}]
+
+
+def _sequence(record_id: str) -> tuple[int, int]:
+    millis, _, sequence = record_id.partition("-")
+    return int(millis), int(sequence or 0)
+
+
+class FakeStorageInspector:
+    """Задовольняє порт `StorageInspector`: наперед задані зрізи по черзі."""
+
+    def __init__(self, snapshots: list[dict]) -> None:
+        self._snapshots = list(snapshots)
+
+    async def snapshot(self) -> dict:
+        return self._snapshots.pop(0) if len(self._snapshots) > 1 else dict(self._snapshots[0])

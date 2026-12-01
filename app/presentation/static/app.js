@@ -156,19 +156,27 @@ function tomeHTML(a) {
 const emptyState = (title, text) => `<div class="slab empty-state"><h3>${esc(title)}</h3><p class="muted" style="margin:0 auto">${text}</p></div>`;
 const errorState = (error) => (error.status === 404
   ? emptyState("Такого запису немає", 'Можливо, посилання застаріло або в адресі помилка. Поверніться назад чи почніть <a href="#/">з каталогу пригод</a>.')
-  : emptyState("Не вдалося отримати дані", `Причина: ${esc(error.message)}. Спробуйте ще раз за хвилину; якщо помилка повторюється, перевірте, чи запущено процес api.`));
+  : error.status === 503
+    ? emptyState("Частина сховища тимчасово недоступна", `Запис лежить на шарді, який зараз не відповідає. Дані не втрачено: щойно шард повернеться, картка відкриється. <span class="muted small">${esc(error.message)}</span>`)
+    : emptyState("Не вдалося отримати дані", `Причина: ${esc(error.message)}. Спробуйте ще раз за хвилину; якщо помилка повторюється, перевірте, чи запущено процес api.`));
+// Видача без документів недоступної зони шарда (п. 4.4): решта показується, а не помилка на всю сторінку
+const partialNotice = (result) => (result.unavailable
+  ? `<div class="notice warn">Не показано ${fmt(result.unavailable)} зі знайденого на цій сторінці: ${esc((result.unavailable_partitions || []).map((p) => partitionLabel(p, true)).join(", "))} тимчасово недоступна. Видача стане повною, щойно шард повернеться.</div>`
+  : "");
 const loading = '<div class="muted small">Завантаження…</div>';
 const backButton = '<button class="back" type="button" data-back><svg aria-hidden="true"><use href="#i-back"/></svg>Назад</button>';
 
 // ---------------------------------------------------------------- маршрутизація
 // Адреси розділів — у частині після «#», тож працюють кнопки «назад» і закладки:
 // #/?q=…&level=… — пошук пригод, #/adventure/<id>, #/bestiary?…, #/monster/<id>,
-// #/chronicles?…, #/character/<id>, #/author/<id>, #/halls, #/atlas?…, #/forge
+// #/chronicles?…, #/character/<id>, #/author/<id>, #/halls, #/atlas?…, #/forge, #/journal?…
 const SECTION_OF = { "": "adventures", adventure: "adventures", author: "adventures", bestiary: "bestiary", monster: "bestiary",
-  chronicles: "chronicles", character: "chronicles", halls: "halls", atlas: "atlas", forge: "forge" };
+  chronicles: "chronicles", character: "chronicles", halls: "halls", atlas: "atlas", forge: "forge", journal: "forge" };
 const VIEWS = {};
 let current = { section: null, path: null };
 let lastPointer = null;
+// Сторінка, що тримає з'єднання (потік журналу), закриває його, коли з неї йдуть
+let leaveView = null;
 
 function parseHash() {
   const raw = location.hash.replace(/^#/, "") || "/";
@@ -193,6 +201,10 @@ async function route() {
   const origin = lastPointer;
   lastPointer = null;
   const render = () => {
+    if (leaveView) {
+      leaveView();
+      leaveView = null;
+    }
     main.innerHTML = view.html(target);
     if (!samePage) window.scrollTo(0, 0);
     document.title = `${view.title(target)} — D&D Adventures`;
@@ -382,6 +394,7 @@ async function runAdventureSearch(params) {
           `<option value="${v}"${(params.get("sort") || "") === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>
       </div>
       <div class="inscription"><span>час відповіді <b>${fmt(result.latency_ms)} мс</b></span><span>з кешу: <b>${result.cache_hit ? "так" : "ні"}</b></span>${result.normalized_query ? `<span>нормальна форма запиту: <b>${esc(result.normalized_query)}</b></span>` : ""}</div>
+      ${partialNotice(result)}
       ${tagChips ? `<div class="chips facets" id="facets">${tagChips}</div>` : ""}
       ${result.items.length ? `<div class="grid">${result.items.map(tomeHTML).join("")}</div>`
         : emptyState("Таких пригод поки немає", "Приберіть частину умов у реченні вгорі або спробуйте інші слова англійською: каталог і довідник англомовні.")}
@@ -620,6 +633,7 @@ async function runMonsterSearch(params) {
     const pages = Math.max(1, Math.ceil(result.total / result.page_size));
     box.innerHTML = `<div class="results-bar"><h2>${result.total ? `Знайдено ${fmt(result.total)} ${plural(result.total, "істоту", "істоти", "істот")}` : "Нічого не знайдено"}</h2></div>
       <div class="inscription"><span>час відповіді <b>${fmt(result.latency_ms)} мс</b></span><span>з кешу: <b>${result.cache_hit ? "так" : "ні"}</b></span></div>
+      ${partialNotice(result)}
       ${result.items.length ? `<div class="beasts">${result.items.map((m) => beastHTML(m, (m.snippets || [])[0] ? `<span class="snippet small">${snippetHTML(m.snippets[0])}</span>` : "")).join("")}</div>`
         : emptyState("Такої істоти не знайшлося", "Спробуйте інше слово англійською або розширте діапазон рівня небезпеки.")}
       ${result.total > result.page_size ? `<div class="pager"><button class="ghost" data-page="${page - 1}"${page <= 1 ? " disabled" : ""}>Попередня</button>
@@ -781,6 +795,7 @@ async function runEncounterSearch(params) {
     const pages = Math.max(1, Math.ceil(result.total / result.page_size));
     box.innerHTML = `<div class="results-bar"><h2>${result.total ? `Знайдено ${fmt(result.total)} ${plural(result.total, "бій", "бої", "боїв")}` : "Нічого не знайдено"}</h2></div>
       <div class="inscription"><span>час відповіді <b>${fmt(result.latency_ms)} мс</b></span><span>з кешу: <b>${result.cache_hit ? "так" : "ні"}</b></span></div>
+      ${partialNotice(result)}
       ${result.items.length ? `<div class="scrolls">${result.items.map(encounterHTML).join("")}</div>`
         : emptyState("Таких боїв не знайшлося", "Репліки ведучих англомовні: спробуйте інші слова, наприклад «ambush» чи «dragon».")}
       ${result.total > result.page_size ? `<div class="pager"><button class="ghost" data-page="${page - 1}"${page <= 1 ? " disabled" : ""}>Попередня</button>
@@ -1084,14 +1099,19 @@ const RATE_MIN = 10;
 const RATE_MAX = 5000;
 const sliderToRate = (v) => Math.round(RATE_MIN * Math.pow(RATE_MAX / RATE_MIN, v / 1000));
 const rateToSlider = (r) => Math.round((1000 * Math.log(Math.max(RATE_MIN, r) / RATE_MIN)) / Math.log(RATE_MAX / RATE_MIN));
-const live = { last: null, at: 0, editing: false, dbSamples: [], series: { labels: [], target: [], generated: [], saved: [], db: [] }, chart: null, lava: null };
+const live = { last: null, at: 0, editing: false, dbSamples: [], series: { labels: [], target: [], generated: [], saved: [], db: [] }, chart: null, lava: null,
+  pipe: { labels: [], prepare: [], mongo: [], es: [], neo4j: [] }, pipeChart: null };
+// Етапи пакета запису (п. 4.8): порядок і кольори сталі; палітру перевірено на
+// розрізнення за порушень кольорового зору й контраст із тлом панелі
+const PIPE_STAGES = [["mongo", "MongoDB", "#ef6a2e"], ["es", "Elasticsearch", "#6f9cf2"], ["neo4j", "Neo4j", "#5fb35a"], ["prepare", "підготовка", "#b37ee8"]];
 const DB_WINDOW_SECONDS = 5;
 
 VIEWS.forge = {
   title: () => "Кузня даних",
   html: () => `
     <div class="forge-head"><div><h1 class="gilded">Кузня даних</h1>
-      <p class="lead">Моніторинг збору й запису в реальному часі: потік стану оновлюється щосекунди.</p></div></div>
+      <p class="lead">Моніторинг збору й запису в реальному часі: потік стану оновлюється щосекунди.</p></div>
+      <a class="ghost" href="#/journal">Сервісне вікно: журнал подій</a></div>
     <section class="slab">
       <h2>Цільова швидкість генерації</h2>
       <div class="forge-rate">
@@ -1124,10 +1144,23 @@ VIEWS.forge = {
           <span><i style="border-color:#ff6a1a"></i>збережено</span><span><i style="border-color:#9ccf7f;border-top-style:dotted"></i>приріст у MongoDB</span></div>
         <div class="chartbox"><canvas id="load-chart" aria-label="Графік навантаження, документів за секунду"></canvas></div></section>
       <section class="slab"><h2>MongoDB: пригоди на шардах</h2>
+        <div id="zones-health"></div>
         <div id="shards"><div class="muted small">Даних ще немає.</div></div>
         <div class="dbline">Усього в колекції: <b id="db-total">0</b><br>Приріст за даними БД: <b id="db-rate">0 док/с</b><br>
           Відхилення шардів від середнього: <b id="db-dev">—</b><br><span class="muted small">Підрахунок $collStats, кешується на 1 с.</span></div></section>
     </div>
+    <section class="slab section"><h2>Пакет запису: де минає час</h2>
+      <p class="muted small">Середнє на пакет за останні 5 с. Три сховища пишуться паралельно, тож запис пакета триває стільки, скільки найповільніше з них.</p>
+      <div class="tablets">
+        <div class="tablet"><div class="l">Пакетів за секунду</div><div class="v" id="p-rate">—</div><div class="s" id="p-docs">— док. у пакеті</div></div>
+        <div class="tablet key"><div class="l">Пакет загалом</div><div class="v" id="p-total">—</div><div class="s" id="p-split">підготовка — · запис — · решта —</div></div>
+        <div class="tablet"><div class="l">Повтори транзакцій графа</div><div class="v" id="p-retries">0</div><div class="s" id="p-retries-s">з них через взаємоблокування 0</div></div>
+        <div class="tablet"><div class="l">Відкладено до відновлення зони</div><div class="v" id="p-deferred">0</div><div class="s" id="p-deferred-s">частин пакетів 0</div></div>
+      </div>
+      <div class="legend" id="pipe-legend"></div>
+      <div class="chartbox"><canvas id="pipe-chart" aria-label="Тривалість запису пакета в кожне сховище, мілісекунд"></canvas></div></section>
+    <section class="slab section"><h2>Розмір сховищ</h2>
+      <div id="storage"><div class="muted small">Перший зріз з'явиться протягом 30 с після старту API.</div></div></section>
     <div class="cols section">
       <section class="slab"><h2>Краулер itch.io</h2>
         <div class="crawl">
@@ -1165,8 +1198,72 @@ VIEWS.forge = {
     input.addEventListener("keydown", (e) => e.key === "Enter" && applyRate(false));
     api("/api/rate").then((r) => showRate(r.documents_per_second)).catch(() => {});
     initChart();
+    initPipeChart();
     if (live.last) renderForge(live.last);
   },
+};
+
+function initPipeChart() {
+  if (!window.Chart || !$("pipe-chart")) return;
+  live.pipeChart?.destroy();
+  live.pipeChart = new window.Chart($("pipe-chart"), {
+    type: "line",
+    data: { labels: live.pipe.labels, datasets: PIPE_STAGES.map(([key, label, color]) => ({ label, data: live.pipe[key], borderColor: color,
+      backgroundColor: color, borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.3, spanGaps: false })) },
+    options: {
+      locale: "uk-UA", animation: false, responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${c.parsed.y == null ? "—" : `${fmt(c.parsed.y)} мс`}` } } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 5, color: "#a8917c", font: { family: "Alegreya Sans" } }, grid: { display: false }, border: { color: "#3b281b" } },
+        y: { beginAtZero: true, title: { display: true, text: "мс на пакет", color: "#a8917c" }, ticks: { color: "#a8917c", font: { family: "Alegreya Sans" } },
+          grid: { color: "rgba(59,40,27,.6)" }, border: { color: "#3b281b" } },
+      },
+    },
+  });
+  syncPipeChart();
+}
+
+function syncPipeChart() {
+  if (!live.pipeChart) return;
+  live.pipeChart.data.labels = live.pipe.labels;
+  PIPE_STAGES.forEach(([key], i) => (live.pipeChart.data.datasets[i].data = live.pipe[key]));
+  live.pipeChart.update("none");
+}
+
+const bytes = (n) => (n == null ? "—" : n >= 2 ** 30 ? `${fmt1(n / 2 ** 30)} ГіБ` : n >= 2 ** 20 ? `${fmt(n / 2 ** 20)} МіБ` : `${fmt(n / 1024)} КіБ`);
+const growth = (n, unit) => (n == null ? "" : ` <span class="muted small">(${n >= 0 ? "+" : "−"}${unit(Math.abs(n))}/хв)</span>`);
+
+function storageHTML(st) {
+  if (!st) return '<div class="muted small">Перший зріз з\'явиться протягом 30 с після старту API.</div>';
+  const g = st.growth_per_minute || {};
+  const part = (title, section, body) => `<div class="tablet"><div class="l">${title}</div>${section && section.error
+    ? `<div class="s warn">недоступно: ${esc(section.error)}</div>` : body}</div>`;
+  const m = st.mongo || {};
+  const shards = Object.entries(m.shards || {}).map(([name, v]) => `${esc(name)} ${bytes(v.storage_size)}`).join(" · ");
+  return `<div class="tablets">
+      ${part("MongoDB", m, `<div class="v">${bytes(m.data_size)}</div><div class="s">даних${growth(g.mongo_data_size, bytes)}; на диску ${bytes(m.storage_size)}, індекси ${bytes(m.index_size)}</div>
+        <div class="s">${fmt(m.objects)} документів${growth(g.mongo_objects, fmt)}</div>${shards ? `<div class="s">${shards}</div>` : ""}`)}
+      ${part("Elasticsearch", st.es, `<div class="v">${bytes((st.es || {}).size)}</div><div class="s">${fmt((st.es || {}).docs)} документів${growth(g.es_docs, fmt)}</div>
+        <div class="s">сегментів ${fmt((st.es || {}).segments)}</div>`)}
+      ${part("Neo4j", st.neo4j, `<div class="v">${fmt((st.neo4j || {}).nodes)}</div><div class="s">вузлів${growth(g.neo4j_nodes, fmt)}, ребер ${fmt((st.neo4j || {}).relationships)}</div>`)}
+      ${part("Redis", st.redis, `<div class="v">${bytes((st.redis || {}).used_memory)}</div><div class="s">з ${bytes((st.redis || {}).maxmemory)}: черга, кеш, журнал</div>`)}
+      ${part("Диск Docker", st.disk, `<div class="v">${bytes((st.disk || {}).free)}</div><div class="s">вільно з ${bytes((st.disk || {}).total)}${growth(g.disk_used, bytes)}</div>`)}
+    </div><p class="muted small">Зріз о ${esc(new Date(st.taken_at).toLocaleTimeString("uk-UA"))}; оновлюється раз на 30 с.</p>`;
+}
+
+function zonesHTML(s) {
+  const states = Object.entries(s.partitions || {});
+  const lines = states.map(([p, st]) => st.state === "down"
+    ? `<div class="notice warn"><b>${esc(partitionLabel(p))} недоступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}: її документи відкладаються й будуть записані, щойно шард повернеться; запис у решту зон триває. <span class="muted small">${esc(st.error || "")}</span></div>`
+    : `<div class="notice ok"><b>${esc(partitionLabel(p))} знову доступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}.</div>`);
+  if (s.deferred_batches) lines.push(`<div class="notice">Відкладено ${fmt(s.deferred_documents)} документів (${fmt(s.deferred_batches)} частин пакетів) — чекають відновлення зони.</div>`);
+  if (s.shards_stale) lines.push('<div class="muted small">Кількість на шардах — з останнього вдалого підрахунку: зараз підрахунок недоступний.</div>');
+  return lines.join("");
+}
+
+const partitionLabel = (p, inline = false) => {
+  const label = p === "primary" ? "Первинний шард (нешардовані колекції)" : `Зона ${p.replace("zone", "")}`;
+  return inline ? label[0].toLowerCase() + label.slice(1) : label;
 };
 
 function showRate(rate) {
@@ -1245,6 +1342,10 @@ function onStats(s) {
   series.saved.push(r["ingest.saved.adventure"] || 0);
   series.db.push(s.dbRate);
   if (series.labels.length > 60) Object.values(series).forEach((list) => list.shift());
+  const p = s.pipeline || {};
+  live.pipe.labels.push(new Date(s.generated_at).toLocaleTimeString("uk-UA"));
+  PIPE_STAGES.forEach(([key]) => live.pipe[key].push(p.batches_per_second ? p[key] : null));
+  if (live.pipe.labels.length > 60) Object.values(live.pipe).forEach((list) => list.shift());
   const indicator = $("live");
   indicator.classList.remove("off", "beat");
   void indicator.offsetWidth;
@@ -1296,6 +1397,23 @@ function renderForge(s) {
   const deviation = names.length > 1 && mean > 0 ? Math.max(...names.map((n) => Math.abs(s.shards[n] - mean) / mean)) : null;
   $("db-dev").textContent = deviation == null ? "—" : `±${fmt1(deviation * 100)} %`;
   syncChart();
+  $("zones-health").innerHTML = zonesHTML(s);
+
+  const p = s.pipeline || {};
+  const ms = (v) => (v == null ? "—" : `${fmt(v)} мс`);
+  $("p-rate").textContent = fmt1(p.batches_per_second || 0);
+  $("p-docs").textContent = `${fmt(p.documents_per_batch)} док. у пакеті`;
+  $("p-total").textContent = ms(p.total);
+  $("p-split").textContent = `підготовка ${ms(p.prepare)} · запис ${ms(p.write)} · решта ${ms(p.other)}`;
+  $("p-retries").textContent = fmt((c["graph.retries.deadlock"] || 0) + (c["graph.retries.transient"] || 0));
+  $("p-retries-s").textContent = `з них через взаємоблокування ${fmt(c["graph.retries.deadlock"] || 0)}`;
+  $("p-deferred").textContent = fmt(s.deferred_documents || 0);
+  $("p-deferred-s").textContent = `частин пакетів ${fmt(s.deferred_batches || 0)}; документів відкладено всього ${fmt(sumBy(c, "ingest.deferred."))}`;
+  $("p-deferred-s").className = s.deferred_batches ? "s warn" : "s";
+  $("pipe-legend").innerHTML = PIPE_STAGES.map(([key, label, color]) =>
+    `<span><i style="border-color:${color}"></i>${label} <b>${ms(p[key])}</b></span>`).join("");
+  syncPipeChart();
+  $("storage").innerHTML = storageHTML(s.storage);
 
   $("q-hit").textContent = pct(s.cache_hit_ratio);
   $("q-p50").textContent = s.latency_p50_ms == null ? "—" : `${fmt(s.latency_p50_ms)} мс`;
@@ -1308,6 +1426,202 @@ function renderForge(s) {
     || '<tr><td colspan="7" class="muted">Запитів ще не було.</td></tr>';
   $("fill").innerHTML = Object.entries(s.fill || {}).map(([field, v]) =>
     `<tr><td>${esc(FILL_LABELS[field] || field)}</td><td class="num">${pct(v.collected)}</td><td class="num">${pct(v.generated)}</td></tr>`).join("");
+}
+
+// ================================================================ ЖУРНАЛ (сервісне вікно)
+// Записи журналів усіх процесів зі спільного потоку Redis (п. 4.10): наживо через
+// /api/logs/stream і пошуком в історії через /api/logs; рівні підсистем змінюються
+// на льоту через /api/logs/level — процеси застосовують їх протягом 2 с
+const LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"];
+const LEVEL_LABELS = { DEBUG: "налагодження", INFO: "інформація", WARNING: "попередження", ERROR: "помилка", CRITICAL: "критична" };
+const SUBSYSTEM_LABELS = { root: "усі підсистеми", api: "API", search: "пошук", analytics: "аналітика ніш", ingest: "запис", generator: "генератор",
+  crawler: "краулер", "csv-loader": "завантаження CSV", "storage-check": "перевірка сховища", launcher: "запуск процесів", purge: "видалення даних",
+  db: "сховища (усі)", "db.mongo": "MongoDB", "db.es": "Elasticsearch", "db.neo4j": "Neo4j", "db.redis": "Redis" };
+const JOURNAL_FILTERS = ["level", "logger", "process", "q"];
+const JOURNAL_MAX_ROWS = 1000;
+const journal = { source: null, paused: false, rows: 0, counts: { ERROR: 0, WARNING: 0 }, nextBefore: null, params: null };
+
+VIEWS.journal = {
+  title: () => "Журнал подій",
+  html: (t) => {
+    const v = (name) => esc(t.params.get(name) || "");
+    const level = t.params.get("level") || "INFO";
+    return `
+    <div class="forge-head"><div><h1 class="gilded">Журнал подій</h1>
+      <p class="lead">Записи всіх процесів — API, генератора, краулера, завантаження CSV і процесів запису — у реальному часі.
+        Рівень кожної підсистеми можна змінити тут же, без перезапуску контейнерів.</p></div>
+      <a class="ghost" href="#/forge">До моніторингу</a></div>
+    <section class="slab">
+      <form class="controls journal-filters" id="journal-form">
+        <label>Від рівня<select class="field" name="level">${LOG_LEVELS.map((l) => `<option value="${l}"${l === level ? " selected" : ""}>${LEVEL_LABELS[l]}</option>`).join("")}</select></label>
+        <label>Підсистема<select class="field" name="logger"><option value="">усі</option>${Object.entries(SUBSYSTEM_LABELS).filter(([k]) => k !== "root")
+          .map(([k, label]) => `<option value="${k}"${t.params.get("logger") === k ? " selected" : ""}>${label} (${k})</option>`).join("")}</select></label>
+        <label>Процес<input class="field" name="process" list="journal-processes" value="${v("process")}" placeholder="будь-який"></label>
+        <label class="grow">Текст<input class="field" name="q" value="${v("q")}" placeholder="наприклад: zone2, недоступ, 503"></label>
+        <div class="journal-actions"><button class="rune" type="submit">Знайти в історії</button>
+          <button class="ghost" type="button" id="journal-live">Пауза</button>
+          <button class="ghost" type="button" id="journal-clear">Очистити вікно</button></div>
+        <datalist id="journal-processes"></datalist>
+      </form>
+      <div class="qstats"><span id="journal-state">потік: підключення…</span><span>у вікні <b id="journal-rows">0</b></span>
+        <span>помилок <b id="journal-errors">0</b></span><span>попереджень <b id="journal-warnings">0</b></span></div>
+      <div class="journal" id="journal-list" aria-live="off"></div>
+      <div class="pager" id="journal-more" hidden><button class="ghost" type="button">Показати старіші</button></div>
+    </section>
+    <section class="slab section"><h2>Рівні журналів</h2>
+      <p class="muted small">Перевизначений рівень діє на всі екземпляри процесів протягом 2 с; «з конфігурації» повертає рівень із config/logging.yaml.
+        «Усі підсистеми» змінює кореневий журнал разом із журналами застосунку; рівень окремої підсистеми має перевагу.</p>
+      <div class="levels-grid" id="journal-levels"></div>
+      <h3>Процеси, що пишуть у журнал</h3>
+      <div class="table-scroll"><table><thead><tr><th>Процес</th><th>Стан</th><th>Застосовані рівні</th></tr></thead><tbody id="journal-processes-table"></tbody></table></div>
+      <span class="error" id="journal-level-error" role="alert"></span>
+    </section>`;
+  },
+  after(main, t) {
+    journal.params = new URLSearchParams();
+    JOURNAL_FILTERS.forEach((name) => t.params.get(name) && journal.params.set(name, t.params.get(name)));
+    if (!journal.params.get("level")) journal.params.set("level", "INFO");
+    journal.paused = false;
+    journal.rows = 0;
+    journal.counts = { ERROR: 0, WARNING: 0 };
+    $("journal-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const next = new URLSearchParams();
+      new FormData(e.target).forEach((value, key) => value && next.set(key, value));
+      go(`#/journal?${next}`);
+    });
+    $("journal-live").addEventListener("click", () => {
+      journal.paused = !journal.paused;
+      $("journal-live").textContent = journal.paused ? "Наживо" : "Пауза";
+      journal.paused ? closeJournalStream("потік: пауза") : openJournalStream();
+    });
+    $("journal-clear").addEventListener("click", () => {
+      $("journal-list").innerHTML = "";
+      journal.rows = 0;
+      journal.counts = { ERROR: 0, WARNING: 0 };
+      journalCounters();
+    });
+    $("journal-more").querySelector("button").addEventListener("click", () => loadJournalHistory(journal.nextBefore));
+    $("journal-list").addEventListener("click", (e) => e.target.closest(".jmsg")?.classList.toggle("open"));
+    $("journal-levels").addEventListener("change", (e) => {
+      const select = e.target.closest("select[data-logger]");
+      if (select) setLogLevel(select.dataset.logger, select.value || null);
+    });
+    loadJournalHistory(null);
+    loadLogLevels();
+    openJournalStream();
+    const timer = setInterval(loadLogLevels, 5000);
+    leaveView = () => {
+      clearInterval(timer);
+      closeJournalStream();
+    };
+  },
+};
+
+function journalRow(r) {
+  const q = journal.params.get("q");
+  let message = esc(r.message);
+  if (q) {
+    const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[&<>"']/g, (c) => esc(c)), "gi");
+    message = message.replace(pattern, (m) => `<mark>${m}</mark>`);
+  }
+  const time = new Date(r.time);
+  const stamp = `${time.toLocaleTimeString("uk-UA")}.${String(time.getMilliseconds()).padStart(3, "0")}`;
+  return `<div class="jrow lvl-${esc(r.level)}"><span class="jtime" title="${esc(time.toLocaleString("uk-UA"))}">${stamp}</span>
+    <span class="jlevel">${esc(r.level)}</span><span class="jproc">${esc(r.process)}</span><span class="jlogger">${esc(r.logger)}</span>
+    <span class="jmsg">${message}</span></div>`;
+}
+
+function countJournal(records) {
+  records.forEach((r) => {
+    if (r.level === "ERROR" || r.level === "CRITICAL") journal.counts.ERROR += 1;
+    else if (r.level === "WARNING") journal.counts.WARNING += 1;
+  });
+  journal.rows += records.length;
+}
+
+function journalCounters() {
+  $("journal-rows").textContent = fmt(Math.min(journal.rows, JOURNAL_MAX_ROWS));
+  $("journal-errors").textContent = fmt(journal.counts.ERROR);
+  $("journal-warnings").textContent = fmt(journal.counts.WARNING);
+}
+
+function trimJournal() {
+  const list = $("journal-list");
+  while (list.childElementCount > JOURNAL_MAX_ROWS) list.lastElementChild.remove();
+}
+
+async function loadJournalHistory(before) {
+  const params = new URLSearchParams(journal.params);
+  params.set("limit", "200");
+  if (before) params.set("before", before);
+  try {
+    const page = await api(`/api/logs?${params}`);
+    if (!$("journal-list")) return;
+    $("journal-list").insertAdjacentHTML("beforeend", page.items.map(journalRow).join("")
+      || (before ? "" : '<div class="muted small">Записів за цими умовами немає.</div>'));
+    countJournal(page.items);
+    trimJournal();
+    journalCounters();
+    journal.nextBefore = page.next_before;
+    $("journal-more").hidden = !page.next_before;
+  } catch (error) {
+    $("journal-list").innerHTML = errorState(error);
+  }
+}
+
+function openJournalStream() {
+  closeJournalStream();
+  const state = $("journal-state");
+  journal.source = new EventSource(`/api/logs/stream?${journal.params}`);
+  journal.source.onopen = () => (state.textContent = "потік: наживо");
+  journal.source.onmessage = (event) => {
+    const records = JSON.parse(event.data);
+    const list = $("journal-list");
+    if (!list || !records.length) return;
+    list.querySelector(".muted.small")?.remove();
+    list.insertAdjacentHTML("afterbegin", records.slice().reverse().map(journalRow).join(""));
+    countJournal(records);
+    trimJournal();
+    journalCounters();
+  };
+  journal.source.addEventListener("error", (event) => {
+    state.textContent = event.data ? `потік: ${JSON.parse(event.data).detail}` : "потік: перепідключення…";
+  });
+}
+
+function closeJournalStream(label) {
+  journal.source?.close();
+  journal.source = null;
+  if (label && $("journal-state")) $("journal-state").textContent = label;
+}
+
+async function loadLogLevels() {
+  try {
+    const data = await api("/api/logs/levels");
+    if (!$("journal-levels")) return;
+    $("journal-levels").innerHTML = data.subsystems.map((name) => `<label class="lvl${data.overrides[name] ? " set" : ""}">
+      <span>${esc(SUBSYSTEM_LABELS[name] || name)} <small>${esc(name)}</small></span>
+      <select class="field" data-logger="${esc(name)}"><option value="">з конфігурації</option>${LOG_LEVELS.map((l) =>
+        `<option value="${l}"${data.overrides[name] === l ? " selected" : ""}>${l}</option>`).join("")}</select></label>`).join("");
+    $("journal-processes-table").innerHTML = data.processes.map((p) => `<tr><td>${esc(p.process)}<br><span class="muted small">${esc(p.host || "")}</span></td>
+      <td>${p.alive ? '<span class="badge ok">працює</span>' : `<span class="badge empty">${fmt(p.seconds_ago)} с без сигналу</span>`}</td>
+      <td class="small">${Object.entries(p.applied || {}).map(([k, l]) => `${esc(k)}: ${esc(l)}`).join(", ") || '<span class="muted">з конфігурації</span>'}</td></tr>`).join("")
+      || '<tr><td colspan="3" class="muted">Жоден процес ще не пише в спільний журнал (LOG_STREAM_URL).</td></tr>';
+    $("journal-processes").innerHTML = data.processes.map((p) => `<option value="${esc(p.process)}">`).join("");
+  } catch (error) {
+    if ($("journal-level-error")) $("journal-level-error").textContent = `Рівні не отримано: ${error.message}`;
+  }
+}
+
+async function setLogLevel(logger, level) {
+  $("journal-level-error").textContent = "";
+  try {
+    await api("/api/logs/level", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ logger, level }) });
+    await loadLogLevels();
+  } catch (error) {
+    $("journal-level-error").textContent = `Рівень не змінено: ${error.message}`;
+  }
 }
 
 function connectStream() {

@@ -341,6 +341,9 @@ class QueuedBatch:
 
     batch_id: str
     documents: list[dict] = field(default_factory=list)
+    #: Номер спроби: 0 — пакет від джерела, 1 і далі — відкладена частина,
+    #: повернута в чергу після відновлення розділу сховища (п. 4.4)
+    attempt: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,12 +615,137 @@ class MergedAggregate:
 
 @dataclass(slots=True)
 class Provenance:
-    """Походження документа та перелік похідних полів."""
+    """Походження документа, перелік похідних полів і версія.
+
+    Версія — час, коли джерело передало документ у чергу, у мікросекундах
+    від початку епохи (його ставить спільний крок публікації, п. 4.8).
+    Повторна доставка того самого пакета версію не змінює, тож запис
+    старішої версії поверх новішої сховища пропускають (п. 4.4). Нуль —
+    версія невідома: документ, опублікований до появи версій.
+    """
 
     origin: SourceOrigin
     derived_fields: list[str] = field(default_factory=list)
+    version: int = 0
 
     def mark_derived(self, field_name: str) -> None:
         """Позначає поле як отримане обчисленням або розбором тексту."""
         if field_name not in self.derived_fields:
             self.derived_fields.append(field_name)
+
+
+# --------------------------------------------------------------------------
+# Розділи документного сховища й відкладений запис (п. 4.4)
+# --------------------------------------------------------------------------
+
+#: Розділ нешардованих колекцій — первинний шард бази
+PRIMARY_PARTITION = "primary"
+
+
+def zone_partition(zone_index: int) -> str:
+    """Назва розділу зони: «zone1» для зони з індексом 0 — як у docker/mongo-init.js."""
+    return f"zone{zone_index + 1}"
+
+
+# --------------------------------------------------------------------------
+# Журнал подій процесів (п. 4.10)
+# --------------------------------------------------------------------------
+
+#: Рівні журналу від найдокладнішого; CRITICAL показується разом з ERROR
+LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR")
+_LOG_RANK = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
+
+
+def log_level_rank(level: str) -> int:
+    """Числовий рівень за назвою; невідома назва — як INFO."""
+    return _LOG_RANK.get(str(level).upper(), 20)
+
+
+@dataclass(frozen=True, slots=True)
+class LogRecord:
+    """Запис журналу будь-якого процесу: ідентифікатор у спільному потоці,
+    час, рівень, підсистема (ім'я журналу), процес і текст."""
+
+    record_id: str
+    time: datetime
+    level: str
+    logger: str
+    process: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class LogFilter:
+    """Умови відбору записів журналу: мінімальний рівень, підсистема разом
+    із дочірніми (db охоплює db.mongo), процес і підрядок без урахування регістру."""
+
+    min_level: str = "DEBUG"
+    logger: str | None = None
+    process: str | None = None
+    text: str | None = None
+
+    def __post_init__(self) -> None:
+        if str(self.min_level).upper() not in LOG_LEVELS:
+            raise ValueError(f"min_level: невідомий рівень {self.min_level!r}")
+
+    def matches(self, record: LogRecord) -> bool:
+        if log_level_rank(record.level) < log_level_rank(self.min_level):
+            return False
+        if self.logger and not (record.logger == self.logger or record.logger.startswith(self.logger + ".")):
+            return False
+        if self.process and not record.process.startswith(self.process):
+            return False
+        if self.text:
+            needle = self.text.casefold()
+            return needle in record.message.casefold() or needle in record.logger.casefold()
+        return True
+
+
+# --------------------------------------------------------------------------
+# Видалення даних з консолі
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeCriteria:
+    """Що видалити. Порожні умови для вибраних видів — усі документи цих
+    видів; дата, зона й тег стосуються лише пригод (лише вони мають час
+    додавання, ключ розподілу й теги). `everything` — усі види в усіх сховищах.
+    """
+
+    kinds: tuple[DocumentKind, ...] = ()
+    origins: tuple[SourceOrigin, ...] = ()
+    created_before: datetime | None = None
+    #: Номер зони з командного рядка (1 — перша) і її межі shard_key,
+    #: які підставляє сценарій видалення за доменною службою ключа розподілу
+    zone: int | None = None
+    zone_bounds: ZoneBounds | None = None
+    tag: str | None = None
+    everything: bool = False
+
+    def validate(self, zone_count: int) -> list[str]:
+        reasons: list[str] = []
+        if self.everything and (self.kinds or self.origins or self.created_before or self.zone is not None or self.tag):
+            reasons.append("--all не поєднується з іншими умовами")
+        if not self.everything and not self.kinds:
+            reasons.append("вкажіть --all або хоча б один --kind")
+        only_adventures = self.created_before is not None or self.zone is not None or self.tag
+        if only_adventures and tuple(self.kinds) != (DocumentKind.ADVENTURE,):
+            reasons.append("--older-than, --zone і --tag застосовні лише до --kind adventure")
+        if self.zone is not None and not 1 <= self.zone <= zone_count:
+            reasons.append(f"--zone: зона від 1 до {zone_count}")
+        return reasons
+
+    def describe(self) -> str:
+        if self.everything:
+            return "усі документи всіх видів"
+        parts = [", ".join(kind.value for kind in self.kinds)]
+        if self.origins:
+            parts.append("походження " + ", ".join(origin.value for origin in self.origins))
+        if self.created_before is not None:
+            parts.append(f"додані раніше {self.created_before.isoformat()}")
+        if self.zone is not None:
+            parts.append(f"зона {self.zone}")
+        if self.tag:
+            parts.append(f"тег {self.tag}")
+        return "; ".join(parts)

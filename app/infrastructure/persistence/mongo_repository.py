@@ -17,11 +17,13 @@ import types
 import typing
 from abc import ABC, abstractmethod
 from datetime import date, datetime, timezone
-from typing import Any, Awaitable, Callable, Generic, Sequence, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Generic, Sequence, TypeVar
 
 from app.domain.entities import Adventure, Encounter, Monster, PlayerCharacter
+from app.domain.errors import PartialRead, PartialWrite, StorageUnavailable
 from app.domain.values import (
     PLAY_TIERS,
+    PRIMARY_PARTITION,
     RATING_BINS,
     AdventureFilters,
     CatalogDimension,
@@ -30,6 +32,7 @@ from app.domain.values import (
     MergedAggregate,
     MonsterFilters,
     NicheStats,
+    PurgeCriteria,
     ReadSnapshot,
     SearchSpecification,
     ZoneBounds,
@@ -43,6 +46,16 @@ T = TypeVar("T")
 log = logging.getLogger("db.mongo")
 
 _SCALARS = (str, int, float, bool, datetime, date, bytes, type(None))
+
+
+def _deadline(seconds: float | None) -> Any:
+    """Межа часу на всі звернення до сховища всередині блоку (timeoutMS драйвера):
+    сервер отримує її як maxTimeMS і перериває операцію сам."""
+    import contextlib
+
+    import pymongo
+
+    return contextlib.nullcontext() if seconds is None else pymongo.timeout(seconds)
 
 
 class DocumentMapper(ABC, Generic[T]):
@@ -153,14 +166,22 @@ class MongoCrudRepository(Generic[T]):
     ігрові світи й записи участі монстрів обслуговуються цим класом
     без підкласів; решта колекцій додає лише специфічні запити.
 
-    Запис ідемпотентний (заміна з вставкою за ключем): черга може
+    Запис ідемпотентний (умовна заміна з вставкою за ключем): черга може
     доставити пакет повторно, і повторна доставка не створює дублікатів.
+    Заміна умовна (п. 4.4): документ старішої версії (provenance.version)
+    не затирає новішого, а час додавання created_at, якщо він уже є,
+    зберігається — повторне надходження пригоди його не змінює.
 
     Для шардованої колекції композиційний корінь передає функцію ключа
     розподілу (``ShardKeyService.key_value``). Тоді кожен запит за
     ідентифікатором містить і shard_key, тож маршрутизатор надсилає його
     на один шард, а не на всі (таблиця 4.7); запис без shard_key отримує
     його тут, і ключі запису й читання не можуть розійтися.
+
+    Пакет ділиться за розділами (зона шардованої колекції або первинний
+    шард) і записується паралельно частинами; недоступний розділ не
+    зупиняє запису в решту, а ключі його документів повертаються у
+    винятку PartialWrite для відкладеного запису (п. 4.4).
     """
 
     #: Поле ключа розподілу в документі
@@ -172,8 +193,18 @@ class MongoCrudRepository(Generic[T]):
     EXPLAIN_EVERY = 100
     #: Коди помилок, що стосуються самого документа, а не сховища: повтор
     #: пакета їх не виправить (BadValue, ShardKeyNotFound, ImmutableField,
-    #: DocumentValidationFailure, BSONObjectTooLarge, DuplicateKey)
-    DOCUMENT_ERROR_CODES = frozenset({2, 61, 66, 121, 10334, 11000})
+    #: DocumentValidationFailure, BSONObjectTooLarge)
+    DOCUMENT_ERROR_CODES = frozenset({2, 61, 66, 121, 10334})
+    #: DuplicateKey: дві вставки того самого ключа одночасно — одна програє
+    #: гонку; її операція повторюється вже як оновлення наявного документа
+    DUPLICATE_KEY = 11000
+    DUPLICATE_RETRIES = 2
+    #: Коди збою сховища, а не запиту: вузол недоступний, тайм-аут, вибори
+    STORAGE_ERROR_CODES = frozenset({6, 7, 50, 89, 91, 133, 189, 202, 262, 9001, 10107, 11600, 11602, 13435, 13436})
+    #: Скільки чекати на запис і читання розділу, перш ніж вважати його
+    #: недоступним (п. 4.4): без межі маршрутизатор чекав би на вимкнений шард до 20 с
+    WRITE_TIMEOUT_SECONDS = 10.0
+    READ_TIMEOUT_SECONDS = 3.0
 
     def __init__(
         self,
@@ -182,12 +213,17 @@ class MongoCrudRepository(Generic[T]):
         mapper: DocumentMapper[T],
         database: str = "dnd",
         shard_key_of: Callable[[str], str] | None = None,
+        partition_of: Callable[[str], str] | None = None,
+        health: Any = None,
     ) -> None:
         self._client = client
         self._collection = collection
         self._mapper = mapper
         self._documents = client[database][collection]
         self._shard_key_of = shard_key_of
+        self._partition_of = partition_of
+        #: Запобіжник розділів (PartitionHealth); None — без нього
+        self._health = health
         self._reads = itertools.count(1)
 
     async def ensure_indexes(self) -> None:
@@ -201,6 +237,16 @@ class MongoCrudRepository(Generic[T]):
         if self._shard_key_of is not None:
             query[self.SHARD_KEY_FIELD] = self._shard_key_of(entity_id)
         return query
+
+    def _by_ids(self, entity_ids: Sequence[str]) -> dict[str, Any]:
+        query: dict[str, Any] = {"_id": {"$in": list(entity_ids)}}
+        if self._shard_key_of is not None:
+            query[self.SHARD_KEY_FIELD] = {"$in": sorted({self._shard_key_of(i) for i in entity_ids})}
+        return query
+
+    def _partition(self, entity_id: str) -> str:
+        """Розділ документа: зона шардованої колекції або первинний шард."""
+        return self._partition_of(entity_id) if self._partition_of is not None else PRIMARY_PARTITION
 
     def _to_document(self, entity: T) -> dict[str, Any]:
         document = self._mapper.to_document(entity)
@@ -221,8 +267,57 @@ class MongoCrudRepository(Generic[T]):
             query[self.SHARD_KEY_FIELD] = document[self.SHARD_KEY_FIELD]
         return query
 
+    @staticmethod
+    def versioned_update(document: dict[str, Any]) -> list[dict[str, Any]]:
+        """Конвеєр оновлення (п. 4.4): новий документ замінює наявний, лише якщо
+        версія наявного не новіша; created_at наявного документа зберігається.
+
+        Порівняння й заміна — одна операція над одним документом, тож вона
+        атомарна: між читанням версії й записом ніхто не вклинюється. Документ
+        передається через $literal — рядки, що починаються з «$», не стають
+        шляхами полів. Вставка (upsert) починає з документа, що має лише ключ:
+        версії ще немає, тож новий документ записується повністю.
+        """
+        version = int((document.get("provenance") or {}).get("version") or 0)
+        incoming: Any = {"$literal": document}
+        if "created_at" in document:
+            incoming = {"$mergeObjects": [
+                incoming, {"created_at": {"$ifNull": ["$created_at", {"$literal": document["created_at"]}]}},
+            ]}
+        return [{"$replaceWith": {"$cond": [
+            {"$gt": [{"$ifNull": ["$provenance.version", 0]}, version]},
+            "$$ROOT",
+            incoming,
+        ]}}]
+
+    @classmethod
+    def is_storage_failure(cls, error: BaseException) -> bool:
+        """Збій сховища (вузол недоступний, тайм-аут), а не помилка запиту."""
+        from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError, WTimeoutError
+
+        if isinstance(error, (ConnectionError, ConnectionFailure, WTimeoutError, asyncio.TimeoutError)):
+            return True
+        if isinstance(error, PyMongoError) and getattr(error, "timeout", False):
+            return True
+        if isinstance(error, OperationFailure):
+            return error.code in cls.STORAGE_ERROR_CODES or error.has_error_label("RetryableWriteError")
+        return False
+
+    # --- читання ---
+
     async def get(self, entity_id: str) -> T | None:
-        document = await self._documents.find_one(self._by_id(entity_id))
+        partition = self._partition(entity_id)
+        self._check_blocked((partition,))
+        try:
+            with _deadline(self.READ_TIMEOUT_SECONDS if self._health is not None else None):
+                document = await self._documents.find_one(self._by_id(entity_id))
+        except Exception as error:
+            if not self.is_storage_failure(error):
+                raise
+            self._failed(partition, error)
+            raise StorageUnavailable(f"{self._collection}: розділ {partition} недоступний: {error}",
+                                     (partition,)) from error
+        self._succeeded(partition)
         return None if document is None else self._mapper.to_entity(document)
 
     async def get_many(self, entity_ids: Sequence[str]) -> list[T]:
@@ -231,19 +326,70 @@ class MongoCrudRepository(Generic[T]):
         Для шардованої колекції запит іде лише на шарди, що володіють
         ключами розподілу цих документів. Ключі, яких ще немає в сховищі
         (документ уже в індексі, але ще не записаний), пропускаються (п. 4.4.2).
+
+        Якщо розділ недоступний, решта розділів читається окремими
+        запитами, а виняток PartialRead несе прочитане й ключі, яких не
+        вдалося прочитати: сценарій сам вирішує, чи показати часткову
+        відповідь (п. 4.4).
         """
         ids = list(entity_ids)
         if not ids:
             return []
-        query: dict[str, Any] = {"_id": {"$in": ids}}
-        if self._shard_key_of is not None:
-            query[self.SHARD_KEY_FIELD] = {"$in": sorted({self._shard_key_of(i) for i in ids})}
-        started = time.perf_counter()
-        found = await self._documents.find(query).to_list()
-        if log.isEnabledFor(logging.DEBUG):
-            await self._debug_read("get_many", query, len(found), started)
-        by_id = {d["_id"]: d for d in found}
-        return [self._mapper.to_entity(by_id[i]) for i in ids if i in by_id]
+        partitions = {i: self._partition(i) for i in ids}
+        blocked = {p for p in set(partitions.values()) if self._health is not None and self._health.is_blocked(p)}
+        if not blocked:
+            query = self._by_ids(ids)
+            started = time.perf_counter()
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS if self._health is not None else None):
+                    found = await self._documents.find(query).to_list()
+            except Exception as error:
+                if self._health is None or not self.is_storage_failure(error):
+                    raise
+                log.warning("%s.get_many: %s — читання за розділами", self._collection, error)
+            else:
+                for partition in set(partitions.values()):
+                    self._succeeded(partition)
+                if log.isEnabledFor(logging.DEBUG):
+                    await self._debug_read("get_many", query, len(found), started)
+                by_id = {d["_id"]: d for d in found}
+                return [self._mapper.to_entity(by_id[i]) for i in ids if i in by_id]
+        return await self._get_many_by_partition(ids, partitions, blocked)
+
+    async def _get_many_by_partition(self, ids: list[str], partitions: dict[str, str], blocked: set[str]) -> list[T]:
+        groups: dict[str, list[str]] = {}
+        for entity_id in ids:
+            groups.setdefault(partitions[entity_id], []).append(entity_id)
+
+        async def read(partition: str, keys: list[str]) -> list[dict] | BaseException:
+            if partition in blocked:
+                return StorageUnavailable(f"розділ {partition} недоступний", (partition,))
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS):
+                    documents = await self._documents.find(self._by_ids(keys)).to_list()
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(partition, error)
+                return error
+            self._succeeded(partition)
+            return documents
+
+        outcomes = await asyncio.gather(*(read(p, keys) for p, keys in groups.items()))
+        by_id: dict[str, dict] = {}
+        failed: dict[str, BaseException] = {}
+        for (partition, _), outcome in zip(groups.items(), outcomes):
+            if isinstance(outcome, BaseException):
+                failed[partition] = outcome
+            else:
+                by_id.update((d["_id"], d) for d in outcome)
+        found = [self._mapper.to_entity(by_id[i]) for i in ids if i in by_id]
+        if not failed:
+            return found
+        missing = [i for i in ids if partitions[i] in failed]
+        names = tuple(sorted(failed))
+        raise PartialRead(f"{self._collection}: недоступні розділи {', '.join(names)}: "
+                          f"не прочитано {len(missing)} з {len(ids)}", found, missing, names)
 
     async def _debug_read(self, operation: str, query: dict[str, Any], count: int, started: float) -> None:
         """Тривалість читання; для шардованої колекції кожне соте — з explain."""
@@ -270,32 +416,64 @@ class MongoCrudRepository(Generic[T]):
             for shard in sorted(shards, key=lambda s: str(s.get("shardName", "")))
         )
 
+    # --- запис ---
+
     async def add(self, entity: T) -> None:
-        document = self._to_document(entity)
-        await self._documents.replace_one(self._write_filter(document), document, upsert=True)
+        await self.add_many([entity])
 
     async def add_many(self, entities: Sequence[T]) -> int:
-        """Невпорядкований пакетний запис.
+        """Невпорядкований пакетний запис частинами за розділами.
 
-        Помилка окремого документа (повтор ключа, невалідний документ, зокрема
-        такий, що драйвер не може закодувати в BSON) не зупиняє решту пакета:
+        Помилка окремого документа (невалідний документ, зокрема такий, що
+        драйвер не може закодувати в BSON) не зупиняє решту пакета:
         документ пропускається з попередженням. Збій самого сховища —
-        недоступний шард, невиконана вимога підтвердження запису — піднімається
-        вище як ConnectionError зі стислим описом: пакет лишається
-        непідтвердженим і надходить повторно, а не губиться (п. 4.4).
+        недоступний шард, невиконана вимога підтвердження запису — стосується
+        розділу: решта розділів записується, а ключі документів недоступних
+        розділів повертає виняток PartialWrite (наслідник ConnectionError).
+        Там, де його не обробляють окремо, пакет лишається непідтвердженим і
+        надходить повторно, а не губиться (п. 4.4).
         """
         if not entities:
             return 0
-        return await self._write([self._to_document(entity) for entity in entities])
+        documents = [self._to_document(entity) for entity in entities]
+        groups: dict[str, list[dict]] = {}
+        for document in documents:
+            groups.setdefault(self._partition(str(document["_id"])), []).append(document)
 
-    async def _write(self, documents: list[dict]) -> int:
+        async def write(partition: str, part: list[dict]) -> int | BaseException:
+            if self._health is not None and self._health.is_blocked(partition):
+                return StorageUnavailable(f"розділ {partition} недоступний, чекає перевірки", (partition,))
+            try:
+                with _deadline(self.WRITE_TIMEOUT_SECONDS if self._health is not None else None):
+                    saved = await self._write(part)
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(partition, error)
+                return error
+            self._succeeded(partition)
+            return saved
+
+        outcomes = await asyncio.gather(*(write(p, part) for p, part in groups.items()))
+        saved = sum(o for o in outcomes if not isinstance(o, BaseException))
+        failed = {p: o for p, o in zip(groups, outcomes) if isinstance(o, BaseException)}
+        if failed:
+            keys = [str(d["_id"]) for p in failed for d in groups[p]]
+            names = tuple(sorted(failed))
+            cause = next(iter(failed.values()))
+            raise PartialWrite(
+                f"{self._collection}: недоступні розділи {', '.join(names)} — не записано {len(keys)} "
+                f"з {len(documents)}: {cause}", saved, keys, names) from cause
+        return saved
+
+    async def _write(self, documents: list[dict], attempt: int = 0) -> int:
         from bson import DEFAULT_CODEC_OPTIONS
         from bson import encode as bson_encode
         from bson.errors import InvalidDocument
-        from pymongo import ReplaceOne
+        from pymongo import UpdateOne
         from pymongo.errors import BulkWriteError
 
-        operations = [ReplaceOne(self._write_filter(document), document, upsert=True) for document in documents]
+        operations = [UpdateOne(self._write_filter(d), self.versioned_update(d), upsert=True) for d in documents]
         started = time.perf_counter()
         try:
             result = await self._documents.bulk_write(operations, ordered=False)
@@ -316,12 +494,13 @@ class MongoCrudRepository(Generic[T]):
                     log.warning("%s: документ %s не записано: %s", self._collection, document.get("_id"), reason)
             if len(valid) == len(documents):
                 raise
-            return await self._write(valid) if valid else 0
+            return await self._write(valid, attempt) if valid else 0
         except BulkWriteError as error:
             details = error.details
             errors = details.get("writeErrors", [])
+            duplicates = [e for e in errors if e.get("code") == self.DUPLICATE_KEY]
             failures = details.get("writeConcernErrors") or [
-                e for e in errors if e.get("code") not in self.DOCUMENT_ERROR_CODES
+                e for e in errors if e.get("code") not in self.DOCUMENT_ERROR_CODES and e.get("code") != self.DUPLICATE_KEY
             ]
             if failures:
                 # Збій сховища, а не документа: стисле повідомлення замість повного
@@ -331,12 +510,23 @@ class MongoCrudRepository(Generic[T]):
                     f"{self._collection}: {first.get('errmsg', 'помилка запису')} "
                     f"(код {first.get('code')}, не записано {len(errors) or len(operations)} з {len(operations)})"
                 ) from error
-            log.warning("%s: документів не записано: %d", self._collection, len(errors))
-            return details.get("nMatched", 0) + details.get("nUpserted", 0)
+            written = details.get("nMatched", 0) + details.get("nUpserted", 0)
+            if duplicates and attempt < self.DUPLICATE_RETRIES:
+                # Інший процес щойно вставив той самий ключ: тепер документ існує,
+                # і повтор застосує правило версій до нього
+                retry = [documents[e["index"]] for e in duplicates]
+                log.debug("%s: %d док. програли гонку вставки — повтор", self._collection, len(retry))
+                written += await self._write(retry, attempt + 1)
+                errors = [e for e in errors if e.get("code") != self.DUPLICATE_KEY]
+            if errors:
+                log.warning("%s: документів не записано: %d (%s)", self._collection, len(errors),
+                            errors[0].get("errmsg", "помилка документа"))
+            return written
 
     async def update(self, entity: T) -> bool:
         document = self._to_document(entity)
-        result = await self._documents.replace_one(self._write_filter(document), document, upsert=False)
+        result = await self._documents.update_one(
+            self._write_filter(document), self.versioned_update(document), upsert=False)
         return result.matched_count == 1
 
     async def delete(self, entity_id: str) -> bool:
@@ -354,6 +544,76 @@ class MongoCrudRepository(Generic[T]):
         спеціалізовані репозиторії своїх колекцій.
         """
         raise NotImplementedError(f"{self._collection}: фільтри не підтримуються узагальненим репозиторієм")
+
+    # --- видалення (порт DocumentEraser, tools/purge) ---
+
+    def purge_query(self, criteria: PurgeCriteria) -> dict[str, Any]:
+        """Умови видалення мовою запитів сховища: походження, час додавання,
+        діапазон shard_key зони, тег."""
+        query: dict[str, Any] = {}
+        if criteria.origins:
+            query["provenance.origin"] = {"$in": [origin.value for origin in criteria.origins]}
+        if criteria.created_before is not None:
+            query["created_at"] = {"$lt": criteria.created_before}
+        if criteria.zone_bounds is not None:
+            bounds = {k: v for k, v in (("$gte", criteria.zone_bounds.lower), ("$lt", criteria.zone_bounds.upper))
+                      if v is not None}
+            if bounds:
+                query[self.SHARD_KEY_FIELD] = bounds
+        if criteria.tag:
+            query["tags"] = criteria.tag
+        return query
+
+    async def count_matching(self, criteria: PurgeCriteria) -> int:
+        query = self.purge_query(criteria)
+        if not query:
+            return await self._documents.estimated_document_count()
+        return await self._documents.count_documents(query)
+
+    async def key_batches(self, criteria: PurgeCriteria, batch_size: int,
+                          fields: Sequence[str] = ()) -> AsyncIterator[list[dict]]:
+        """Документи (ключ, shard_key і вказані поля) пакетами за зростанням
+        ключа: кожен наступний пакет починається після останнього ключа
+        попереднього, тож видалення пакета не зсуває вибірку."""
+        query = self.purge_query(criteria)
+        projection = {"_id": 1, **{name: 1 for name in fields}}
+        if self._shard_key_of is not None:
+            projection[self.SHARD_KEY_FIELD] = 1
+        last: Any = None
+        while True:
+            page_query = query if last is None else {**query, "_id": {"$gt": last}}
+            documents = await self._documents.find(page_query, projection).sort("_id", 1).limit(batch_size).to_list()
+            if not documents:
+                return
+            yield documents
+            last = documents[-1]["_id"]
+
+    async def delete_keys(self, keys: Sequence[str]) -> int:
+        if not keys:
+            return 0
+        result = await self._documents.delete_many(self._by_ids(list(keys)))
+        return result.deleted_count
+
+    async def delete_all(self) -> int:
+        result = await self._documents.delete_many({})
+        return result.deleted_count
+
+    # --- запобіжник розділів ---
+
+    def _check_blocked(self, partitions: Sequence[str]) -> None:
+        if self._health is None:
+            return
+        blocked = tuple(p for p in partitions if self._health.is_blocked(p))
+        if blocked:
+            raise StorageUnavailable(f"{self._collection}: розділ {', '.join(blocked)} недоступний", blocked)
+
+    def _failed(self, partition: str, error: BaseException) -> None:
+        if self._health is not None:
+            self._health.record_failure(partition, f"{self._collection}: {error}")
+
+    def _succeeded(self, partition: str) -> None:
+        if self._health is not None:
+            self._health.record_success(partition)
 
 
 class MongoAdventureRepository(MongoCrudRepository[Adventure]):
@@ -396,8 +656,22 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         return query
 
     async def find_by_author(self, author_id: str, limit: int = 50) -> list[Adventure]:
-        cursor = self._documents.find({"author_ids": author_id}).sort([("published_year", -1), ("_id", 1)]).limit(limit)
-        return [self._mapper.to_entity(document) for document in await cursor.to_list()]
+        async def read() -> list[dict]:
+            cursor = self._documents.find({"author_ids": author_id}).sort([("published_year", -1), ("_id", 1)])
+            return await cursor.limit(limit).to_list()
+
+        return [self._mapper.to_entity(document) for document in await self._broadcast("find_by_author", read)]
+
+    async def _broadcast(self, operation: str, read: Callable[[], Awaitable[Any]]) -> Any:
+        """Запит, що йде на всі шарди: з межею часу; вимкнений шард — StorageUnavailable
+        (відповідь 503 за секунди, а не очікування маршрутизатора до 20 с)."""
+        try:
+            with _deadline(self.READ_TIMEOUT_SECONDS if self._health is not None else None):
+                return await read()
+        except Exception as error:
+            if self._health is None or not self.is_storage_failure(error):
+                raise
+            raise StorageUnavailable(f"{self._collection}.{operation}: шард недоступний: {error}") from error
 
     async def count_by_shard(self) -> dict[str, int]:
         """Етап $collStats з параметром count: кількість документів на кожному
@@ -405,9 +679,12 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         На одному вузлі без шардування — кількість на цьому вузлі."""
         from pymongo.errors import OperationFailure
 
-        try:
+        async def read() -> list[dict]:
             cursor = await self._documents.aggregate([{"$collStats": {"count": {}}}])
-            documents = await cursor.to_list()
+            return await cursor.to_list()
+
+        try:
+            documents = await self._broadcast("count_by_shard", read)
         except OperationFailure as error:
             if error.code == 26:  # NamespaceNotFound — колекцію ще не створено
                 return {}

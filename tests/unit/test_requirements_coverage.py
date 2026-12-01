@@ -9,17 +9,26 @@ from __future__ import annotations
 import inspect
 
 from app.application import ports
-from app.application.commands import ConfigureRateHandler, IngestDocumentHandler
+from app.application.commands import (
+    ConfigureLogLevelHandler,
+    ConfigureRateHandler,
+    IngestDocumentHandler,
+    MonitorStorageHandler,
+    PurgeDocumentsHandler,
+)
 from app.application.queries import (
     CachedSearchHandler,
     GetAdventureCardHandler,
     GetAuthorCardHandler,
     GetCharacterCardHandler,
     GetLiveStatsHandler,
+    GetLogLevelsHandler,
     GetMonsterCardHandler,
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
+    SearchLogsHandler,
+    TailLogsHandler,
 )
 
 QUERY_GROUPS = range(1, 12)
@@ -36,6 +45,12 @@ HANDLERS = {
     ports.GetLiveStatsUseCase: GetLiveStatsHandler,
     ports.IngestDocumentUseCase: IngestDocumentHandler,
     ports.ConfigureRateUseCase: ConfigureRateHandler,
+    ports.SearchLogsUseCase: SearchLogsHandler,
+    ports.TailLogsUseCase: TailLogsHandler,
+    ports.GetLogLevelsUseCase: GetLogLevelsHandler,
+    ports.ConfigureLogLevelUseCase: ConfigureLogLevelHandler,
+    ports.MonitorStorageUseCase: MonitorStorageHandler,
+    ports.PurgeDocumentsUseCase: PurgeDocumentsHandler,
 }
 
 

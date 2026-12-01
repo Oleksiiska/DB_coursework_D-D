@@ -11,7 +11,7 @@ import json
 import logging
 import statistics
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from app.domain.entities import SearchLogEntry
 
@@ -50,6 +50,20 @@ class RedisCacheAdapter:
             pipe.lpush(key, value)
             pipe.ltrim(key, 0, max_length - 1)
             await pipe.execute()
+
+    async def delete_prefix(self, prefix: str) -> int:
+        """Видалення ключів із префіксом (порт CacheEraser): SCAN пакетами по
+        1000 і UNLINK — без блокування Redis на час обходу всіх ключів."""
+        deleted = 0
+        batch: list[Any] = []
+        async for key in self._client.scan_iter(match=f"{prefix}*", count=1000):
+            batch.append(key)
+            if len(batch) >= 1000:
+                deleted += int(await self._client.unlink(*batch))
+                batch.clear()
+        if batch:
+            deleted += int(await self._client.unlink(*batch))
+        return deleted
 
     async def heartbeat(self, group: str, member: str, window_seconds: int) -> int:
         """Впорядкована множина з часом останнього сигналу як вагою: в одній
@@ -122,6 +136,19 @@ class RedisMetricsAdapter:
         async with self._client.pipeline(transaction=False) as pipe:
             pipe.hincrby(self.KEY_TOTALS, counter, amount)
             pipe.hincrby(bucket, counter, amount)
+            pipe.expire(bucket, self.BUCKET_TTL_SECONDS)
+            await pipe.execute()
+
+    async def inc_many(self, counters: Mapping[str, int]) -> None:
+        """Кілька лічильників одним конвеєром: підсумки й посекундний кошик."""
+        values = {name: int(amount) for name, amount in counters.items() if amount}
+        if not values:
+            return
+        bucket = self.KEY_SECOND.format(int(time.time()))
+        async with self._client.pipeline(transaction=False) as pipe:
+            for name, amount in values.items():
+                pipe.hincrby(self.KEY_TOTALS, name, amount)
+                pipe.hincrby(bucket, name, amount)
             pipe.expire(bucket, self.BUCKET_TTL_SECONDS)
             await pipe.execute()
 

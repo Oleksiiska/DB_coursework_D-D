@@ -1,11 +1,13 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Коміт і відправлення на GitHub змін етапів 13–14 (24–25.11.2026).
+    Коміт і відправлення на GitHub змін блоків A–D (01.12.2026): діагностика
+    запису, надійність запису (етап 18), журнал (етап 19), видалення даних.
 .DESCRIPTION
     1. Перевіряє git, автора комітів і зв'язок з GitHub (git fetch).
-    2. Додає всі зміни робочої копії, крім самого скрипта, і ставить біт
-       виконання bash-скриптам scripts/*.sh (Windows його не ставить).
+    2. Додає всі зміни робочої копії, крім самого скрипта, прибирає з
+       репозиторію попередній push-to-github.ps1 (йому там не місце) і ставить
+       біт виконання bash-скриптам scripts/*.sh (Windows його не ставить).
     3. Показує, що піде в коміт, і питає підтвердження.
     4. Комітить, за потреби переносить коміт поверх нових комітів з GitHub
        (git pull --rebase) і пушить. Після успішного пушу видаляє сам себе.
@@ -63,6 +65,9 @@ if ($LASTEXITCODE -ne 0) {
 
 & git add -A . ":(exclude)$self"
 if ($LASTEXITCODE -ne 0) { Stop-Script 'git add не вдався — причина в повідомленні git вище.' }
+# Скрипт відправлення — не частина проєкту: прибрати його з репозиторію, якщо потрапив туди раніше
+& git rm -q --cached --ignore-unmatch -- $self
+if ($LASTEXITCODE -ne 0) { Stop-Script "Не вдалося прибрати $self з індексу git." }
 $scripts = @(& git ls-files 'scripts/*.sh')
 if ($scripts.Count -gt 0) {
     & git update-index --chmod=+x @scripts
@@ -99,24 +104,40 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Stages 13-14: shard write benchmark and niche map-reduce analytics
+Stages 16-19 groundwork: write diagnostics, write guarantees, live journal, purge
 
-Stage 13 - partitioning and sharding:
-- ZoneBounds and ShardKeyService.zones(): zone bounds for N shards
-- tools/shard_bench: the adventures collection written to 1, 2 and 3
-  shards through the production write path (scripts/shard-bench,
-  docker-compose.bench.yml); report in logs/shard-bench/
+A - write diagnostics:
+- per-store time of every batch (prepare, MongoDB, Elasticsearch, Neo4j,
+  rest) in the batch log line and in Redis counters; Forge panel chart
+- storage size snapshot every 30 s (dbStats with shards, index size and
+  segments, graph nodes and edges, Redis memory, Docker disk)
 
-Stage 14 - one query over all shards (map-reduce):
-- query group 11 "niche analytics": map per shard zone through mongos
-  on one read snapshot, NicheStats reduce in the application, check
-  against the built-in aggregation
-- GET /api/analytics/niches and the Atlas page
+B - write reliability (stage 18):
+- document version = publication time; MongoDB conditional upsert
+  ($replaceWith pipeline) keeps the newer version and created_at;
+  Elasticsearch external_gte versions; Neo4j version guard
+- lost insert race (DuplicateKey) retried under the version rule
+- graph edges written in one global lock order; explicit retry of
+  DeadlockDetected with a counter
+- batch split by shard zone; an unavailable zone is deferred
+  (queue:documents:deferred) behind a circuit breaker instead of
+  stopping writes to the other zones; parts return after recovery
+- partial reads: search shows available zones, cards answer 503
+- QUEUE_CLAIM_IDLE_MS; guarantees table in README
 
-Also:
-- tests: 237 unit tests in 23 modules, 25 integration tests in 7 modules
-- regenerated diagrams (docs/diagrams, docs/conceptual) and README
-- scripts/*.sh marked executable
+C - logging (stage 19):
+- shared journal of all processes in Redis Streams, live window
+  #/journal with search by level, subsystem, process and text
+- log levels changed on the fly from the UI (POST /api/logs/level)
+
+D - data deletion:
+- tools/purge (scripts/purge.ps1, purge.sh, docker-compose.purge.yml):
+  dry run and confirmation; by kind, origin, date, zone, tag or --all;
+  consistent across MongoDB, Elasticsearch, Neo4j and Redis caches;
+  derived counters recounted
+
+Also: 283 unit tests, 8 new integration tests, regenerated
+docs/diagrams/*.puml (PNG/SVG to be rendered with plantuml.jar)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29

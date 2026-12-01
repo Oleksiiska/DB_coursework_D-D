@@ -11,7 +11,8 @@ import logging
 import os
 import socket
 import time
-from datetime import date, datetime
+import uuid
+from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Sequence
 
 from app.domain.values import QueuedBatch
@@ -19,30 +20,53 @@ from app.domain.values import QueuedBatch
 log = logging.getLogger("db.redis")
 
 
-class QueueAdapter:
-    """Реалізує два порти: `EventPublisher` і `EventConsumer`.
+#: Повернення відкладеної частини в чергу однією атомарною дією: частину
+#: забирає з множини відкладених лише той процес, чий ZREM її видалив, тож
+#: дві копії процесу запису не повернуть її двічі, а збій між кроками її не загубить
+_RELEASE_SCRIPT = """
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+local payload = redis.call('HGET', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+if not payload then return 0 end
+redis.call('XADD', KEYS[4], '*', 'documents', payload, 'attempt', ARGV[2])
+return 1
+"""
 
-    Один адаптер — два вузькі контракти: джерела бачать лише публікацію,
-    процес запису — лише читання. Запис потоку — один пакет документів;
+
+class QueueAdapter:
+    """Реалізує три порти: `EventPublisher`, `EventConsumer` і `DeferredQueue`.
+
+    Один адаптер — вузькі контракти: джерела бачать лише публікацію,
+    процес запису — читання й відкладення. Запис потоку — один пакет документів;
     процес запису читає пакети командою XREADGROUP, після запису в три
     сховища підтверджує пакет командою XACK і видаляє його з потоку
     командою XDEL, тож довжина потоку дорівнює кількості ще не записаних
-    пакетів. Пакет, не підтверджений протягом 60 с, забирає інший
-    екземпляр командою XAUTOCLAIM — це й є повторна доставка.
+    пакетів. Пакет, не підтверджений протягом 60 с (CLAIM_IDLE_MS, змінна
+    середовища QUEUE_CLAIM_IDLE_MS), забирає інший екземпляр командою
+    XAUTOCLAIM — це й є повторна доставка.
+
+    Відкладені частини пакетів — документи недоступних розділів сховища —
+    чекають поза потоком (п. 4.4): упорядкована множина з часом готовності
+    як вагою, тексти документів і опис частини — у двох хешах.
     """
 
     TOPIC_DOCUMENTS = "documents"
     GROUP = "ingest"
     STREAM_KEY = "queue:{}"
+    DEFERRED_KEY = "queue:{}:deferred"
+    DEFERRED_PAYLOAD_KEY = "queue:{}:deferred:payload"
+    DEFERRED_META_KEY = "queue:{}:deferred:meta"
     CLAIM_IDLE_MS = 60_000
     #: Як часто шукати завислі пакети, якщо нових немає
     CLAIM_INTERVAL_SECONDS = 5.0
     BLOCK_MS = 1000
 
-    def __init__(self, client: Any, consumer_name: str | None = None) -> None:
+    def __init__(self, client: Any, consumer_name: str | None = None, claim_idle_ms: int | None = None) -> None:
         self._client = client
         self._consumer = consumer_name or f"{socket.gethostname()}-{os.getpid()}"
         self._groups: set[str] = set()
+        self._claim_idle_ms = self.CLAIM_IDLE_MS if claim_idle_ms is None else claim_idle_ms
 
     async def publish(self, topic: str, batch: Sequence[dict]) -> None:
         payload = json.dumps(list(batch), default=_json_default, ensure_ascii=False)
@@ -64,13 +88,13 @@ class QueueAdapter:
             if time.monotonic() - last_claim >= self.CLAIM_INTERVAL_SECONDS:
                 last_claim = time.monotonic()
                 claimed = await self._client.xautoclaim(
-                    stream, self.GROUP, self._consumer, self.CLAIM_IDLE_MS, start_id=claim_cursor, count=1
+                    stream, self.GROUP, self._consumer, self._claim_idle_ms, start_id=claim_cursor, count=1
                 )
                 claim_cursor = claimed[0]
                 entries = [(entry_id, fields) for entry_id, fields in claimed[1] if fields]
                 if entries:
                     log.warning("повторна доставка пакета %s після %d с без підтвердження",
-                                _text(entries[0][0]), self.CLAIM_IDLE_MS // 1000)
+                                _text(entries[0][0]), self._claim_idle_ms // 1000)
             if not entries:
                 response = await self._client.xreadgroup(
                     self.GROUP, self._consumer, {stream: ">"}, count=1, block=self.BLOCK_MS
@@ -78,7 +102,9 @@ class QueueAdapter:
                 entries = [entry for _, items in (response or []) for entry in items]
             for entry_id, fields in entries:
                 raw = fields.get(b"documents", fields.get("documents"))
-                yield QueuedBatch(batch_id=_text(entry_id), documents=json.loads(raw))
+                attempt = fields.get(b"attempt", fields.get("attempt"))
+                yield QueuedBatch(batch_id=_text(entry_id), documents=json.loads(raw),
+                                  attempt=int(_text(attempt)) if attempt is not None else 0)
 
     async def acknowledge(self, topic: str, batch_id: str) -> None:
         """Підтвердження обробки пакета: XACK і XDEL однією транзакцією."""
@@ -87,6 +113,54 @@ class QueueAdapter:
             pipe.xack(stream, self.GROUP, batch_id)
             pipe.xdel(stream, batch_id)
             await pipe.execute()
+
+    # --- відкладені частини пакетів (порт DeferredQueue, п. 4.4) ---
+
+    async def defer(self, topic: str, documents: Sequence[dict], partitions: Sequence[str],
+                    attempt: int, delay_seconds: float, reason: str) -> None:
+        """Частина пакета чекає відновлення розділів: тексти документів і опис —
+        в одній транзакції з позначкою часу готовності."""
+        entry_id = uuid.uuid4().hex
+        payload = json.dumps(list(documents), default=_json_default, ensure_ascii=False)
+        due = time.time() + max(0.0, delay_seconds)
+        meta = json.dumps({
+            "partitions": sorted(partitions), "attempt": attempt, "documents": len(documents),
+            "reason": reason[:300], "deferred_at": datetime.now(timezone.utc).isoformat(),
+        }, ensure_ascii=False)
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.hset(self.DEFERRED_PAYLOAD_KEY.format(topic), entry_id, payload)
+            pipe.hset(self.DEFERRED_META_KEY.format(topic), entry_id, meta)
+            pipe.zadd(self.DEFERRED_KEY.format(topic), {entry_id: due})
+            await pipe.execute()
+
+    async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
+        """Частини в порядку готовності (найраніші — першими) з описом."""
+        entries = await self._client.zrange(self.DEFERRED_KEY.format(topic), 0, max(0, limit - 1), withscores=True)
+        if not entries:
+            return []
+        ids = [_text(entry_id) for entry_id, _ in entries]
+        metas = await self._client.hmget(self.DEFERRED_META_KEY.format(topic), ids)
+        result = []
+        for (entry_id, due), raw in zip(entries, metas):
+            meta = json.loads(raw) if raw else {}
+            result.append({"id": _text(entry_id), "due": float(due), **meta})
+        return result
+
+    async def release(self, topic: str, entry_id: str) -> bool:
+        """Повернення частини в основну чергу (скрипт _RELEASE_SCRIPT)."""
+        metas = await self._client.hmget(self.DEFERRED_META_KEY.format(topic), [entry_id])
+        attempt = json.loads(metas[0]).get("attempt", 1) if metas and metas[0] else 1
+        released = await self._client.eval(
+            _RELEASE_SCRIPT, 4,
+            self.DEFERRED_KEY.format(topic), self.DEFERRED_PAYLOAD_KEY.format(topic),
+            self.DEFERRED_META_KEY.format(topic), self.STREAM_KEY.format(topic),
+            entry_id, str(attempt),
+        )
+        return bool(released)
+
+    async def deferred_depth(self, topic: str) -> tuple[int, int]:
+        metas = await self._client.hvals(self.DEFERRED_META_KEY.format(topic))
+        return len(metas), sum(int(json.loads(raw).get("documents", 0)) for raw in metas)
 
     async def _ensure_group(self, stream: str) -> None:
         """Група споживачів читає потік від початку: пакети, опубліковані до

@@ -55,7 +55,9 @@ async def build(name: str, container: Container):
     if name == "ingest":
         adapters = await container.build_adapters()
         await container.ensure_storage(adapters)
-        return IngestWorker(adapters.consumer, container.ingest_handler(adapters), batch_size=settings.batch_size)
+        return IngestWorker(adapters.consumer, container.ingest_handler(adapters), batch_size=settings.batch_size,
+                            deferred=adapters.deferred, health=adapters.health, publisher=adapters.publisher,
+                            queue_limit=settings.queue_limit)
     raise ValueError(f"невідомий процес {name}")
 
 

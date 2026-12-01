@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 24.11.2026 · побудовано з вихідного коду
+станом на 01.12.2026 · побудовано з вихідного коду
 endheader
 
 skinparam componentStyle rectangle
@@ -50,6 +50,7 @@ package "infrastructure — адаптери" #F4F4F4 {
 }
 m_application_commands --> m_application_dto
 m_application_commands --> m_domain_entities
+m_application_commands --> m_domain_errors
 m_application_commands --> m_domain_ports
 m_application_commands --> m_domain_services
 m_application_commands --> m_domain_values
@@ -79,7 +80,9 @@ m_infrastructure_observability <-- m_infrastructure_config
 m_infrastructure_persistence <-- m_infrastructure_config
 m_infrastructure_sources <-- m_infrastructure_config
 m_domain_values <-- m_infrastructure_messaging
+m_domain_values <-- m_infrastructure_observability
 m_domain_entities <-- m_infrastructure_persistence
+m_domain_errors <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_sources
 m_presentation_rest --> m_application_dto

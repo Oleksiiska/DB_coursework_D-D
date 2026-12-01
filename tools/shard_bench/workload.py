@@ -44,8 +44,9 @@ def mapper() -> DataclassDocumentMapper:
 
 
 def repository(client: Any, database: str, collection: str) -> MongoAdventureRepository:
-    """Той самий адаптер, що пише пригоди в системі: заміна зі вставкою за
-    ключем, невпорядкований bulkWrite, w: majority клієнта, shard_key у фільтрі."""
+    """Той самий адаптер, що пише пригоди в системі: умовне оновлення зі
+    вставкою за ключем (конвеєр $replaceWith з правилом версій, п. 4.4),
+    невпорядкований bulkWrite, w: majority клієнта, shard_key у фільтрі."""
     return MongoAdventureRepository(client, collection, mapper(), database=database,
                                     shard_key_of=ShardKeyService().key_value)
 

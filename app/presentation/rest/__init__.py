@@ -3,6 +3,7 @@ from app.presentation.rest.controllers import (
     AnalyticsController,
     CardController,
     ErrorTranslator,
+    LogController,
     SearchController,
     StatisticsController,
 )
@@ -13,6 +14,7 @@ __all__ = [
     "AnalyticsController",
     "CardController",
     "ErrorTranslator",
+    "LogController",
     "RouteRegistry",
     "SearchController",
     "StatisticsController",

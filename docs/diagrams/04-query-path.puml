@@ -11,43 +11,53 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 24.11.2026 · побудовано з вихідного коду
+станом на 01.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
 class AnalyticsController <<контролер>> #F1E0C0
 class CardController <<контролер>> #F1E0C0
+class LogController <<контролер>> #F1E0C0
 class SearchController <<контролер>> #F1E0C0
 class StatisticsController <<контролер>> #F1E0C0
+class LogStream <<контролер>> #F1E0C0
 class StatsStream <<контролер>> #F1E0C0
 interface GetAdventureCardUseCase <<вхідний порт>> #E2D8F3
 interface GetAuthorCardUseCase <<вхідний порт>> #E2D8F3
 interface GetCharacterCardUseCase <<вхідний порт>> #E2D8F3
 interface GetLiveStatsUseCase <<вхідний порт>> #E2D8F3
+interface GetLogLevelsUseCase <<вхідний порт>> #E2D8F3
 interface GetMonsterCardUseCase <<вхідний порт>> #E2D8F3
 interface GetNicheAnalyticsUseCase <<вхідний порт>> #E2D8F3
 interface GetPlayStatisticsUseCase <<вхідний порт>> #E2D8F3
 interface GetRecommendationsUseCase <<вхідний порт>> #E2D8F3
+interface SearchLogsUseCase <<вхідний порт>> #E2D8F3
 interface SearchUseCase <<вхідний порт>> #E2D8F3
+interface TailLogsUseCase <<вхідний порт>> #E2D8F3
 abstract class CachedSearchHandler <<обробник>> #E2D8F3
 class GetAdventureCardHandler <<обробник>> #E2D8F3
 class GetAuthorCardHandler <<обробник>> #E2D8F3
 class GetCharacterCardHandler <<обробник>> #E2D8F3
 class GetLiveStatsHandler <<обробник>> #E2D8F3
+class GetLogLevelsHandler <<обробник>> #E2D8F3
 class GetMonsterCardHandler <<обробник>> #E2D8F3
 class GetNicheAnalyticsHandler <<обробник>> #E2D8F3
 class GetPlayStatisticsHandler <<обробник>> #E2D8F3
 class GetRecommendationsHandler <<обробник>> #E2D8F3
 class SearchAdventuresHandler <<обробник>> #E2D8F3
 class SearchEncountersHandler <<обробник>> #E2D8F3
+class SearchLogsHandler <<обробник>> #E2D8F3
 class SearchMonstersHandler <<обробник>> #E2D8F3
+class TailLogsHandler <<обробник>> #E2D8F3
 interface AdventureRepository <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CharacterRepository <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
+interface DeferredQueue <<вихідний порт>> #D2EADF
 interface EncounterRepository <<вихідний порт>> #D2EADF
 interface EventPublisher <<вихідний порт>> #D2EADF
 interface GraphRepository <<вихідний порт>> #D2EADF
+interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
@@ -59,10 +69,13 @@ GetAdventureCardUseCase <|.. GetAdventureCardHandler
 GetAuthorCardUseCase <|.. GetAuthorCardHandler
 GetCharacterCardUseCase <|.. GetCharacterCardHandler
 GetLiveStatsUseCase <|.. GetLiveStatsHandler
+GetLogLevelsUseCase <|.. GetLogLevelsHandler
 GetMonsterCardUseCase <|.. GetMonsterCardHandler
 GetNicheAnalyticsUseCase <|.. GetNicheAnalyticsHandler
 GetPlayStatisticsUseCase <|.. GetPlayStatisticsHandler
 GetRecommendationsUseCase <|.. GetRecommendationsHandler
+SearchLogsUseCase <|.. SearchLogsHandler
+TailLogsUseCase <|.. TailLogsHandler
 CachedSearchHandler <|-- SearchAdventuresHandler
 CachedSearchHandler <|-- SearchEncountersHandler
 CachedSearchHandler <|-- SearchMonstersHandler
@@ -87,8 +100,10 @@ GetCharacterCardHandler --> CacheStore
 GetCharacterCardHandler --> CharacterRepository
 GetLiveStatsHandler --> AdventureRepository
 GetLiveStatsHandler --> CacheStore
+GetLiveStatsHandler --> "0..1" DeferredQueue
 GetLiveStatsHandler --> EventPublisher
 GetLiveStatsHandler --> MetricsSink
+GetLogLevelsHandler --> LogJournal
 GetMonsterCardHandler --> CacheStore
 GetMonsterCardHandler --> GraphRepository
 GetMonsterCardHandler --> MonsterRepository
@@ -103,9 +118,14 @@ GetPlayStatisticsHandler --> MonsterRepository
 GetRecommendationsHandler --> AdventureRepository
 GetRecommendationsHandler --> CacheStore
 GetRecommendationsHandler --> GraphRepository
+LogController --> GetLogLevelsUseCase
+LogController --> SearchLogsUseCase
+LogStream --> TailLogsUseCase
 SearchController --> "3" SearchUseCase : adventures\nmonsters\nencounters
+SearchLogsHandler --> LogJournal
 StatisticsController --> GetPlayStatisticsUseCase
 StatsStream --> GetLiveStatsUseCase
+TailLogsHandler --> LogJournal
 legend right
 <back:#F1E0C0>      </back>  presentation — подання
 <back:#E2D8F3>      </back>  application — сценарії

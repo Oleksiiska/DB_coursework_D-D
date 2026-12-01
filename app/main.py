@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,20 +27,39 @@ class Application:
         self._settings = settings or Settings.from_env()
         self._container: Container | None = None
         self._routes = RouteRegistry()
+        self._monitor: asyncio.Task | None = None
 
     async def startup(self) -> None:
         """Складання об'єктного графа, підключення до сховищ, створення
-        індексів і обмежень, підстановка вхідних портів у контролери."""
+        індексів і обмежень, підстановка вхідних портів у контролери;
+        фоновий зріз розміру сховищ раз на 30 с (п. 4.8)."""
         self._container = Container(self._settings)
         adapters = await self._container.build_adapters()
         await self._container.ensure_storage(adapters)
-        self._routes.bind(self._container.build_use_cases(adapters))
+        use_cases = self._container.build_use_cases(adapters)
+        self._routes.bind(use_cases)
+        self._monitor = asyncio.create_task(self._monitor_storage(use_cases.monitor_storage))
         log.info("API готовий: порт %d, сховище %s", self._settings.api_port, self._settings.redacted_mongo_uri())
 
     async def shutdown(self) -> None:
+        if self._monitor is not None:
+            self._monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._monitor
+            self._monitor = None
         if self._container is not None:
             await self._container.shutdown()
             self._container = None
+
+    @staticmethod
+    async def _monitor_storage(use_case) -> None:
+        """Зріз розміру сховищ; збій зрізу — попередження, а не зупинка API."""
+        while True:
+            try:
+                await use_case.handle()
+            except Exception as error:  # noqa: BLE001
+                log.warning("зріз розміру сховищ не зроблено: %s", error)
+            await asyncio.sleep(use_case.INTERVAL_SECONDS)
 
     def build(self):
         """Створення об'єкта веб-застосунку з зареєстрованими маршрутами."""

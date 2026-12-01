@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import statistics
+import time
 from datetime import datetime, timezone
 
+from typing import Sequence
+
 from app.application.dto import LiveStatsDTO, QueryLogItemDTO
-from app.domain.ports import AdventureRepository, CacheStore, EventPublisher, MetricsSink
+from app.domain.ports import AdventureRepository, CacheStore, DeferredQueue, EventPublisher, MetricsSink
 
 log = logging.getLogger("api")
 
@@ -21,6 +24,12 @@ class GetLiveStatsHandler:
     через AdventureRepository.count_by_shard(). Результат підрахунку
     зберігається в CacheStore на 1 с, тож кілька відкритих панелей не
     множать звернень до сховища.
+
+    Діагностика запису (п. 4.8): середня тривалість етапів пакета за 5 с
+    з лічильників ingest.batch.*, останній зріз розміру сховищ, недоступні
+    розділи документного сховища й відкладені частини пакетів (п. 4.4).
+    Якщо підрахунок за шардами не вдався (шард вимкнено), панель показує
+    останній вдалий і пробує знову через 10 с, а не чекає щосекунди.
     """
 
     #: Скільки останніх запитів показує панель (таблиця 4.16)
@@ -37,6 +46,12 @@ class GetLiveStatsHandler:
     #: Походження зібраних пригод (каталог) і згенерованих
     COLLECTED_ORIGINS = ("csv", "crawler")
     GENERATED_ORIGINS = ("generated",)
+    #: Етапи пакета з лічильників ingest.batch.ms.<етап> (п. 4.8)
+    PIPELINE_STAGES = ("total", "prepare", "write", "mongo", "es", "neo4j", "other")
+    STORAGE_KEY = "stats:storage"
+    PARTITION_KEY = "health:partition:{}"
+    #: Після невдалого підрахунку за шардами — пауза перед наступною спробою
+    SHARDS_RETRY_SECONDS = 10.0
 
     def __init__(
         self,
@@ -46,6 +61,8 @@ class GetLiveStatsHandler:
         adventures: AdventureRepository,
         queue_limit: int = 50,
         default_rate: int = 100,
+        deferred: DeferredQueue | None = None,
+        partitions: Sequence[str] = (),
     ) -> None:
         self._metrics = metrics
         self._cache = cache
@@ -53,6 +70,10 @@ class GetLiveStatsHandler:
         self._adventures = adventures
         self._queue_limit = queue_limit
         self._default_rate = default_rate
+        self._deferred = deferred
+        self._partitions = tuple(partitions)
+        self._last_shards: dict[str, int] = {}
+        self._shards_retry_at = 0.0
 
     async def handle(self) -> LiveStatsDTO:
         """Лічильники, швидкості, глибина черги, документи на шардах,
@@ -61,7 +82,10 @@ class GetLiveStatsHandler:
         counters: dict[str, int] = snapshot.get("counters", {})
         queries = [self._query(item) for item in snapshot.get("recent_queries", [])]
         latencies = sorted(q.latency_ms for q in queries)
-        shards = await self._shards()
+        shards, stale = await self._shards()
+        rates = snapshot.get("rates", {})
+        deferred_batches, deferred_documents = (
+            await self._deferred.deferred_depth(self.QUEUE_TOPIC) if self._deferred is not None else (0, 0))
         return LiveStatsDTO(
             generated_at=datetime.now(timezone.utc),
             counters=counters,
@@ -78,17 +102,56 @@ class GetLiveStatsHandler:
             recent_queries=queries[: self.RECENT_QUERIES_LIMIT],
             fill=self._fill(counters),
             crawler_stage=self._crawler_stage(counters),
+            pipeline=self._pipeline(rates),
+            storage=await self._json_value(self.STORAGE_KEY),
+            partitions=await self._partition_states(),
+            deferred_batches=deferred_batches,
+            deferred_documents=deferred_documents,
+            shards_stale=stale,
         )
 
     # --- джерела ---
 
-    async def _shards(self) -> dict[str, int]:
+    async def _shards(self) -> tuple[dict[str, int], bool]:
         payload = await self._cache.get(self.SHARDS_CACHE_KEY)
         if payload is not None:
-            return json.loads(payload)
-        shards = await self._adventures.count_by_shard()
+            return json.loads(payload), False
+        if time.monotonic() < self._shards_retry_at:
+            return self._last_shards, True
+        try:
+            shards = await self._adventures.count_by_shard()
+        except ConnectionError as error:
+            self._shards_retry_at = time.monotonic() + self.SHARDS_RETRY_SECONDS
+            log.warning("кількість документів на шардах недоступна, показано останню: %s", error)
+            return self._last_shards, True
+        self._last_shards = shards
         await self._cache.set(self.SHARDS_CACHE_KEY, json.dumps(shards).encode("utf-8"), self.SHARDS_CACHE_TTL_SECONDS)
-        return shards
+        return shards, False
+
+    async def _json_value(self, key: str) -> dict | None:
+        payload = await self._cache.get(key)
+        return None if payload is None else json.loads(payload)
+
+    async def _partition_states(self) -> dict[str, dict]:
+        """Розділи, про недоступність чи відновлення яких повідомив будь-який процес."""
+        states = {}
+        for partition in self._partitions:
+            state = await self._json_value(self.PARTITION_KEY.format(partition))
+            if state is not None:
+                states[partition] = state
+        return states
+
+    def _pipeline(self, rates: dict[str, float]) -> dict[str, float | None]:
+        """Середня тривалість етапу на пакет за вікно швидкостей: сума мілісекунд
+        етапу, поділена на кількість пакетів за те саме вікно."""
+        batches = rates.get("ingest.batch.count", 0.0)
+        result: dict[str, float | None] = {"batches_per_second": batches}
+        for stage in self.PIPELINE_STAGES:
+            total = rates.get(f"ingest.batch.ms.{stage}")
+            result[stage] = None if not batches or total is None else total / batches
+        documents = rates.get("ingest.batch.docs")
+        result["documents_per_batch"] = None if not batches or documents is None else documents / batches
+        return result
 
     async def _int_value(self, key: str, default: int) -> int:
         payload = await self._cache.get(key)

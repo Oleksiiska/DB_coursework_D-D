@@ -165,6 +165,7 @@ def build_entity(kind: DocumentKind, document: dict[str, Any]) -> Any:
             values[f.name] = Provenance(
                 origin=origin,
                 derived_fields=coerce(document.get("derived_fields"), list[str], "derived_fields") or [],
+                version=coerce(document.get("version"), int, "version") or 0,
             )
         elif f.name in nested:
             part, mapping = nested[f.name]
@@ -212,10 +213,12 @@ def entity_id(kind: DocumentKind, entity: Any) -> str:
 
 def index_document(kind: DocumentKind, entity: Any) -> dict[str, Any]:
     """Документ пошукового індексу: текстові поля й поля фільтрів і
-    сортування з таблиці 4.12; `id` — ключ документа в індексі."""
+    сортування з таблиці 4.12; `id` — ключ документа в індексі, `_version` —
+    версія документа (у джерело індексу не потрапляє, п. 4.4)."""
     if kind is DocumentKind.ADVENTURE:
         return {
             "id": entity.adventure_id,
+            "_version": entity.provenance.version,
             "title": entity.title,
             "hook": entity.hook,
             "synopsis": entity.synopsis,
@@ -247,6 +250,7 @@ def index_document(kind: DocumentKind, entity: Any) -> dict[str, Any]:
     if kind is DocumentKind.MONSTER:
         return {
             "id": entity.monster_id,
+            "_version": entity.provenance.version,
             "name": entity.name,
             "abilities_text": entity.abilities_text,
             "lore": entity.lore,
@@ -261,6 +265,7 @@ def index_document(kind: DocumentKind, entity: Any) -> dict[str, Any]:
     if kind is DocumentKind.ENCOUNTER:
         return {
             "id": entity.encounter_id,
+            "_version": entity.provenance.version,
             "narrative_text": entity.narrative_text,
             "commands": sorted(set(entity.commands)),
             "started_at": entity.started_at.isoformat() if entity.started_at else None,
@@ -278,7 +283,7 @@ def graph_document(kind: DocumentKind, entity: Any) -> dict[str, Any] | None:
     зіставлена з монстром SRD (п. 1.5)."""
     if kind is DocumentKind.ADVENTURE:
         return {
-            "kind": kind.value, "id": entity.adventure_id, "title": entity.title,
+            "kind": kind.value, "id": entity.adventure_id, "version": entity.provenance.version, "title": entity.title,
             "setting_id": entity.setting_id, "level_min": entity.levels.minimum, "level_max": entity.levels.maximum,
             "author_ids": list(entity.author_ids), "tags": list(entity.tags), "monster_ids": list(entity.monster_ids),
             "prev_adventure_id": entity.prev_adventure_id, "next_adventure_id": entity.next_adventure_id,

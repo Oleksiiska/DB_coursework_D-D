@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,10 +21,12 @@ from app.presentation.rest.controllers import (
     AnalyticsController,
     CardController,
     ErrorTranslator,
+    LogController,
     SearchController,
     StatisticsController,
+    log_query,
 )
-from app.presentation.stream import StatsStream
+from app.presentation.stream import LogStream, StatsStream
 
 #: Статична сторінка без етапу збирання: index.html, app.js, styles.css, Chart.js
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
@@ -68,6 +71,13 @@ class RateRequest(BaseModel):
     documents_per_second: int
 
 
+class LogLevelRequest(BaseModel):
+    """Тіло POST /api/logs/level; порожній рівень — рівень із конфігурації."""
+
+    logger: str
+    level: str | None = None
+
+
 class RouteRegistry:
     """Маршрути API, їхні контролери й вхідні порти (таблиця 4.15)."""
 
@@ -84,6 +94,10 @@ class RouteRegistry:
         ("GET", "/api/stats/stream", "StatsStream → GetLiveStatsUseCase"),
         ("GET", "/api/rate", "AdminController → ConfigureRateUseCase"),
         ("POST", "/api/rate", "AdminController → ConfigureRateUseCase"),
+        ("GET", "/api/logs", "LogController → SearchLogsUseCase"),
+        ("GET", "/api/logs/stream", "LogStream → TailLogsUseCase"),
+        ("GET", "/api/logs/levels", "LogController → GetLogLevelsUseCase"),
+        ("POST", "/api/logs/level", "LogController → ConfigureLogLevelUseCase"),
         ("GET", "/", "статичні файли"),
         ("GET", "/static/…", "статичні файли"),
     )
@@ -95,6 +109,8 @@ class RouteRegistry:
         self._analytics: AnalyticsController | None = None
         self._admin: AdminController | None = None
         self._stream: StatsStream | None = None
+        self._logs: LogController | None = None
+        self._log_stream: LogStream | None = None
         self._errors = ErrorTranslator()
 
     def bind(self, use_cases: Any) -> None:
@@ -107,6 +123,8 @@ class RouteRegistry:
         self._analytics = AnalyticsController(use_cases.niche_analytics)
         self._admin = AdminController(use_cases.configure_rate)
         self._stream = StatsStream(use_cases.live_stats)
+        self._logs = LogController(use_cases.search_logs, use_cases.log_levels, use_cases.configure_log_level)
+        self._log_stream = LogStream(use_cases.tail_logs)
 
     def register(self, app: FastAPI, data_dir: Path | None = None) -> None:
         """Маршрути таблиці 4.15, статичні файли та переклад помилок.
@@ -220,6 +238,42 @@ class RouteRegistry:
         @app.post("/api/rate")
         async def set_rate(body: RateRequest) -> dict:
             return await registry._admin.set_rate(body.model_dump())
+
+        @app.get("/api/logs")
+        async def search_logs(
+            level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG",
+            logger: str | None = None,
+            process: str | None = None,
+            q: str | None = None,
+            since: datetime | None = None,
+            before: str | None = None,
+            limit: int = Query(200, ge=1, le=500),
+        ) -> dict:
+            return await registry._logs.search({"level": level, "logger": logger, "process": process, "q": q,
+                                                "since": since, "before": before, "limit": limit})
+
+        @app.get("/api/logs/stream")
+        async def log_stream(
+            level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG",
+            logger: str | None = None,
+            process: str | None = None,
+            q: str | None = None,
+        ) -> StreamingResponse:
+            query = log_query({"level": level, "logger": logger, "process": process, "q": q})
+            query.validate()
+            return StreamingResponse(
+                registry._log_stream.events(query),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        @app.get("/api/logs/levels")
+        async def log_levels() -> dict:
+            return await registry._logs.levels()
+
+        @app.post("/api/logs/level")
+        async def set_log_level(body: LogLevelRequest) -> dict:
+            return await registry._logs.set_level(body.model_dump())
 
         @app.get("/", include_in_schema=False)
         async def index() -> FileResponse:

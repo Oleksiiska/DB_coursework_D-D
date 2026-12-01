@@ -1,0 +1,41 @@
+# Видалення даних з консолі (tools/purge): той самий образ, що й система,
+# у мережі кластера docker-compose.cluster.yml. Запуск — scripts/purge.ps1
+# або scripts/purge.sh з параметрами засобу, наприклад:
+#
+#   docker compose -f docker-compose.cluster.yml -f docker-compose.purge.yml \
+#     run --rm purge --kind adventure --origin generated
+#
+# Каталог tools/ в образ не входить (таблиця 4.6), тому монтується лише для читання.
+services:
+  purge:
+    build: .
+    image: dnd-adventures-app:0.1
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    entrypoint: ["python", "-m", "tools.purge"]
+    networks: [backend]
+    environment:
+      MONGO_URI: mongodb://mongos:27017
+      MONGO_DATABASE: dnd
+      SEARCH_URL: http://elasticsearch:9200
+      GRAPH_URI: bolt://neo4j:7687
+      CACHE_URL: redis://redis:6379
+      QUEUE_URL: redis://redis:6379
+      LOG_STREAM_URL: redis://redis:6379
+      SHARD_COUNT: "3"
+      LOG_DIR: /app/logs
+      LOG_LEVEL: ${LOG_LEVEL:-}
+    volumes:
+      - ./tools:/app/tools:ro
+      - ./logs:/app/logs
+      - ./config:/app/config:ro
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      mongos:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

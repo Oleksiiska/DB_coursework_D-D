@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 24.11.2026 · побудовано з вихідного коду
+станом на 01.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
@@ -34,6 +34,8 @@ class SearchResultDTO <<DTO>> #E2D8F3 {
   +latency_ms: int
   +normalized_query: str
   +tag_counts: dict[str, int]
+  +unavailable: int
+  +unavailable_partitions: list[str]
 }
 interface SearchUseCase <<вхідний порт>> #E2D8F3 {
   +handle(query): SearchResultDTO
@@ -69,6 +71,7 @@ interface CrudRepository <<вихідний порт>> #D2EADF {
 interface MetricsSink <<вихідний порт>> #D2EADF {
   +record_query(entry)
   +inc(counter, amount)
+  +inc_many(counters)
   +observe_latency(operation, milliseconds)
   +snapshot(): dict
 }

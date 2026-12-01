@@ -7,14 +7,17 @@
 
 from __future__ import annotations
 
-from typing import AsyncIterator, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import Any, AsyncIterator, Mapping, Protocol, Sequence, TypeVar, runtime_checkable
 
 from app.domain.entities import Adventure, Encounter, Monster, PlayerCharacter, SearchLogEntry
 from app.domain.values import (
     CatalogDimension,
     CatalogScope,
+    DocumentKind,
+    LogRecord,
     MergedAggregate,
     Page,
+    PurgeCriteria,
     QueuedBatch,
     ReadSnapshot,
     SearchHits,
@@ -321,6 +324,10 @@ class MetricsSink(Protocol):
     async def inc(self, counter: str, amount: int = 1) -> None:
         ...
 
+    async def inc_many(self, counters: Mapping[str, int]) -> None:
+        """Кілька лічильників одним зверненням — підсумки етапів пакета (п. 4.8)."""
+        ...
+
     async def observe_latency(self, operation: str, milliseconds: int) -> None:
         ...
 
@@ -341,4 +348,154 @@ class DataQualityLog(Protocol):
         ...
 
     async def unknown_term(self, vocabulary: str, term: str) -> None:
+        ...
+
+
+# --------------------------------------------------------------------------
+# Доступність розділів і відкладений запис (п. 4.4)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class StorageHealth(Protocol):
+    """Стан розділів документного сховища, яким його бачить процес.
+
+    Розділ — зона шардованої колекції («zone2») або первинний шард
+    нешардованих колекцій («primary»). Розділ, на якому запис чи читання
+    щойно впали, вважається недоступним до спроби-перевірки.
+    """
+
+    async def available(self, partition: str) -> bool:
+        """Звертатися до розділу варто: він доступний або настав час перевірки."""
+        ...
+
+    async def confirmed(self, partition: str) -> bool:
+        """Розділ доступний без застережень: останнє звернення вдалося."""
+        ...
+
+    async def snapshot(self) -> dict[str, dict]:
+        """Недоступні розділи: з якого часу, остання помилка, наступна перевірка."""
+        ...
+
+
+@runtime_checkable
+class DeferredQueue(Protocol):
+    """Відкладені частини пакетів — документи недоступних розділів.
+
+    Частина чекає поза основною чергою й повертається в неї, коли розділ
+    знову доступний; поки вона чекає, пакет, з якого її взято, уже
+    підтверджено, тож документи не губляться й не блокують решту запису.
+    """
+
+    async def defer(self, topic: str, documents: Sequence[dict], partitions: Sequence[str],
+                    attempt: int, delay_seconds: float, reason: str) -> None:
+        ...
+
+    async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
+        """Відкладені частини в порядку готовності: id, partitions, attempt, due, documents_count."""
+        ...
+
+    async def release(self, topic: str, entry_id: str) -> bool:
+        """Атомарне повернення частини в основну чергу; False — її вже повернув інший процес."""
+        ...
+
+    async def deferred_depth(self, topic: str) -> tuple[int, int]:
+        """Скільки частин і документів чекають відновлення розділів."""
+        ...
+
+
+# --------------------------------------------------------------------------
+# Видалення даних (консольний засіб tools/purge)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class DocumentEraser(Protocol):
+    """Видалення з документного сховища — окремий вузький порт: сценаріям
+    читання й запису він не потрібен."""
+
+    async def count_matching(self, criteria: PurgeCriteria) -> int:
+        ...
+
+    async def key_batches(self, criteria: PurgeCriteria, batch_size: int,
+                          fields: Sequence[str] = ()) -> AsyncIterator[list[dict]]:
+        """Документи (ключ і вказані поля) пакетами за зростанням ключа —
+        видалення можна перервати й продовжити."""
+        ...
+
+    async def delete_keys(self, keys: Sequence[str]) -> int:
+        ...
+
+    async def delete_all(self) -> int:
+        ...
+
+
+@runtime_checkable
+class IndexEraser(Protocol):
+    async def delete_many(self, document_ids: Sequence[str]) -> int:
+        ...
+
+    async def delete_all(self) -> int:
+        ...
+
+
+@runtime_checkable
+class GraphEraser(Protocol):
+    async def delete_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> int:
+        """Вузли виду разом із ребрами; для тегів ключ — назва тегу."""
+        ...
+
+    async def remove_participations(self, rows: Sequence[dict]) -> int:
+        """Записи участі: мітки екземплярів знімаються з ребер зустріч — монстр."""
+        ...
+
+    async def prune_co_authors(self, author_ids: Sequence[str]) -> int:
+        """Ребра співавторства, яких більше не підтримує жодна спільна пригода."""
+        ...
+
+    async def delete_all(self) -> int:
+        ...
+
+
+@runtime_checkable
+class CacheEraser(Protocol):
+    async def delete_prefix(self, prefix: str) -> int:
+        ...
+
+
+# --------------------------------------------------------------------------
+# Спостереження: журнал подій процесів і розмір сховищ (п. 4.10)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class LogJournal(Protocol):
+    """Спільний журнал подій усіх процесів і керування рівнями журналів."""
+
+    async def read_backward(self, before: str | None, count: int) -> list[LogRecord]:
+        """Записи, старші за `before` (None — від найновішого), від новіших до старіших."""
+        ...
+
+    async def read_forward(self, after: str, count: int, block_ms: int) -> list[LogRecord]:
+        """Записи, новіші за `after` («$» — лише ті, що з'являться); чекає до `block_ms`."""
+        ...
+
+    async def levels(self) -> dict[str, str]:
+        """Перевизначені рівні: підсистема → рівень."""
+        ...
+
+    async def set_level(self, logger: str, level: str | None) -> None:
+        """Перевизначення рівня підсистеми; None — повернути рівень із конфігурації."""
+        ...
+
+    async def processes(self) -> list[dict]:
+        """Процеси, що пишуть у журнал: назва, хост, коли подавали сигнал, рівні, які застосовано."""
+        ...
+
+
+@runtime_checkable
+class StorageInspector(Protocol):
+    """Розмір сховищ і диска — для діагностики падіння швидкості запису."""
+
+    async def snapshot(self) -> dict[str, Any]:
         ...

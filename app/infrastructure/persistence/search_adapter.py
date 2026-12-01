@@ -171,6 +171,11 @@ class SearchIndexAdapter:
     async def index_many(self, documents: Sequence[dict]) -> int:
         """Пакетна індексація; повторна індексація того самого ключа перезаписує документ.
 
+        Документ із версією (`_version`, п. 4.4) індексується із зовнішньою
+        версією external_gte: рушій приймає ту саму або новішу версію, а
+        старішу відхиляє відповіддю 409 — запізнілий пакет не затирає
+        новішого документа. Такі відмови — не помилка: їх лише рахує журнал.
+
         Як і в основному сховищі, помилка окремого документа (відповідь 4xx —
         значення не відповідає відображенню поля) не зупиняє решту пакета, а
         перевантаження чи збій рушія (429, 5xx) піднімається як ConnectionError:
@@ -181,19 +186,29 @@ class SearchIndexAdapter:
         if not documents:
             return 0
         fields = self._definition["properties"].keys()
-        actions = [
-            {
+        actions = []
+        for document in documents:
+            action = {
                 "_op_type": "index",
                 "_index": self._index_name,
                 "_id": document["id"],
                 "_source": {k: _plain(document.get(k)) for k in fields if document.get(k) is not None},
             }
-            for document in documents
-        ]
+            version = int(document.get("_version") or 0)
+            if version > 0:
+                action["version"] = version
+                action["version_type"] = "external_gte"
+            actions.append(action)
         started = time.perf_counter()
         success, errors = await async_bulk(self._client, actions, chunk_size=500, raise_on_error=False)
         if errors:
             items = [next(iter(error.values()), {}) for error in errors]
+            stale = [item for item in items if item.get("status") == 409]
+            if stale:
+                log.debug("%s: застарілих версій пропущено: %d", self._index_name, len(stale))
+                success += len(stale)
+            items = [item for item in items if item.get("status") != 409]
+            errors = items
             transient = [item for item in items if item.get("status", 500) >= 500 or item.get("status") == 429]
             if transient:
                 first = transient[0]
@@ -201,15 +216,52 @@ class SearchIndexAdapter:
                     f"{self._index_name}: {(first.get('error') or {}).get('type', 'помилка індексації')} "
                     f"(код {first.get('status')}, не проіндексовано {len(errors)} з {len(actions)})"
                 )
-            first = items[0]
-            log.warning("%s: документів не проіндексовано: %d (%s: %s)", self._index_name, len(errors),
-                        first.get("_id"), (first.get("error") or {}).get("reason", "помилка документа"))
+            if items:
+                first = items[0]
+                log.warning("%s: документів не проіндексовано: %d (%s: %s)", self._index_name, len(items),
+                            first.get("_id"), (first.get("error") or {}).get("reason", "помилка документа"))
         log.debug("%s: проіндексовано %d — %.0f мс", self._index_name, success, (time.perf_counter() - started) * 1000)
         return success
 
     async def delete(self, document_id: str) -> bool:
         response = await self._client.options(ignore_status=404).delete(index=self._index_name, id=document_id)
         return response.get("result") == "deleted"
+
+    # --- видалення (порт IndexEraser, tools/purge) ---
+
+    async def delete_many(self, document_ids: Sequence[str]) -> int:
+        """Видалення пакетом; відсутні документи (404) — не помилка."""
+        from elasticsearch.helpers import async_bulk
+
+        if not document_ids:
+            return 0
+        actions = [{"_op_type": "delete", "_index": self._index_name, "_id": i} for i in document_ids]
+        deleted, errors = await async_bulk(self._client, actions, chunk_size=1000, raise_on_error=False)
+        failures = [next(iter(e.values()), {}) for e in errors]
+        failures = [f for f in failures if f.get("status") != 404]
+        if failures:
+            raise ConnectionError(f"{self._index_name}: не видалено {len(failures)} документів "
+                                  f"(код {failures[0].get('status')})")
+        return deleted
+
+    async def delete_all(self) -> int:
+        """Усі документи індексу запитом delete_by_query без зміни відображення:
+        індекс не перестворюється, тож запис, що триває, не створить його
+        з автоматичним відображенням. Задача виконується у фоні рушія, а
+        стан опитується раз на 2 с."""
+        import asyncio
+
+        if not await self._client.indices.exists(index=self._index_name):
+            return 0
+        task = await self._client.delete_by_query(
+            index=self._index_name, query={"match_all": {}}, conflicts="proceed", refresh=True,
+            wait_for_completion=False, slices="auto")
+        task_id = task["task"]
+        while True:
+            status = await self._client.tasks.get(task_id=task_id)
+            if status.get("completed"):
+                return int(((status.get("response") or {}).get("deleted")) or 0)
+            await asyncio.sleep(2)
 
     def _build_filter_clause(self, spec: SearchSpecification) -> list[dict[str, Any]]:
         """Фільтри груп 2 і 3: без обчислення релевантності, кешуються рушієм.

@@ -13,6 +13,8 @@ from typing import Any
 
 from app.application.dto import (
     CampaignQueryDTO,
+    LogLevelSettingDTO,
+    LogQueryDTO,
     NicheQueryDTO,
     PlayStatisticsQueryDTO,
     RateSettingDTO,
@@ -20,14 +22,17 @@ from app.application.dto import (
     dto_to_dict,
 )
 from app.application.ports import (
+    ConfigureLogLevelUseCase,
     ConfigureRateUseCase,
     GetAdventureCardUseCase,
     GetAuthorCardUseCase,
     GetCharacterCardUseCase,
+    GetLogLevelsUseCase,
     GetMonsterCardUseCase,
     GetNicheAnalyticsUseCase,
     GetPlayStatisticsUseCase,
     GetRecommendationsUseCase,
+    SearchLogsUseCase,
     SearchUseCase,
 )
 log = logging.getLogger("api")
@@ -156,6 +161,40 @@ class AdminController:
         return dto_to_dict(await self._configure_rate.current())
 
 
+class LogController:
+    """`GET /api/logs`, `GET /api/logs/levels`, `POST /api/logs/level` —
+    сервісне вікно «Журнал» (п. 4.10)."""
+
+    def __init__(self, search_logs: SearchLogsUseCase, log_levels: GetLogLevelsUseCase,
+                 configure_log_level: ConfigureLogLevelUseCase) -> None:
+        self._search_logs = search_logs
+        self._log_levels = log_levels
+        self._configure_log_level = configure_log_level
+
+    async def search(self, params: dict[str, Any]) -> dict[str, Any]:
+        return dto_to_dict(await self._search_logs.handle(log_query(params)))
+
+    async def levels(self) -> dict[str, Any]:
+        return dto_to_dict(await self._log_levels.handle())
+
+    async def set_level(self, payload: dict[str, Any]) -> dict[str, Any]:
+        setting = LogLevelSettingDTO(logger=str(payload.get("logger") or ""), level=payload.get("level") or None)
+        return dto_to_dict(await self._configure_log_level.handle(setting))
+
+
+def log_query(params: dict[str, Any]) -> LogQueryDTO:
+    """Параметри запиту журналу → LogQueryDTO; рівень і межу перевіряє сценарій."""
+    return LogQueryDTO(
+        level=str(params.get("level") or "DEBUG").upper(),
+        logger=params.get("logger") or None,
+        process=params.get("process") or None,
+        text=params.get("q") or None,
+        since=params.get("since"),
+        before=params.get("before") or None,
+        limit=int(params.get("limit") or 200),
+    )
+
+
 class ErrorTranslator:
     """Переклад доменних помилок у коди відповіді.
 
@@ -167,11 +206,15 @@ class ErrorTranslator:
         "ValidationError": 422,
         "UnknownVocabularyTerm": 422,
         "DomainError": 500,
+        "StorageUnavailable": 503,
+        "ConnectionError": 503,
     }
 
     def to_response(self, error: Exception) -> tuple[int, dict[str, Any]]:
         """Код за найближчим відомим класом помилки в ієрархії; невідома
-        помилка — 500 і запис рівня ERROR (таблиця 4.17)."""
+        помилка — 500 і запис рівня ERROR (таблиця 4.17). Недоступне
+        сховище чи його розділ — 503 і попередження: це стан середовища,
+        а не помилка коду (п. 4.4)."""
         for cls in type(error).__mro__:
             if cls.__name__ in self.MAPPING:
                 status = self.MAPPING[cls.__name__]
@@ -182,6 +225,11 @@ class ErrorTranslator:
         reasons = getattr(error, "reasons", None)
         if reasons:
             body["reasons"] = list(reasons)
-        if status >= 500:
+        partitions = getattr(error, "partitions", None)
+        if partitions:
+            body["partitions"] = list(partitions)
+        if status == 503:
+            log.warning("сховище недоступне: %s", error)
+        elif status >= 500:
             log.error("необроблений виняток у сценарії: %s: %s", type(error).__name__, error, exc_info=error)
         return status, body

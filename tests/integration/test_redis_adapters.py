@@ -76,7 +76,6 @@ async def test_stream_queue_acknowledges_deletes_and_redelivers(redis) -> None:
     assert await queue.queue_depth("documents") == 1  # XACK + XDEL: довжина — ще не записані пакети
     lost = await consumer.__anext__()  # процес «упав» до підтвердження
     await consumer.aclose()
-    other = QueueAdapter(redis, "worker-2")
-    other.CLAIM_IDLE_MS = 0
+    other = QueueAdapter(redis, "worker-2", claim_idle_ms=0)
     reclaimed = await other.consume("documents").__anext__()
     assert reclaimed.batch_id == lost.batch_id and reclaimed.documents == [{"kind": "monster", "name": "Orc"}]

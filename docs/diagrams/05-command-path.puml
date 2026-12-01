@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 24.11.2026 · побудовано з вихідного коду
+станом на 01.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
@@ -21,26 +21,45 @@ class GeneratorWorker <<процес>> #FCE9B8
 class IngestWorker <<процес>> #FCE9B8
 class StorageCheck <<процес>> #FCE9B8
 class AdminController <<контролер>> #F1E0C0
+class LogController <<контролер>> #F1E0C0
+class ConfigureLogLevelHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
 class IngestDocumentHandler <<обробник>> #E2D8F3
+class MonitorStorageHandler <<обробник>> #E2D8F3
+class PurgeDocumentsHandler <<обробник>> #E2D8F3
+interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
 interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
+interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
+interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
+interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DocumentEraser <<вихідний порт>> #D2EADF
 interface DocumentSource <<вихідний порт>> #D2EADF
 interface EventConsumer <<вихідний порт>> #D2EADF
 interface EventPublisher <<вихідний порт>> #D2EADF
+interface GraphEraser <<вихідний порт>> #D2EADF
 interface GraphRepository <<вихідний порт>> #D2EADF
+interface IndexEraser <<вихідний порт>> #D2EADF
+interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
+interface StorageHealth <<вихідний порт>> #D2EADF
+interface StorageInspector <<вихідний порт>> #D2EADF
 class DocumentValidator <<служба>> #D2EADF
 class EnvironmentClassifier <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
+ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
 ConfigureRateUseCase <|.. ConfigureRateHandler
 IngestDocumentUseCase <|.. IngestDocumentHandler
+MonitorStorageUseCase <|.. MonitorStorageHandler
+PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
 AdminController --> ConfigureRateUseCase
+ConfigureLogLevelHandler --> LogJournal
 ConfigureRateHandler --> CacheStore
 CrawlerWorker --> DocumentSource
 CrawlerWorker --> EventPublisher
@@ -61,8 +80,20 @@ IngestDocumentHandler --> MetricsSink
 IngestDocumentHandler --> "*" SearchIndex : реєстр
 IngestDocumentHandler --> ShardKeyService
 IngestDocumentHandler --> VocabularyNormalizer
+IngestWorker --> "0..1" DeferredQueue
 IngestWorker --> EventConsumer
+IngestWorker --> "0..1" EventPublisher
 IngestWorker --> IngestDocumentUseCase
+IngestWorker --> "0..1" StorageHealth
+LogController --> ConfigureLogLevelUseCase
+MonitorStorageHandler --> CacheStore
+MonitorStorageHandler --> StorageInspector
+PurgeDocumentsHandler --> CacheEraser
+PurgeDocumentsHandler --> "*" DocumentEraser : реєстр
+PurgeDocumentsHandler --> EventPublisher
+PurgeDocumentsHandler --> GraphEraser
+PurgeDocumentsHandler --> "*" IndexEraser : реєстр
+PurgeDocumentsHandler --> ShardKeyService
 StorageCheck --> CrudRepository : [Adventure]
 StorageCheck --> ShardKeyService
 legend right

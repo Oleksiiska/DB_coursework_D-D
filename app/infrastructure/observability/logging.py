@@ -25,6 +25,11 @@ class LoggingConfigurator:
     сторонніх бібліотек: LOG_LEVEL=DEBUG вмикає тривалість звернень до
     сховищ, а pymongo, neo4j й інші лишаються на WARNING. Замість {process}
     у назві файлу підставляється ім'я процесу.
+
+    Якщо задано адресу спільного журналу (LOG_STREAM_URL), до кореневого
+    журналу додається ще й обробник RedisLogHandler: записи всіх процесів
+    потрапляють у сервісне вікно інтерфейсу, а рівні можна змінювати на
+    льоту, без перезапуску контейнера.
     """
 
     LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -40,10 +45,16 @@ class LoggingConfigurator:
         log_dir: str | Path | None = None,
         process: str = "app",
         config_path: str | Path | None = None,
+        stream_url: str | None = None,
+        stream_maxlen: int = 100_000,
     ) -> None:
         self._log_dir = Path(log_dir) if log_dir else None
         self._process = process
         self._config_path = Path(config_path) if config_path else None
+        #: Адреса Redis для спільного журналу всіх процесів; None — лише файл і вивід
+        self._stream_url = stream_url
+        self._stream_maxlen = stream_maxlen
+        self.stream_handler: Any = None
 
     def configure(self, level: str | None = None) -> Path | None:
         """Налаштовує журнали; повертає шлях до файлу журналу процесу."""
@@ -63,6 +74,13 @@ class LoggingConfigurator:
                 if not self._is_quiet(name):
                     logger["level"] = level
         logging.config.dictConfig(config)
+        if self._stream_url:
+            from app.infrastructure.observability.log_stream import RedisLogHandler
+
+            app_loggers = [name for name in config.get("loggers", {}) if not self._is_quiet(name)]
+            self.stream_handler = RedisLogHandler(self._stream_url, self._process, app_loggers, self._stream_maxlen)
+            logging.getLogger().addHandler(self.stream_handler)
+            self.stream_handler.start()
         return path
 
     @classmethod

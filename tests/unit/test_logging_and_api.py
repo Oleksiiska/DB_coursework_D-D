@@ -13,6 +13,7 @@ import yaml
 
 from app.application.dto import LiveStatsDTO, NicheReportDTO, RateSettingDTO, SearchResultDTO
 from app.domain.errors import EntityNotFound, ValidationError
+from app.domain.values import LogRecord
 from app.infrastructure.config import Container, Settings
 from app.infrastructure.observability import LoggingConfigurator
 
@@ -109,6 +110,20 @@ class _Niches:
                               generated_at=datetime.now(timezone.utc))
 
 
+def _log(sequence: int, level: str, logger: str, message: str, process: str = "ingest-worker-a") -> LogRecord:
+    return LogRecord(f"1764500000{sequence:03d}-0", datetime(2026, 11, 30, 12, 0, sequence, tzinfo=timezone.utc),
+                     level, logger, process, message)
+
+
+JOURNAL = [
+    _log(1, "INFO", "ingest", "пакет від generated:adventure: отримано 500, збережено 500"),
+    _log(2, "DEBUG", "db.mongo", "adventures.add_many 500 док. — 120 мс"),
+    _log(3, "WARNING", "db.mongo", "розділ zone2 досі недоступний"),
+    _log(4, "ERROR", "ingest", "пакет 1-0 не записано: shard2 unreachable"),
+    _log(5, "INFO", "search", "adventures «cursed village» — FOUND", process="api"),
+]
+
+
 @pytest.fixture
 def client():
     from fastapi import FastAPI
@@ -116,13 +131,19 @@ def client():
 
     from app.presentation.rest import RouteRegistry
 
+    from app.application.commands import ConfigureLogLevelHandler
+    from app.application.queries import GetLogLevelsHandler, SearchLogsHandler, TailLogsHandler
+    from tests.unit.fakes import FakeLogJournal
+
     registry = RouteRegistry()
     missing = _Missing()
+    journal = FakeLogJournal(JOURNAL)
     registry.bind(SimpleNamespace(
         search_adventures=_Search(), search_monsters=_Search(), search_encounters=_Search(),
         adventure_card=missing, monster_card=missing, character_card=missing, author_card=missing,
         recommendations=missing, play_statistics=missing, niche_analytics=_Niches(), live_stats=_Live(),
-        configure_rate=_Rate(),
+        configure_rate=_Rate(), search_logs=SearchLogsHandler(journal), tail_logs=TailLogsHandler(journal),
+        log_levels=GetLogLevelsHandler(journal), configure_log_level=ConfigureLogLevelHandler(journal),
     ))
     app = FastAPI()
     registry.register(app, data_dir=PROJECT / "app" / "data")
@@ -134,8 +155,41 @@ def test_routes_of_table_4_15(client) -> None:
     for path in ("/api/search/{kind}", "/api/adventures/{adventure_id}", "/api/monsters/{monster_id}",
                  "/api/characters/{character_id}", "/api/authors/{author_id}", "/api/adventures/{adventure_id}/similar",
                  "/api/adventures/{adventure_id}/chain", "/api/statistics/{report}", "/api/analytics/niches",
-                 "/api/stats/stream", "/api/rate", "/"):
+                 "/api/stats/stream", "/api/rate", "/api/logs", "/api/logs/stream", "/api/logs/levels",
+                 "/api/logs/level", "/"):
         assert path in paths, path
+
+
+def test_log_window_routes(client) -> None:
+    """Сервісне вікно «Журнал» (п. 4.10): пошук за рівнем, підсистемою з
+    дочірніми, процесом і текстом; сторінки від новіших до старіших; зміна
+    рівня на льоту й повернення рівня з конфігурації."""
+    page = client.get("/api/logs", params={"level": "WARNING"}).json()
+    assert [r["message"][:5] for r in page["items"]] == ["пакет", "розді"] and page["exhausted"]
+    assert [r["logger"] for r in client.get("/api/logs", params={"logger": "db"}).json()["items"]] == [
+        "db.mongo", "db.mongo"]
+    assert len(client.get("/api/logs", params={"q": "ZONE2"}).json()["items"]) == 1
+    assert client.get("/api/logs", params={"process": "api"}).json()["items"][0]["logger"] == "search"
+    first = client.get("/api/logs", params={"limit": 2}).json()
+    assert len(first["items"]) == 2 and first["next_before"] == first["items"][-1]["id"]
+    rest = client.get("/api/logs", params={"limit": 10, "before": first["next_before"]}).json()
+    assert len(rest["items"]) == 3 and rest["exhausted"]
+    assert client.get("/api/logs", params={"level": "TRACE"}).status_code == 422
+    levels = client.post("/api/logs/level", json={"logger": "db", "level": "debug"}).json()
+    assert levels["overrides"] == {"db": "DEBUG"} and "db.mongo" in levels["subsystems"]
+    assert client.post("/api/logs/level", json={"logger": "pymongo", "level": "DEBUG"}).status_code == 422
+    assert client.post("/api/logs/level", json={"logger": "db"}).json()["overrides"] == {}
+    assert client.get("/api/logs/levels").json()["processes"][0]["process"] == "api"
+
+
+def test_storage_unavailable_is_503_and_a_warning(caplog) -> None:
+    from app.domain.errors import StorageUnavailable
+    from app.presentation.rest import ErrorTranslator
+
+    with caplog.at_level(logging.WARNING):
+        status, body = ErrorTranslator().to_response(StorageUnavailable("розділ zone2 недоступний", ("zone2",)))
+    assert status == 503 and body["partitions"] == ["zone2"]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 def test_search_and_error_translation(client) -> None:

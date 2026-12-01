@@ -20,6 +20,7 @@ from app.domain.values import (
     CatalogDimension,
     CatalogScope,
     EncounterFilters,
+    LOG_LEVELS,
     MonsterFilters,
     NicheOrder,
     NicheStats,
@@ -465,6 +466,10 @@ class SearchResultDTO(Generic[TCard]):
     #: Кількість пригод за кожним тегом у видачі — насиченість тем
     #: (група запитів 2, таблиця 1.2); для монстрів і зустрічей порожня
     tag_counts: dict[str, int] = field(default_factory=dict)
+    #: Скільки знайдених рушієм документів сторінки не показано, бо їхні
+    #: розділи документного сховища недоступні (п. 4.4); така видача не кешується
+    unavailable: int = 0
+    unavailable_partitions: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -629,6 +634,13 @@ class IngestReport:
     graph_edges: int = 0
     unknown_terms: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    #: Тривалість етапів, мс: prepare, write (запис паралельно в три
+    #: сховища), mongo, es, neo4j і other — решта (п. 4.8)
+    stage_ms: dict[str, int] = field(default_factory=dict)
+    #: Документи недоступних розділів у вигляді, в якому їх отримано з
+    #: черги, — для відкладеного запису (п. 4.4)
+    deferred: list[dict] = field(default_factory=list)
+    deferred_partitions: tuple[str, ...] = ()
 
     @property
     def throughput(self) -> float:
@@ -674,6 +686,18 @@ class LiveStatsDTO:
     recent_queries: list[QueryLogItemDTO] = field(default_factory=list)
     fill: dict[str, dict[str, float | None]] = field(default_factory=dict)
     crawler_stage: dict[str, Any] | None = None
+    #: Середня тривалість етапів пакета за останні 5 с, мс: total, prepare,
+    #: mongo, es, neo4j, other; batches — пакетів за секунду (п. 4.8)
+    pipeline: dict[str, float | None] = field(default_factory=dict)
+    #: Розмір сховищ і диска — останній зріз, що його раз на 30 с робить API
+    storage: dict[str, Any] | None = None
+    #: Недоступні розділи документного сховища: розділ → з якого часу, помилка, процес
+    partitions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Відкладені частини пакетів і документи в них — чекають відновлення розділів
+    deferred_batches: int = 0
+    deferred_documents: int = 0
+    #: Кількість документів на шардах — з останнього вдалого підрахунку
+    shards_stale: bool = False
 
     #: Поля пригод із неповним покриттям у каталозі (таблиця А.2), для яких
     #: панель показує заповненість окремо для зібраних і згенерованих
@@ -794,3 +818,139 @@ __all__ = [
     "dto_from_dict",
     "dto_to_dict",
 ]
+
+
+# --------------------------------------------------------------------------
+# Журнал подій процесів (п. 4.10)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class LogQueryDTO:
+    """Пошук у журналі: рівень не нижчий за `level`, підсистема з дочірніми,
+    процес, підрядок; `before` — ідентифікатор, старіше за який шукати
+    (наступна сторінка), `since` — не раніше цього часу."""
+
+    level: str = "DEBUG"
+    logger: str | None = None
+    process: str | None = None
+    text: str | None = None
+    since: datetime | None = None
+    before: str | None = None
+    limit: int = 200
+
+    MAX_LIMIT: ClassVar[int] = 500
+
+    def validate(self) -> None:
+        reasons = []
+        if str(self.level).upper() not in LOG_LEVELS:
+            reasons.append(f"level: один із {', '.join(LOG_LEVELS)}")
+        if not 1 <= self.limit <= self.MAX_LIMIT:
+            reasons.append(f"limit: від 1 до {self.MAX_LIMIT}")
+        if reasons:
+            raise ValidationError("logs", reasons)
+
+
+@dataclass(slots=True)
+class LogRecordDTO:
+    id: str
+    time: datetime
+    level: str
+    logger: str
+    process: str
+    message: str
+
+
+@dataclass(slots=True)
+class LogPageDTO:
+    """Сторінка журналу від новіших записів до старіших. `next_before` —
+    звідки продовжити; `scanned` — скільки записів переглянуто; `exhausted` —
+    журнал переглянуто до найстарішого збереженого запису."""
+
+    items: list[LogRecordDTO] = field(default_factory=list)
+    next_before: str | None = None
+    scanned: int = 0
+    exhausted: bool = False
+
+
+#: Підсистеми журналу (п. 4.10): «root» — усі журнали застосунку разом
+LOG_SUBSYSTEMS: tuple[str, ...] = (
+    "root", "api", "search", "analytics", "ingest", "generator", "crawler", "csv-loader", "storage-check",
+    "launcher", "purge", "db", "db.mongo", "db.es", "db.neo4j", "db.redis",
+)
+
+
+@dataclass(slots=True)
+class LogTailDTO:
+    """Нові записи журналу після `cursor` (від старіших до новіших) і курсор,
+    з якого продовжити; записи, що не підходять під умови, вже відкинуто."""
+
+    items: list[LogRecordDTO] = field(default_factory=list)
+    cursor: str = "0-0"
+
+
+@dataclass(slots=True)
+class LogLevelSettingDTO:
+    """Зміна рівня підсистеми на льоту; level = None — рівень із конфігурації."""
+
+    logger: str
+    level: str | None = None
+
+    def validate(self, subsystems: tuple[str, ...]) -> None:
+        reasons = []
+        if self.logger not in subsystems:
+            reasons.append(f"logger: одна з підсистем {', '.join(subsystems)}")
+        if self.level is not None and str(self.level).upper() not in LOG_LEVELS:
+            reasons.append(f"level: один із {', '.join(LOG_LEVELS)} або порожньо")
+        if reasons:
+            raise ValidationError("log-level", reasons)
+
+
+@dataclass(slots=True)
+class LogLevelsDTO:
+    """Підсистеми, перевизначені рівні й процеси, що пишуть у журнал."""
+
+    subsystems: list[str] = field(default_factory=list)
+    overrides: dict[str, str] = field(default_factory=dict)
+    processes: list[dict[str, Any]] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# Видалення даних (tools/purge)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class PurgeRequestDTO:
+    """Що видалити й як: без `execute` — лише план (скільки документів
+    підпадає під умови), нічого не видаляється."""
+
+    criteria: Any
+    execute: bool = False
+    batch_size: int = 2000
+
+    def validate(self, zone_count: int) -> None:
+        reasons = list(self.criteria.validate(zone_count))
+        if not 100 <= self.batch_size <= 20_000:
+            reasons.append("batch_size: від 100 до 20 000")
+        if reasons:
+            raise ValidationError("purge", reasons)
+
+
+@dataclass(slots=True)
+class PurgeReportDTO:
+    """План або підсумок видалення: документи за видом у документному
+    сховищі й видалене з індексу, графа й кешу."""
+
+    description: str
+    executed: bool
+    matched: dict[str, int] = field(default_factory=dict)
+    deleted: dict[str, int] = field(default_factory=dict)
+    index_deleted: int = 0
+    graph_deleted: int = 0
+    cache_deleted: int = 0
+    deferred_deleted: int = 0
+    recounted: dict[str, int] = field(default_factory=dict)
+    queue_depth: int = 0
+    elapsed_seconds: float = 0.0
+    remaining: dict[str, int] = field(default_factory=dict)

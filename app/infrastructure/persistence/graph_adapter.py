@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import random
 import time
 from collections import defaultdict
 from typing import Any, Sequence
+
+from app.domain.values import DocumentKind
 
 log = logging.getLogger("db.neo4j")
 
@@ -23,30 +28,64 @@ SCHEMA = (
 
 #: Ідемпотентне оновлення вузлів і ребер пакетом за видом документа. Ребро
 #: до ще не записаного документа створює вузол лише з ідентифікатором, а
-#: властивості вузла заповнюються, коли надходить сам документ (п. 2.2)
-MERGE_QUERIES: dict[str, str] = {
-    "adventure": """
-        UNWIND $rows AS row
-        MERGE (a:Adventure {adventure_id: row.id})
-        SET a.title = row.title, a.setting_id = row.setting_id,
-            a.level_min = row.level_min, a.level_max = row.level_max
-        FOREACH (sid IN CASE WHEN row.setting_id IS NULL THEN [] ELSE [row.setting_id] END |
-            MERGE (s:Setting {setting_id: sid}) MERGE (a)-[:IN_SETTING]->(s))
-        FOREACH (aid IN row.author_ids | MERGE (au:Author {author_id: aid}) MERGE (au)-[:WROTE]->(a))
-        FOREACH (tag IN row.tags | MERGE (t:Tag {name: tag}) MERGE (a)-[:HAS_TAG]->(t))
-        FOREACH (mid IN row.monster_ids | MERGE (m:Monster {monster_id: mid}) MERGE (a)-[:FEATURES]->(m))
-        FOREACH (pid IN CASE WHEN row.prev_adventure_id IS NULL THEN [] ELSE [row.prev_adventure_id] END |
-            MERGE (p:Adventure {adventure_id: pid}) MERGE (p)-[:NEXT]->(a))
-        FOREACH (nid IN CASE WHEN row.next_adventure_id IS NULL THEN [] ELSE [row.next_adventure_id] END |
-            MERGE (n:Adventure {adventure_id: nid}) MERGE (a)-[:NEXT]->(n))
-        WITH row
-        UNWIND row.author_ids AS first
-        UNWIND row.author_ids AS second
-        WITH first, second WHERE first < second
-        MATCH (x:Author {author_id: first})
-        MATCH (y:Author {author_id: second})
+#: властивості вузла заповнюються, коли надходить сам документ (п. 2.2).
+#:
+#: Пригода записується кількома запитами однієї транзакції (п. 4.4): спершу
+#: вузли пригод (лише ті, чия версія не старіша за записану), потім ребра —
+#: за видом вузла-концентратора (світ, автор, тег, монстр) і всередині виду
+#: за зростанням його ключа. Дві транзакції, що записують ребра до тих самих
+#: тегів чи авторів, захоплюють блокування в одному порядку й не чекають
+#: одна на одну по колу — взаємоблокування між ними неможливе.
+ADVENTURE_NODES_QUERY = """
+    UNWIND $rows AS row
+    MERGE (a:Adventure {adventure_id: row.id})
+    WITH a, row WHERE coalesce(a.version, 0) <= row.version
+    SET a.title = row.title, a.setting_id = row.setting_id,
+        a.level_min = row.level_min, a.level_max = row.level_max, a.version = row.version
+    RETURN row.id AS id
+"""
+#: Ребра пригоди: (назва, запит); пари {a: пригода, k: ключ концентратора}
+#: упорядковано за k, потім за a. Порядок запитів — однаковий для всіх транзакцій
+ADVENTURE_EDGE_QUERIES: tuple[tuple[str, str], ...] = (
+    ("IN_SETTING", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (s:Setting {setting_id: p.k}) MERGE (a)-[:IN_SETTING]->(s)
+    """),
+    ("WROTE", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (au:Author {author_id: p.k}) MERGE (au)-[:WROTE]->(a)
+    """),
+    ("CO_AUTHOR", """
+        UNWIND $pairs AS p
+        MATCH (x:Author {author_id: p.a})
+        MATCH (y:Author {author_id: p.k})
         MERGE (x)-[:CO_AUTHOR]-(y)
-    """,
+    """),
+    ("HAS_TAG", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (t:Tag {name: p.k}) MERGE (a)-[:HAS_TAG]->(t)
+    """),
+    ("FEATURES", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (m:Monster {monster_id: p.k}) MERGE (a)-[:FEATURES]->(m)
+    """),
+    ("NEXT_FROM", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (prev:Adventure {adventure_id: p.k}) MERGE (prev)-[:NEXT]->(a)
+    """),
+    ("NEXT_TO", """
+        UNWIND $pairs AS p
+        MATCH (a:Adventure {adventure_id: p.a})
+        MERGE (next:Adventure {adventure_id: p.k}) MERGE (a)-[:NEXT]->(next)
+    """),
+)
+#: Решта видів — одним запитом; рядки впорядковано за ключем
+MERGE_QUERIES: dict[str, str] = {
     "author": """
         UNWIND $rows AS row
         MERGE (n:Author {author_id: row.id}) SET n.name = row.name
@@ -80,6 +119,31 @@ MERGE_QUERIES: dict[str, str] = {
                                         THEN r.instances ELSE r.instances + row.instance_label END
     """,
 }
+#: Ключ упорядкування рядків виду (п. 4.4): участь — за монстром, бо монстр —
+#: спільний вузол різних зустрічей
+ROW_ORDER: dict[str, tuple[str, ...]] = {"participation": ("monster_id", "encounter_id"), "tag": ("name",)}
+
+#: Видалення вузлів за ключами разом із ребрами (tools/purge)
+NODE_KEYS: dict[str, tuple[str, str]] = {
+    "adventure": ("Adventure", "adventure_id"), "author": ("Author", "author_id"), "tag": ("Tag", "name"),
+    "setting": ("Setting", "setting_id"), "monster": ("Monster", "monster_id"),
+    "encounter": ("Encounter", "encounter_id"),
+}
+REMOVE_PARTICIPATIONS_QUERY = """
+    UNWIND $rows AS p
+    MATCH (:Encounter {encounter_id: p.encounter_id})-[r:INVOLVES]->(:Monster {monster_id: p.monster_id})
+    SET r.instances = [x IN r.instances WHERE x <> p.instance_label]
+    WITH r WHERE size(r.instances) = 0
+    DELETE r
+    RETURN count(r) AS removed
+"""
+PRUNE_CO_AUTHORS_QUERY = """
+    UNWIND $ids AS aid
+    MATCH (x:Author {author_id: aid})-[r:CO_AUTHOR]-(y:Author)
+    WHERE NOT EXISTS { (x)-[:WROTE]->(:Adventure)<-[:WROTE]-(y) }
+    DELETE r
+    RETURN count(r) AS removed
+"""
 
 #: Рекомендації: кандидати — через найрідкісніші спільні теги й монстрів
 #: (обхід на дві ланки від вузла пригоди), ранжування — за кількістю спільних
@@ -148,10 +212,18 @@ class GraphAdapter:
 
     SIMILAR_FEATURES = 12
     SIMILAR_PER_FEATURE = 200
+    #: Повтор транзакції запису після тимчасової помилки рушія (п. 4.4)
+    MAX_ATTEMPTS = 5
+    RETRY_BASE_SECONDS = 0.05
+    DEADLOCK_CODE = "Neo.TransientError.Transaction.DeadlockDetected"
+    #: Видалення великими обсягами — частинами у власних транзакціях
+    DELETE_CHUNK = 10_000
 
-    def __init__(self, driver: Any, database: str = "neo4j") -> None:
+    def __init__(self, driver: Any, database: str = "neo4j", metrics: Any = None) -> None:
         self._driver = driver
         self._database = database
+        #: Лічильники повторів (MetricsSink); None — без них
+        self._metrics = metrics
 
     async def ensure_schema(self) -> None:
         """Обмеження унікальності й індекси; повторний виклик нічого не змінює."""
@@ -203,17 +275,96 @@ class GraphAdapter:
 
     async def merge_nodes_and_edges(self, batch: Sequence[dict]) -> int:
         """Ідемпотентне оновлення: повторний запис пакета не дублює ребер.
-        Повертає кількість ребер, оновлених пакетом."""
+        Повертає кількість ребер, оновлених пакетом.
+
+        Кожен вид — окрема явна транзакція з власним повтором: взаємоблокування
+        (DeadlockDetected) чи інша тимчасова помилка рушія повторюється до
+        MAX_ATTEMPTS разів із паузою, що зростає; кожен повтор — попередження
+        в журналі й лічильник graph.retries на панелі (п. 4.4).
+        """
         groups: dict[str, list[dict]] = defaultdict(list)
         for document in batch:
             groups[document["kind"]].append(document)
         edges = 0
         for kind, rows in groups.items():
+            order = ROW_ORDER.get(kind, ("id",))
+            rows = sorted(rows, key=lambda row: tuple(str(row.get(name) or "") for name in order))
             started = time.perf_counter()
-            await self._driver.execute_query(MERGE_QUERIES[kind], rows=rows, database_=self._database)
+            if kind == "adventure":
+                fresh = await self._run_write(kind, lambda tx: self._merge_adventures(tx, rows))
+                written = [row for row in rows if row["id"] in fresh]
+            else:
+                await self._run_write(kind, lambda tx: self._run(tx, MERGE_QUERIES[kind], rows=rows))
+                written = rows
             log.debug("merge %s %d док. — %.0f мс", kind, len(rows), (time.perf_counter() - started) * 1000)
-            edges += sum(self._edges_of(kind, row) for row in rows)
+            edges += sum(self._edges_of(kind, row) for row in written)
         return edges
+
+    async def _merge_adventures(self, tx: Any, rows: list[dict]) -> set[str]:
+        """Вузли пригод, потім ребра в однаковому для всіх транзакцій порядку.
+        Повертає ключі пригод, записаних цим пакетом (не застарілих)."""
+        records = await self._run(tx, ADVENTURE_NODES_QUERY, rows=[
+            {**row, "version": int(row.get("version") or 0)} for row in rows])
+        fresh = {record["id"] for record in records}
+        pairs = self._adventure_edges([row for row in rows if row["id"] in fresh])
+        for name, query in ADVENTURE_EDGE_QUERIES:
+            if pairs[name]:
+                await self._run(tx, query, pairs=pairs[name])
+        return fresh
+
+    @staticmethod
+    def _adventure_edges(rows: list[dict]) -> dict[str, list[dict]]:
+        """Пари ребер за видом, упорядковані за ключем концентратора."""
+        pairs: dict[str, set[tuple[str, str]]] = {name: set() for name, _ in ADVENTURE_EDGE_QUERIES}
+        for row in rows:
+            adventure = row["id"]
+            if row.get("setting_id"):
+                pairs["IN_SETTING"].add((row["setting_id"], adventure))
+            authors = sorted(set(row.get("author_ids") or []))
+            pairs["WROTE"].update((author, adventure) for author in authors)
+            pairs["CO_AUTHOR"].update((second, first) for i, first in enumerate(authors) for second in authors[i + 1:])
+            pairs["HAS_TAG"].update((tag, adventure) for tag in set(row.get("tags") or []))
+            pairs["FEATURES"].update((monster, adventure) for monster in set(row.get("monster_ids") or []))
+            if row.get("prev_adventure_id"):
+                pairs["NEXT_FROM"].add((row["prev_adventure_id"], adventure))
+            if row.get("next_adventure_id"):
+                pairs["NEXT_TO"].add((row["next_adventure_id"], adventure))
+        return {name: [{"k": key, "a": other} for key, other in sorted(values)] for name, values in pairs.items()}
+
+    async def _run_write(self, kind: str, work: Any) -> Any:
+        """Явна транзакція запису з повтором тимчасових помилок рушія."""
+        from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
+
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                async with self._driver.session(database=self._database) as session:
+                    tx = await session.begin_transaction()
+                    try:
+                        value = await work(tx)
+                        await tx.commit()
+                    except BaseException:
+                        with contextlib.suppress(Exception):
+                            await tx.close()  # відкат; помилка відкату не має сховати причину
+                        raise
+                return value
+            except TransientError as error:
+                deadlock = error.code == self.DEADLOCK_CODE
+                if self._metrics is not None:
+                    await self._metrics.inc("graph.retries.deadlock" if deadlock else "graph.retries.transient")
+                if attempt == self.MAX_ATTEMPTS:
+                    raise ConnectionError(f"граф: {kind}: {error.code} після {attempt} спроб") from error
+                delay = self.RETRY_BASE_SECONDS * 2 ** (attempt - 1) * (1 + random.random())
+                log.warning("граф: %s — %s, повтор %d з %d через %.2f с", kind,
+                            "взаємоблокування" if deadlock else error.code, attempt, self.MAX_ATTEMPTS - 1, delay)
+                await asyncio.sleep(delay)
+            except (ServiceUnavailable, SessionExpired) as error:
+                raise ConnectionError(f"граф: {kind}: {error}") from error
+        raise AssertionError("недосяжно")
+
+    @staticmethod
+    async def _run(tx: Any, query: str, **parameters: Any) -> list[Any]:
+        result = await tx.run(query, parameters)
+        return [record async for record in result]
 
     @staticmethod
     def _edges_of(kind: str, row: dict) -> int:
@@ -225,6 +376,47 @@ class GraphAdapter:
         if kind == "setting":
             return len(row.get("related_setting_ids") or [])
         return 1 if kind == "participation" else 0
+
+    # --- видалення (порт GraphEraser, tools/purge) ---
+
+    async def delete_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> int:
+        """Вузли виду за ключами разом із ребрами; відсутні вузли пропускаються."""
+        if not ids or kind.value not in NODE_KEYS:
+            return 0
+        label, key = NODE_KEYS[kind.value]
+        query = f"UNWIND $ids AS id MATCH (n:{label} {{{key}: id}}) DETACH DELETE n RETURN count(*) AS removed"
+        records = await self._run_write(f"delete {kind.value}",
+                                        lambda tx: self._run(tx, query, ids=sorted(set(ids))))
+        return int(records[0]["removed"]) if records else 0
+
+    async def remove_participations(self, rows: Sequence[dict]) -> int:
+        """Мітки екземплярів записів участі з ребер INVOLVES; ребро без жодної
+        мітки видаляється."""
+        rows = [{k: r.get(k) for k in ("encounter_id", "monster_id", "instance_label")} for r in rows
+                if r.get("monster_id")]
+        if not rows:
+            return 0
+        rows.sort(key=lambda r: (str(r["monster_id"]), str(r["encounter_id"])))
+        records = await self._run_write("delete participations",
+                                        lambda tx: self._run(tx, REMOVE_PARTICIPATIONS_QUERY, rows=rows))
+        return sum(int(r["removed"]) for r in records)
+
+    async def prune_co_authors(self, author_ids: Sequence[str]) -> int:
+        if not author_ids:
+            return 0
+        records = await self._run_write("prune co-authors",
+                                        lambda tx: self._run(tx, PRUNE_CO_AUTHORS_QUERY, ids=sorted(set(author_ids))))
+        return sum(int(r["removed"]) for r in records)
+
+    async def delete_all(self) -> int:
+        """Усі вузли й ребра — частинами по DELETE_CHUNK у власних транзакціях
+        (CALL … IN TRANSACTIONS виконується лише в неявній транзакції сесії)."""
+        async with self._driver.session(database=self._database) as session:
+            result = await session.run(
+                "MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF $chunk ROWS RETURN count(*) AS removed",
+                chunk=self.DELETE_CHUNK)
+            record = await result.single()
+        return int(record["removed"]) if record else 0
 
     async def _read(self, query: str, **parameters: Any) -> list[Any]:
         from neo4j import RoutingControl

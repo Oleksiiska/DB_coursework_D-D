@@ -17,20 +17,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from app.application.commands import ConfigureRateHandler, IngestDocumentHandler
+from app.application.commands import (
+    ConfigureLogLevelHandler,
+    ConfigureRateHandler,
+    IngestDocumentHandler,
+    MonitorStorageHandler,
+    PurgeDocumentsHandler,
+)
 from app.application.commands.documents import assign_natural_id, build_entity
 from app.application.queries import (
     GetAdventureCardHandler,
     GetAuthorCardHandler,
     GetCharacterCardHandler,
     GetLiveStatsHandler,
+    GetLogLevelsHandler,
     GetMonsterCardHandler,
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
     SearchAdventuresHandler,
     SearchEncountersHandler,
+    SearchLogsHandler,
     SearchMonstersHandler,
+    TailLogsHandler,
 )
 from app.domain.ports import (
     AdventureRepository,
@@ -38,14 +47,18 @@ from app.domain.ports import (
     CharacterRepository,
     CrudRepository,
     DataQualityLog,
+    DeferredQueue,
     DocumentSource,
     EncounterRepository,
     EventConsumer,
     EventPublisher,
     GraphRepository,
+    LogJournal,
     MetricsSink,
     MonsterRepository,
     SearchIndex,
+    StorageHealth,
+    StorageInspector,
 )
 from app.domain.services import (
     DocumentValidator,
@@ -65,12 +78,14 @@ from app.domain.entities import (
     Setting,
     Tag,
 )
-from app.domain.values import DocumentKind, SourceOrigin
+from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, zone_partition
 from app.infrastructure.messaging import QueueAdapter
-from app.infrastructure.observability import FileDataQualityLog, LoggingConfigurator
+from app.infrastructure.observability import FileDataQualityLog, LoggingConfigurator, RedisLogJournal
 from app.infrastructure.persistence import (
     DataclassDocumentMapper,
     GraphAdapter,
+    PartitionHealth,
+    StorageInspectorAdapter,
     MongoAdventureRepository,
     MongoCharacterRepository,
     MongoCrudRepository,
@@ -127,6 +142,14 @@ class Settings:
     #: Межа глибини черги в пакетах і пауза перед повторною перевіркою (п. 4.8)
     queue_limit: int = 50
     queue_pause_ms: int = 100
+    #: Через скільки мілісекунд непідтверджений пакет забирає інший екземпляр
+    #: процесу запису (повторна доставка, п. 4.4); для показу відмови шарда — менше
+    queue_claim_idle_ms: int = 60000
+    #: Спільний журнал усіх процесів у Redis для сервісного вікна (п. 4.10);
+    #: порожньо — лише файли й стандартний вивід
+    log_stream_url: str = ""
+    #: Скільки останніх записів зберігає спільний журнал
+    log_stream_maxlen: int = 100000
     crawler_base_url: str = "https://itch.io"
     crawler_tag: str = "dnd"
     api_host: str = "0.0.0.0"
@@ -179,6 +202,12 @@ class Adapters:
     publisher: EventPublisher
     consumer: EventConsumer
     quality_log: DataQualityLog
+    #: Відкладені частини пакетів і стан розділів документного сховища (п. 4.4)
+    deferred: DeferredQueue
+    health: StorageHealth
+    #: Спільний журнал процесів і розмір сховищ (п. 4.10, 4.8)
+    journal: LogJournal
+    inspector: StorageInspector
     sources: dict[str, DocumentSource] = field(default_factory=dict)
 
 
@@ -199,6 +228,11 @@ class UseCases:
     live_stats: GetLiveStatsHandler
     ingest: IngestDocumentHandler
     configure_rate: ConfigureRateHandler
+    search_logs: SearchLogsHandler
+    tail_logs: TailLogsHandler
+    log_levels: GetLogLevelsHandler
+    configure_log_level: ConfigureLogLevelHandler
+    monitor_storage: MonitorStorageHandler
 
 
 class Container:
@@ -270,6 +304,10 @@ class Container:
     LOG_FILES: dict[str, str] = {"csv": "csv-loader", "ingest": "ingest-worker"}
     SCALED_PROCESSES: frozenset[str] = frozenset({"generator", "ingest"})
 
+    #: Ключ стану розділу для панелі: недоступність і відновлення (п. 4.4)
+    PARTITION_STATE_KEY = "health:partition:{}"
+    PARTITION_STATE_TTL_SECONDS = 120
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._services = self._build_services()
@@ -278,6 +316,9 @@ class Container:
         self._search: Any = None
         self._graph: Any = None
         self._repositories: dict[DocumentKind, CrudRepository] = {}
+        self._health: PartitionHealth | None = None
+        self._process = "app"
+        self._background: set[Any] = set()
 
     @property
     def settings(self) -> Settings:
@@ -289,7 +330,11 @@ class Container:
         name = self.LOG_FILES.get(process, process)
         if process in self.SCALED_PROCESSES and self._settings.hostname:
             name = f"{name}-{self._settings.hostname}"
-        configurator = LoggingConfigurator(self._settings.log_dir, process=name, config_path=self._settings.log_config)
+        self._process = name
+        configurator = LoggingConfigurator(
+            self._settings.log_dir, process=name, config_path=self._settings.log_config,
+            stream_url=self._settings.log_stream_url or None, stream_maxlen=self._settings.log_stream_maxlen,
+        )
         return configurator.configure(self._settings.log_level or None)
 
     # --- клієнти сховищ ---
@@ -354,11 +399,42 @@ class Container:
             entity_type, collection, key_fields = self.ENTITY_BINDINGS[kind]
             repository_class = self.REPOSITORY_CLASSES.get(kind, self.GENERIC_REPOSITORY)
             mapper = DataclassDocumentMapper(entity_type, key_fields)
-            shard_key_of = self.shard_keys().key_value if kind in self.SHARDED_KINDS else None
+            keys = self.shard_keys()
+            sharded = kind in self.SHARDED_KINDS
             self._repositories[kind] = repository_class(
-                self._documents, collection, mapper, database=self._settings.mongo_database, shard_key_of=shard_key_of
+                self._documents, collection, mapper, database=self._settings.mongo_database,
+                shard_key_of=keys.key_value if sharded else None,
+                partition_of=(lambda entity_id: zone_partition(keys.shard_for(entity_id))) if sharded else None,
+                health=self.partition_health(),
             )
         return self._repositories[kind]
+
+    def partition_health(self) -> PartitionHealth:
+        """Запобіжник розділів документного сховища — один на процес (п. 4.4);
+        кожну зміну стану публікує для панелі моніторингу."""
+        if self._health is None:
+            self._health = PartitionHealth(on_change=self._publish_partition_state)
+        return self._health
+
+    def partitions(self) -> list[str]:
+        """Розділи документного сховища: зони шардованих колекцій і первинний шард."""
+        return [zone_partition(i) for i in range(self._settings.shard_count)] + [PRIMARY_PARTITION]
+
+    def _publish_partition_state(self, partition: str, state: dict | None) -> None:
+        import asyncio
+        from datetime import datetime, timezone
+
+        payload = {**state, "process": self._process} if state is not None else {
+            "state": "up", "since": datetime.now(timezone.utc).isoformat(), "process": self._process}
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.cache().set(
+            self.PARTITION_STATE_KEY.format(partition), json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            self.PARTITION_STATE_TTL_SECONDS))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def shard_keys(self) -> ShardKeyService:
         """Доменна служба ключа розподілу: та сама для запису й читання."""
@@ -371,7 +447,16 @@ class Container:
         return RedisMetricsAdapter(self.redis(self._settings.cache_url))
 
     def queue(self) -> QueueAdapter:
-        return QueueAdapter(self.redis(self._settings.queue_url))
+        return QueueAdapter(self.redis(self._settings.queue_url), claim_idle_ms=self._settings.queue_claim_idle_ms)
+
+    def journal(self) -> RedisLogJournal:
+        return RedisLogJournal(self.redis(self._settings.log_stream_url or self._settings.cache_url))
+
+    def storage_inspector(self) -> StorageInspectorAdapter:
+        return StorageInspectorAdapter(
+            self.documents_database(), self.search_client(), list(self._settings.index_names.values()),
+            self.graph_driver(), self.redis(self._settings.cache_url),
+        )
 
     def indexes(self) -> dict[DocumentKind, SearchIndexAdapter]:
         client = self.search_client()
@@ -404,12 +489,16 @@ class Container:
             encounters=repositories[DocumentKind.ENCOUNTER],
             repositories=repositories,
             indexes=self.indexes(),
-            graph=GraphAdapter(self.graph_driver()),
+            graph=GraphAdapter(self.graph_driver(), metrics=self.metrics()),
             cache=self.cache(),
             metrics=self.metrics(),
             publisher=queue,
             consumer=queue,
             quality_log=self.quality_log(),
+            deferred=queue,
+            health=self.partition_health(),
+            journal=self.journal(),
+            inspector=self.storage_inspector(),
         )
 
     async def ensure_storage(self, adapters: Adapters) -> None:
@@ -444,9 +533,15 @@ class Container:
                 adapters.adventures, s["shard_keys"], s["niche_aggregator"], adapters.cache),
             live_stats=GetLiveStatsHandler(
                 adapters.metrics, adapters.cache, adapters.publisher, adapters.adventures,
-                queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate),
+                queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate,
+                deferred=adapters.deferred, partitions=self.partitions()),
             ingest=self.ingest_handler(adapters),
             configure_rate=ConfigureRateHandler(adapters.cache, default_rate=self._settings.default_rate),
+            search_logs=SearchLogsHandler(adapters.journal),
+            tail_logs=TailLogsHandler(adapters.journal),
+            log_levels=GetLogLevelsHandler(adapters.journal),
+            configure_log_level=ConfigureLogLevelHandler(adapters.journal),
+            monitor_storage=MonitorStorageHandler(adapters.inspector, adapters.cache),
         )
 
     def ingest_handler(self, adapters: Adapters) -> IngestDocumentHandler:
@@ -461,6 +556,20 @@ class Container:
             shard_keys=s["shard_keys"],
             classifier=s["classifier"],
             vocabulary=s["vocabulary"],
+        )
+
+    def purge_handler(self, adapters: Adapters) -> PurgeDocumentsHandler:
+        """Сценарій видалення (tools/purge): репозиторії й індекси як порти
+        видалення, граф, кеш і перерахунок похідних лічильників процесу запису."""
+        ingest = self.ingest_handler(adapters)
+        return PurgeDocumentsHandler(
+            erasers=adapters.repositories,
+            indexes=adapters.indexes,
+            graph=adapters.graph,
+            cache=adapters.cache,
+            publisher=adapters.publisher,
+            shard_keys=self._services["shard_keys"],
+            recount=ingest.recount_derived,
         )
 
     # --- джерела ---

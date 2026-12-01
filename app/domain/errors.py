@@ -45,3 +45,44 @@ class UnknownVocabularyTerm(DomainError):
         self.vocabulary = vocabulary
         self.term = term
         super().__init__(f"{vocabulary}: невідоме значення {term!r}")
+
+
+class StorageUnavailable(ConnectionError):
+    """Розділ сховища тимчасово недоступний (п. 4.4).
+
+    Не порушення правил предметної області, а стан середовища: тому
+    наслідує ConnectionError, і там, де його не обробляють окремо, він
+    діє як будь-який збій сховища — пакет лишається непідтвердженим,
+    запит отримує відповідь 503. `partitions` — недоступні розділи
+    («zone2», «primary»).
+    """
+
+    def __init__(self, message: str, partitions: tuple[str, ...] = ()) -> None:
+        self.partitions = tuple(partitions)
+        super().__init__(message)
+
+
+class PartialWrite(StorageUnavailable):
+    """Пакет записано частково: розділи `partitions` недоступні.
+
+    `saved` — скільки документів записано в доступні розділи,
+    `failed_keys` — ключі документів, що чекають відновлення розділу.
+    """
+
+    def __init__(self, message: str, saved: int, failed_keys: list[str], partitions: tuple[str, ...]) -> None:
+        self.saved = saved
+        self.failed_keys = list(failed_keys)
+        super().__init__(message, partitions)
+
+
+class PartialRead(StorageUnavailable):
+    """Пакетне читання повернуло лише доступні документи.
+
+    `found` — прочитані сутності в порядку запиту, `missing_keys` — ключі
+    документів недоступних розділів (вони можуть і не існувати).
+    """
+
+    def __init__(self, message: str, found: list, missing_keys: list[str], partitions: tuple[str, ...]) -> None:
+        self.found = list(found)
+        self.missing_keys = list(missing_keys)
+        super().__init__(message, partitions)

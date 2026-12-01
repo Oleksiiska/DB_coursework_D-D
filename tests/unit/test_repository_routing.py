@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pymongo.errors import BulkWriteError
+from pymongo.errors import BulkWriteError, ConnectionFailure
 
 from app.domain.entities import Adventure
+from app.domain.errors import PartialRead, PartialWrite, StorageUnavailable
 from app.domain.services import ShardKeyService
-from app.infrastructure.persistence import DataclassDocumentMapper, MongoCrudRepository
+from app.infrastructure.persistence import DataclassDocumentMapper, MongoCrudRepository, PartitionHealth
 from workers.storage_check import StorageCheck
 
 KEYS = ShardKeyService()
@@ -23,6 +25,51 @@ class _Cursor:
 
     async def to_list(self) -> list[dict]:
         return self._documents
+
+
+def _value(expr, root):
+    """Обчислення виразу конвеєра оновлення — лише операторів, які використовує
+    MongoCrudRepository.versioned_update; семантику на справжньому сховищі
+    перевіряє інтеграційний тест."""
+    if isinstance(expr, str):
+        if expr == "$$ROOT":
+            return root
+        if expr.startswith("$"):
+            current = root
+            for part in expr[1:].split("."):
+                current = current.get(part) if isinstance(current, dict) else None
+            return current
+        return expr
+    if isinstance(expr, dict) and len(expr) == 1 and next(iter(expr)).startswith("$"):
+        (operator, argument), = expr.items()
+        if operator == "$literal":
+            return argument
+        if operator == "$ifNull":
+            value = _value(argument[0], root)
+            return value if value is not None else _value(argument[1], root)
+        if operator == "$gt":
+            return _value(argument[0], root) > _value(argument[1], root)
+        if operator == "$cond":
+            return _value(argument[1], root) if _value(argument[0], root) else _value(argument[2], root)
+        if operator == "$mergeObjects":
+            merged: dict = {}
+            for part in argument:
+                merged.update(_value(part, root))
+            return merged
+        raise AssertionError(f"невідомий оператор {operator}")
+    if isinstance(expr, dict):
+        return {k: _value(v, root) for k, v in expr.items()}
+    return expr
+
+
+def apply_update(existing: dict | None, query: dict, pipeline: list[dict]) -> dict:
+    """Як сервер: вставка починає з полів рівності фільтра, далі — етапи конвеєра."""
+    root = dict(existing) if existing is not None else {k: v for k, v in query.items() if not isinstance(v, dict)}
+    for stage in pipeline:
+        (operator, argument), = stage.items()
+        assert operator == "$replaceWith"
+        root = _value(argument, root)
+    return root
 
 
 class RecordingCollection:
@@ -43,20 +90,23 @@ class RecordingCollection:
         ids = query["_id"]["$in"]
         return _Cursor([self.documents[i] for i in ids if i in self.documents])
 
-    async def replace_one(self, query: dict, document: dict, upsert: bool = False):
+    async def update_one(self, query: dict, pipeline: list, upsert: bool = False):
         self.filters.append(query)
         matched = query["_id"] in self.documents
         if matched or upsert:
-            self.documents[query["_id"]] = document
+            self.documents[query["_id"]] = apply_update(self.documents.get(query["_id"]), query, pipeline)
         return SimpleNamespace(matched_count=int(matched))
 
     async def bulk_write(self, operations, ordered: bool = True):
         if self.bulk_errors is not None:
             raise BulkWriteError(self.bulk_errors)
+        matched = 0
         for op in operations:
             self.filters.append(op._filter)
-            self.documents[op._filter["_id"]] = op._doc
-        return SimpleNamespace(matched_count=0, upserted_count=len(operations))
+            key = op._filter["_id"]
+            matched += key in self.documents
+            self.documents[key] = apply_update(self.documents.get(key), op._filter, op._doc)
+        return SimpleNamespace(matched_count=matched, upserted_count=len(operations) - matched)
 
     async def delete_one(self, query: dict):
         self.filters.append(query)
@@ -132,21 +182,162 @@ def _bulk_errors(code: int) -> dict:
 
 
 async def test_storage_failure_keeps_the_batch_unacknowledged() -> None:
-    """П. 4.4: недоступний шард не ковтається — пакет надійде повторно."""
+    """П. 4.4: недоступний шард не ковтається — ключі документів розділу
+    повертаються для відкладеного запису, а без обробки пакет надійде повторно."""
     repo, collection = repository(sharded=True)
     collection.bulk_errors = _bulk_errors(6)  # HostUnreachable
+    batch = [StorageCheck.sample(KEYS) for _ in range(3)]
     with pytest.raises(ConnectionError) as raised:
-        await repo.add_many([StorageCheck.sample(KEYS) for _ in range(3)])
+        await repo.add_many(batch)
+    assert isinstance(raised.value, PartialWrite)
+    assert raised.value.saved == 0 and sorted(raised.value.failed_keys) == sorted(a.adventure_id for a in batch)
     # стислий опис замість повного переліку операцій із документами
-    assert str(raised.value) == "adventures: test (код 6, не записано 1 з 3)"
-    assert isinstance(raised.value.__cause__, BulkWriteError)
+    cause = raised.value.__cause__
+    assert str(cause) == "adventures: test (код 6, не записано 1 з 3)"
+    assert isinstance(cause.__cause__, BulkWriteError)
 
 
 async def test_document_error_does_not_stop_the_batch() -> None:
-    """Повтор ключа під час паралельної вставки стосується одного документа."""
+    """Невалідний документ (DocumentValidationFailure) стосується лише себе."""
     repo, collection = repository(sharded=True)
-    collection.bulk_errors = _bulk_errors(11000)  # DuplicateKey
+    collection.bulk_errors = _bulk_errors(121)
     assert await repo.add_many([StorageCheck.sample(KEYS) for _ in range(3)]) == 2
+
+
+class RaceCollection(RecordingCollection):
+    """Перша вставка документа програє гонку: інший процес щойно вставив той
+    самий ключ (DuplicateKey); повтор застосовує правило версій уже до нього."""
+
+    def __init__(self, winner: dict) -> None:
+        super().__init__()
+        self._winner = winner
+        self.calls = 0
+
+    async def bulk_write(self, operations, ordered: bool = True):
+        self.calls += 1
+        if self.calls == 1:
+            self.documents[self._winner["_id"]] = self._winner
+            raise BulkWriteError({"writeErrors": [{"index": 0, "code": 11000, "errmsg": "E11000"}],
+                                  "writeConcernErrors": [], "nUpserted": len(operations) - 1, "nMatched": 0})
+        return await super().bulk_write(operations, ordered)
+
+
+@pytest.mark.parametrize("winner_version, expected_title", [(1, "новіша"), (10**16, "переможець")])
+async def test_lost_insert_race_is_retried_under_the_version_rule(winner_version, expected_title) -> None:
+    repo, _ = repository(sharded=True)
+    adventure = replace(StorageCheck.sample(KEYS), title="новіша")
+    adventure.provenance.version = 5
+    winner = {**repo._to_document(replace(adventure, title="переможець")), "provenance": {
+        "origin": "generated", "derived_fields": [], "version": winner_version}}
+    collection = RaceCollection(winner)
+    repo._documents = collection
+    assert await repo.add_many([adventure]) == 1
+    assert collection.calls == 2
+    assert collection.documents[adventure.adventure_id]["title"] == expected_title
+
+
+async def test_older_version_does_not_overwrite_newer_and_created_at_is_kept() -> None:
+    """П. 4.4: запізнілий пакет зі старішою версією не затирає новішого
+    документа, а повторне надходження не змінює часу додавання."""
+    repo, collection = repository(sharded=True)
+    first = replace(StorageCheck.sample(KEYS), title="v2")
+    first.provenance.version = 2
+    await repo.add(first)
+    created = collection.documents[first.adventure_id]["created_at"]
+    stale = replace(first, title="v1", created_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+    stale.provenance = replace(first.provenance, version=1)
+    await repo.add(stale)
+    assert collection.documents[first.adventure_id]["title"] == "v2"
+    newer = replace(first, title="v3", created_at=datetime(2030, 1, 1, tzinfo=timezone.utc))
+    newer.provenance = replace(first.provenance, version=3)
+    await repo.add(newer)
+    stored = collection.documents[first.adventure_id]
+    assert stored["title"] == "v3" and stored["created_at"] == created
+    assert stored["provenance"]["version"] == 3
+
+
+def test_versioned_update_passes_the_document_as_a_literal() -> None:
+    """Рядок, що починається з «$», не стає шляхом поля."""
+    document = {"_id": "a", "title": "$100 adventure", "provenance": {"version": 7}}
+    pipeline = MongoCrudRepository.versioned_update(document)
+    branch = pipeline[0]["$replaceWith"]["$cond"]
+    assert branch[0] == {"$gt": [{"$ifNull": ["$provenance.version", 0]}, 7]}
+    assert branch[2] == {"$literal": document}
+
+
+class _PartitionedCollection(RecordingCollection):
+    """Колекція, у якій розділ «zone2» недоступний."""
+
+    def __init__(self, down: set[str]) -> None:
+        super().__init__()
+        self.down = down
+
+    async def bulk_write(self, operations, ordered: bool = True):
+        if any(_zone(op._filter["_id"]) in self.down for op in operations):
+            raise BulkWriteError({"writeErrors": [{"index": 0, "code": 133, "errmsg": "shard2 unreachable"}],
+                                  "writeConcernErrors": [], "nUpserted": 0, "nMatched": 0})
+        return await super().bulk_write(operations, ordered)
+
+    def find(self, query: dict):
+        ids = query["_id"]["$in"]
+        if any(_zone(i) in self.down for i in ids):
+            raise ConnectionFailure("shard2 unreachable")
+        return super().find(query)
+
+
+def _zone(entity_id: str) -> str:
+    return f"zone{KEYS.shard_for(entity_id) + 1}"
+
+
+def partitioned(down: set[str]):
+    collection = _PartitionedCollection(down)
+    health = PartitionHealth()
+    mapper = DataclassDocumentMapper(Adventure, ("adventure_id",))
+    repo = MongoCrudRepository({"dnd": {"adventures": collection}}, "adventures", mapper,
+                               shard_key_of=KEYS.key_value, partition_of=_zone, health=health)
+    return repo, collection, health
+
+
+def _sample_in_every_zone() -> list[Adventure]:
+    found: dict[str, Adventure] = {}
+    while len(found) < 3:
+        adventure = StorageCheck.sample(KEYS)
+        found.setdefault(_zone(adventure.adventure_id), adventure)
+    return [found[z] for z in sorted(found)]
+
+
+async def test_unavailable_zone_does_not_stop_writes_to_the_others() -> None:
+    """П. 4.4: пакет ділиться за зонами; недоступна зона повертає ключі своїх
+    документів, решта записується, а запобіжник далі не чекає на неї."""
+    repo, collection, health = partitioned({"zone2"})
+    batch = _sample_in_every_zone()
+    with pytest.raises(PartialWrite) as raised:
+        await repo.add_many(batch)
+    assert raised.value.saved == 2 and raised.value.partitions == ("zone2",)
+    assert raised.value.failed_keys == [batch[1].adventure_id]
+    assert set(collection.documents) == {batch[0].adventure_id, batch[2].adventure_id}
+    assert health.is_blocked("zone2") and not health.is_blocked("zone1")
+    calls = len(collection.filters)
+    with pytest.raises(PartialWrite):
+        await repo.add_many([batch[1]])
+    assert len(collection.filters) == calls  # запобіжник: до розділу навіть не звертались
+
+
+async def test_partial_read_returns_documents_of_available_zones() -> None:
+    repo, collection, health = partitioned(set())
+    batch = _sample_in_every_zone()
+    await repo.add_many(batch)
+    collection.down = {"zone3"}
+    with pytest.raises(PartialRead) as raised:
+        await repo.get_many([a.adventure_id for a in batch])
+    assert [a.adventure_id for a in raised.value.found] == [batch[0].adventure_id, batch[1].adventure_id]
+    assert raised.value.missing_keys == [batch[2].adventure_id] and raised.value.partitions == ("zone3",)
+    with pytest.raises(StorageUnavailable):
+        await repo.get(batch[2].adventure_id)
+    collection.down = set()
+    health._outages["zone3"].retry_at = 0  # настав час перевірки
+    assert [a.adventure_id for a in await repo.get_many([batch[2].adventure_id])] == [batch[2].adventure_id]
+    assert not health.is_blocked("zone3") and await health.confirmed("zone3")
 
 
 class EncodingCollection(RecordingCollection):
@@ -157,7 +348,7 @@ class EncodingCollection(RecordingCollection):
         import bson
 
         for op in operations:
-            bson.encode(op._doc)
+            bson.encode({"u": op._doc})
         return await super().bulk_write(operations, ordered)
 
 

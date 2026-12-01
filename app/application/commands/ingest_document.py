@@ -18,6 +18,7 @@ from app.application.commands.documents import (
     slugify,
 )
 from app.application.dto import IngestReport, LiveStatsDTO
+from app.domain.errors import PartialWrite, StorageUnavailable
 from app.domain.ports import (
     AdventureRepository,
     CrudRepository,
@@ -59,6 +60,9 @@ class IngestDocumentHandler:
     DERIVED_REFRESH_LIMIT = 500
     #: Частка відхилених документів у пакеті, понад яку — WARNING (таблиця 4.17)
     REJECTED_SHARE_WARNING = 0.05
+    #: Етапи пакета, тривалість яких вимірюється (п. 4.8): підготовка документів,
+    #: запис (паралельно в три сховища) і окремо кожне сховище
+    TIMED_STAGES = ("prepare", "write", "mongo", "es", "neo4j")
 
     def __init__(
         self,
@@ -106,10 +110,20 @@ class IngestDocumentHandler:
         Запис виконується пакетами, а не поодинці: кількість звернень
         до сховища зменшується на два порядки. Збій сховища піднімається
         вище, тож пакет лишається непідтвердженим і надійде повторно.
+        Виняток — недоступний розділ документного сховища: документи
+        цього розділу повертаються в `report.deferred`, а решта пакета
+        записується (п. 4.4).
+
+        Тривалість етапів (підготовка, запис у кожне сховище, решта)
+        потрапляє в рядок журналу пакета й у лічильники панелі (п. 4.8):
+        за ними видно, яке сховище сповільнює запис.
         """
         started = time.perf_counter()
+        timing = dict.fromkeys(self.TIMED_STAGES, 0.0)
         report = IngestReport(source_name=source_name, received=len(batch))
+        prepare_started = time.perf_counter()
         groups = self._group_by_kind(batch)
+        timing["prepare"] += time.perf_counter() - prepare_started
         for document in groups.pop(None, []):
             await self._reject(document, [f"kind: невідомий вид документа {document.get('kind')!r}"])
             report.rejected += 1
@@ -117,7 +131,9 @@ class IngestDocumentHandler:
             await self._metrics.inc("ingest.rejected.unknown", report.rejected)
 
         for kind, documents in groups.items():
+            prepare_started = time.perf_counter()
             entities: list[Any] = []
+            originals: dict[str, dict] = {}
             rejected = 0
             for document in documents:
                 entity, reasons = self._prepare(kind, document)
@@ -126,16 +142,24 @@ class IngestDocumentHandler:
                     rejected += 1
                 else:
                     entities.append(entity)
+                    originals[entity_id(kind, entity)] = document
+            timing["prepare"] += time.perf_counter() - prepare_started
             report.rejected += rejected
             if rejected:
                 await self._metrics.inc(f"ingest.rejected.{kind.value}", rejected)
             if not entities:
                 continue
-            saved, indexed, edges = await self._persist(kind, entities)
+            saved, indexed, edges, deferred = await self._persist(kind, entities, timing)
             report.saved += saved
             report.indexed += indexed
             report.graph_edges += edges
             await self._metrics.inc(f"ingest.saved.{kind.value}", saved)
+            if deferred is not None:
+                keys = set(deferred.failed_keys)
+                report.deferred.extend(originals[key] for key in deferred.failed_keys if key in originals)
+                report.deferred_partitions = tuple(sorted(set(report.deferred_partitions) | set(deferred.partitions)))
+                await self._metrics.inc(f"ingest.deferred.{kind.value}", len(keys))
+                entities = [e for e in entities if entity_id(kind, e) not in keys]
             await self._after_write(kind, entities)
 
         for vocabulary, term in self._vocabulary.drain_unknown():
@@ -144,13 +168,37 @@ class IngestDocumentHandler:
         await self._refresh_derived_if_due()
 
         report.duration_ms = round((time.perf_counter() - started) * 1000)
+        report.stage_ms = {stage: round(seconds * 1000) for stage, seconds in timing.items()}
+        report.stage_ms["other"] = max(0, report.duration_ms - report.stage_ms["prepare"] - report.stage_ms["write"])
         await self._metrics.observe_latency("ingest.batch", report.duration_ms)
-        log.info("пакет від %s: отримано %d, збережено %d, відхилено %d за %d мс",
-                 source_name, report.received, report.saved, report.rejected, report.duration_ms)
+        await self._metrics.inc_many({
+            "ingest.batch.count": 1,
+            "ingest.batch.docs": report.received,
+            "ingest.batch.ms.total": report.duration_ms,
+            **{f"ingest.batch.ms.{stage}": value for stage, value in report.stage_ms.items()},
+        })
+        stages = report.stage_ms
+        log.info("пакет від %s: отримано %d, збережено %d, відхилено %d за %d мс "
+                 "(підготовка %d мс, запис %d мс: mongo %d, es %d, neo4j %d; решта %d мс)%s",
+                 source_name, report.received, report.saved, report.rejected, report.duration_ms,
+                 stages["prepare"], stages["write"], stages["mongo"], stages["es"], stages["neo4j"], stages["other"],
+                 f"; відкладено {len(report.deferred)} до відновлення {', '.join(report.deferred_partitions)}"
+                 if report.deferred else "")
         if report.received and report.rejected / report.received > self.REJECTED_SHARE_WARNING:
             log.warning("пакет від %s: відхилено %d із %d (понад %d %%)",
                         source_name, report.rejected, report.received, round(self.REJECTED_SHARE_WARNING * 100))
         return report
+
+    async def recount_derived(self, author_ids: set[str], tags: set[str], setting_ids: set[str]) -> None:
+        """Негайний перерахунок похідних лічильників зазначених об'єктів —
+        після видалення пригод (tools/purge), без очікування інтервалу."""
+        pending = {DocumentKind.AUTHOR: set(author_ids), DocumentKind.TAG: set(tags),
+                   DocumentKind.SETTING: set(setting_ids)}
+        while any(pending.values()):
+            batch = {kind: set(sorted(ids)[: self.DERIVED_REFRESH_LIMIT]) for kind, ids in pending.items()}
+            for kind, ids in batch.items():
+                pending[kind] -= ids
+            await self._refresh_derived(batch)
 
     def _group_by_kind(self, batch: list[dict]) -> dict[DocumentKind | None, list[dict]]:
         groups: dict[DocumentKind | None, list[dict]] = {}
@@ -225,26 +273,44 @@ class IngestDocumentHandler:
             entity.provenance.mark_derived("is_abandoned")
         return entity
 
-    async def _persist(self, kind: DocumentKind, entities: list[Any]) -> tuple[int, int, int]:
-        """Паралельний запис у три сховища. Повертає (збережено, проіндексовано, ребер).
+    async def _persist(
+        self, kind: DocumentKind, entities: list[Any], timing: dict[str, float]
+    ) -> tuple[int, int, int, PartialWrite | None]:
+        """Паралельний запис у три сховища. Повертає (збережено, проіндексовано,
+        ребер, частковий запис документного сховища або None).
 
         Помилка будь-якого сховища піднімається після завершення решти
         записів: пакет не підтверджується, а повторна доставка ідемпотентна.
+        Частковий запис документного сховища — недоступні розділи — не
+        помилка пакета: ключі документів цих розділів повертаються для
+        відкладеного запису. Індекс і граф отримують увесь пакет: повторний
+        запис відкладених документів у них ідемпотентний (п. 4.4).
         """
-        tasks = [self._repositories[kind].add_many(entities)]
+
+        async def timed(stage: str, operation: Any) -> Any:
+            stage_started = time.perf_counter()
+            try:
+                return await operation
+            finally:
+                timing[stage] += time.perf_counter() - stage_started
+
+        tasks = [timed("mongo", self._repositories[kind].add_many(entities))]
         if kind.is_indexed:
-            tasks.append(self._indexes[kind].index_many([index_document(kind, e) for e in entities]))
+            tasks.append(timed("es", self._indexes[kind].index_many([index_document(kind, e) for e in entities])))
         graph_batch = [doc for doc in (graph_document(kind, e) for e in entities) if doc is not None]
         if graph_batch:
-            tasks.append(self._graph.merge_nodes_and_edges(graph_batch))
+            tasks.append(timed("neo4j", self._graph.merge_nodes_and_edges(graph_batch)))
+        write_started = time.perf_counter()
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        timing["write"] += time.perf_counter() - write_started
+        partial = results[0] if isinstance(results[0], PartialWrite) else None
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, BaseException) and result is not partial:
                 raise result
-        saved = results[0]
+        saved = partial.saved if partial is not None else results[0]
         indexed = results[1] if kind.is_indexed else 0
         edges = results[-1] if graph_batch else 0
-        return saved, indexed, edges
+        return saved, indexed, edges, partial
 
     async def _after_write(self, kind: DocumentKind, entities: list[Any]) -> None:
         """Статистика заповненості полів, перевірка тегів за довідником і
@@ -289,7 +355,13 @@ class IngestDocumentHandler:
         unchecked = [t for t in tags if t not in self._known_tags and t not in self._reported_tags]
         if not unchecked:
             return
-        found = await self._repositories[DocumentKind.TAG].get_many([DocumentKind.TAG.natural_id(t) for t in unchecked])
+        try:
+            found = await self._repositories[DocumentKind.TAG].get_many(
+                [DocumentKind.TAG.natural_id(t) for t in unchecked])
+        except StorageUnavailable as error:
+            # Перевірка за довідником допоміжна: теги перевіряться з наступним пакетом
+            log.warning("теги не перевірено за довідником — розділ недоступний: %s", error)
+            return
         self._known_tags.update(tag.name for tag in found)
         for tag in unchecked:
             if tag in self._known_tags or self._vocabulary.is_canonical_tag(tag):
