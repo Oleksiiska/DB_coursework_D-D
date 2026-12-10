@@ -1,13 +1,16 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Коміт і відправлення на GitHub змін блоків A–D (01.12.2026): діагностика
-    запису, надійність запису (етап 18), журнал (етап 19), видалення даних.
+    Коміт і відправлення на GitHub змін блоків K, G, F, E (10.12.2026):
+    користувачі й ролі, лайки, відгуки й завантаження; ODM/OGM, Redis OM і
+    Elasticsearch DSL; демонстрація відмови шарда; інструменти замірів і
+    керування шардами з вебу; виправлення завантаження великих наборів даних.
 .DESCRIPTION
     1. Перевіряє git, автора комітів і зв'язок з GitHub (git fetch).
     2. Додає всі зміни робочої копії, крім самого скрипта, прибирає з
-       репозиторію попередній push-to-github.ps1 (йому там не місце) і ставить
-       біт виконання bash-скриптам scripts/*.sh (Windows його не ставить).
+       репозиторію push-to-github.ps1, що потрапив туди попереднім комітом
+       (йому там не місце), і ставить біт виконання bash-скриптам
+       scripts/*.sh і tools/*.sh (Windows його не ставить).
     3. Показує, що піде в коміт, і питає підтвердження.
     4. Комітить, за потреби переносить коміт поверх нових комітів з GitHub
        (git pull --rebase) і пушить. Після успішного пушу видаляє сам себе.
@@ -58,7 +61,7 @@ if (-not "$(& git config user.email)".Trim()) {
 Write-Host "Перевіряю зв’язок з GitHub (git fetch)…" -ForegroundColor Cyan
 & git fetch origin
 if ($LASTEXITCODE -ne 0) {
-    Stop-Script 'Не вдалося зв’язатися з GitHub: перевірте інтернет і вхід у GitHub, потім запустіть скрипт ще раз.'
+    Stop-Script "Не вдалося зв’язатися з GitHub: перевірте інтернет і вхід у GitHub, потім запустіть скрипт ще раз."
 }
 
 # --- коміт ---
@@ -68,10 +71,10 @@ if ($LASTEXITCODE -ne 0) { Stop-Script 'git add не вдався — причи
 # Скрипт відправлення — не частина проєкту: прибрати його з репозиторію, якщо потрапив туди раніше
 & git rm -q --cached --ignore-unmatch -- $self
 if ($LASTEXITCODE -ne 0) { Stop-Script "Не вдалося прибрати $self з індексу git." }
-$scripts = @(& git ls-files 'scripts/*.sh')
+$scripts = @(& git ls-files 'scripts/*.sh' 'tools/*.sh')
 if ($scripts.Count -gt 0) {
     & git update-index --chmod=+x @scripts
-    if ($LASTEXITCODE -ne 0) { Stop-Script 'Не вдалося позначити scripts/*.sh виконуваними.' }
+    if ($LASTEXITCODE -ne 0) { Stop-Script 'Не вдалося позначити scripts/*.sh і tools/*.sh виконуваними.' }
 }
 
 $changes = @(& git -c core.quotepath=off diff --cached --name-status)
@@ -104,42 +107,66 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Stages 16-19 groundwork: write diagnostics, write guarantees, live journal, purge
+Stages K, G, F, E and ingest fix: users, ORM, failover, shard zones
 
-A - write diagnostics:
-- per-store time of every batch (prepare, MongoDB, Elasticsearch, Neo4j,
-  rest) in the batch log line and in Redis counters; Forge panel chart
-- storage size snapshot every 30 s (dbStats with shards, index size and
-  segments, graph nodes and edges, Redis memory, Docker disk)
+K - users and activity:
+- users collection with a unique login, scrypt password hashes, sessions
+  in Redis (Redis OM, only the token's SHA-256 stored), HttpOnly
+  SameSite=Strict cookie or Bearer token, login throttling, all sessions
+  closed when a role or password changes
+- two roles: user (like, review, download) and admin (also review
+  moderation, partial data deletion, generation rate, journal, shard
+  layout); checked in use cases (401 for guests, 403 without the
+  permission); tools/users and scripts/users create the first admin
+- likes (one per user, unique _id), user reviews (one per user, atomic
+  conditional upsert, optimistic edit), downloads (direct $inc or
+  buffered in Redis and flushed every 2 s); adventure_activity sharded
+  with the same zones as adventures
+- popularity synced to the search index every 2 s; search sorted by
+  likes and downloads; re-ingest of an adventure keeps its activity
+- admin UI: delete an adventure, purge by conditions with a plan first;
+  purge cascades to likes and activity
+- web: Register / Sign in in the header, a role strip, a "what can I do"
+  dialog with the rights of the role; Forge panels are locked with an
+  explanation for guests and players
 
-B - write reliability (stage 18):
-- document version = publication time; MongoDB conditional upsert
-  ($replaceWith pipeline) keeps the newer version and created_at;
-  Elasticsearch external_gte versions; Neo4j version guard
-- lost insert race (DuplicateKey) retried under the version rule
-- graph edges written in one global lock order; explicit retry of
-  DeadlockDetected with a counter
-- batch split by shard zone; an unavailable zone is deferred
-  (queue:documents:deferred) behind a circuit breaker instead of
-  stopping writes to the other zones; parts return after recovery
-- partial reads: search shows available zones, cards answer 503
-- QUEUE_CLAIM_IDLE_MS; guarantees table in README
+G - object mapping:
+- Beanie ODM models for every MongoDB collection (documents identical to
+  the previous mapper, no migration), neomodel OGM nodes and traversals,
+  Redis OM sessions, Elasticsearch DSL index schemas
 
-C - logging (stage 19):
-- shared journal of all processes in Redis Streams, live window
-  #/journal with search by level, subsystem, process and text
-- log levels changed on the fly from the UI (POST /api/logs/level)
+F - shard failover demo:
+- tools/failover and scripts/failover-demo: probe documents through the
+  real publish path, stop or kill a shard, wait for the queue and the
+  deferred parts, reconcile every key in MongoDB, Elasticsearch and Neo4j
 
-D - data deletion:
-- tools/purge (scripts/purge.ps1, purge.sh, docker-compose.purge.yml):
-  dry run and confirmation; by kind, origin, date, zone, tag or --all;
-  consistent across MongoDB, Elasticsearch, Neo4j and Redis caches;
-  derived counters recounted
+E - performance tooling and shard zones:
+- tools/long_run and scripts/long-run: long write run with per-store batch
+  time, queue depth and storage size; report with the slowdown minute,
+  the culprit store, pause and resume, 100 GB projection and an SVG chart
+- tools/zones and scripts/zones: 1, 2 or 3 shards serve the data without
+  rebuilding the cluster; Locust S5 activity scenario with a hot
+  document; memory and index refresh settings in compose
+- web: Forge panel "Shards: where the data lives" and GET/POST
+  /api/admin/shards (admin only): 1, 2 or 3 shards, progress of the
+  chunk moves; stopping a container stays a docker command
 
-Also: 283 unit tests, 8 new integration tests, regenerated
-docs/diagrams/*.puml (PNG/SVG to be rendered with plantuml.jar)
+Ingest fix - nothing loaded once the catalogue passed ~2 million
+documents: derived counters of authors, tags and settings were
+recomputed inside every batch (about 33 s of a 34-67 s batch). They are
+now refreshed by a background task, at most every 30 s and with a pause
+proportional to the last pass, so on huge catalogues they can lag by
+minutes.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Tests: integration tests run inside the compose network
+(docker-compose.tools.yml, scripts/integration-tests.*) on their own
+databases and Redis db 15; the distribution test is isolated.
+
+Also: 409 unit tests, new integration tests (users and activity, ORM,
+shard layout), regenerated docs/diagrams/*.puml (PNG/SVG to be rendered
+with plantuml.jar)
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29
 '@
     $messageFile = [System.IO.Path]::GetTempFileName()

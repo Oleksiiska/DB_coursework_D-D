@@ -27,7 +27,8 @@ from app.domain.entities import Adventure
 from app.domain.services import NicheAggregator, ShardKeyService
 from app.domain.values import CatalogDimension, CatalogScope
 from app.infrastructure.config import Container, Settings
-from app.infrastructure.persistence import DataclassDocumentMapper, MongoAdventureRepository
+from app.infrastructure.persistence import MongoAdventureRepository, OdmDocumentMapper
+from app.infrastructure.persistence.orm import AdventureDocument
 from tests.unit.fakes import FakeCacheStore
 from tests.unit.test_niche_analytics import _catalog
 from tools.shard_bench.cluster import ZoneLayout
@@ -47,7 +48,7 @@ async def stand():
     layout = ZoneLayout(client, database)
     shards = await layout.shards()
     ranges = await layout.prepare("adventures", shards[:3]) if len(shards) >= 3 else None
-    repository = MongoAdventureRepository(client, "adventures", DataclassDocumentMapper(Adventure, ("adventure_id",)),
+    repository = MongoAdventureRepository(client, "adventures", OdmDocumentMapper(AdventureDocument),
                                           database=database, shard_key_of=ShardKeyService().key_value)
     catalog = _catalog(CATALOG_SIZE, seed=24)
     assert await repository.add_many(catalog) == CATALOG_SIZE

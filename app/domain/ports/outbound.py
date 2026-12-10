@@ -9,8 +9,21 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator, Mapping, Protocol, Sequence, TypeVar, runtime_checkable
 
-from app.domain.entities import Adventure, Encounter, Monster, PlayerCharacter, SearchLogEntry
+from datetime import datetime
+
+from app.domain.entities import (
+    Adventure,
+    AdventureActivity,
+    Encounter,
+    Like,
+    Monster,
+    PlayerCharacter,
+    SearchLogEntry,
+    User,
+    UserReview,
+)
 from app.domain.values import (
+    ActivityDelta,
     CatalogDimension,
     CatalogScope,
     DocumentKind,
@@ -20,8 +33,11 @@ from app.domain.values import (
     PurgeCriteria,
     QueuedBatch,
     ReadSnapshot,
+    Role,
     SearchHits,
     SearchSpecification,
+    Session,
+    ShardLayout,
     SortOrder,
     SourceBatch,
     ZoneBounds,
@@ -498,4 +514,228 @@ class StorageInspector(Protocol):
     """Розмір сховищ і диска — для діагностики падіння швидкості запису."""
 
     async def snapshot(self) -> dict[str, Any]:
+        ...
+
+
+
+# --------------------------------------------------------------------------
+# Користувачі, сеанси й дії користувачів (блок K)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class UserRepository(Protocol):
+    """Облікові записи користувачів; логін унікальний."""
+
+    async def get(self, user_id: str) -> User | None:
+        ...
+
+    async def find_by_login(self, login: str) -> User | None:
+        ...
+
+    async def add(self, user: User) -> bool:
+        """False — логін уже зайнятий (зокрема одночасною реєстрацією)."""
+        ...
+
+    async def set_role(self, login: str, role: Role) -> bool:
+        ...
+
+    async def set_password_hash(self, login: str, password_hash: str) -> bool:
+        ...
+
+    async def list_users(self, limit: int = 100) -> list[User]:
+        ...
+
+    async def count_users(self) -> int:
+        ...
+
+
+@runtime_checkable
+class LikeRepository(Protocol):
+    """Лайки: пара «користувач, пригода» — не більше одного лайка."""
+
+    async def add(self, like: Like) -> bool:
+        """False — цей користувач уже лайкнув пригоду."""
+        ...
+
+    async def remove(self, user_id: str, adventure_id: str) -> bool:
+        ...
+
+    async def liked(self, user_id: str, adventure_ids: Sequence[str]) -> set[str]:
+        """Які з пригод користувач лайкнув."""
+        ...
+
+    async def count_for(self, adventure_ids: Sequence[str]) -> dict[str, int]:
+        """Точна кількість лайків пригод — основа звіряння лічильника."""
+        ...
+
+    async def delete_for(self, adventure_ids: Sequence[str]) -> int:
+        ...
+
+    async def delete_all(self) -> int:
+        ...
+
+
+@runtime_checkable
+class ActivityRepository(Protocol):
+    """Лічильники й відгуки користувачів — окремо від документа пригоди:
+    повторна доставка пригоди їх не затирає."""
+
+    async def get(self, adventure_id: str, reviews_limit: int | None = None) -> AdventureActivity | None:
+        """Активність пригоди; reviews_limit — лише останні N відгуків (None — усі)."""
+        ...
+
+    async def get_many(self, adventure_ids: Sequence[str]) -> list[AdventureActivity]:
+        """Лічильники кількох пригод (без масивів відгуків)."""
+        ...
+
+    async def review_of(self, adventure_id: str, user_id: str) -> UserReview | None:
+        ...
+
+    async def add_review(self, adventure_id: str, review: UserReview) -> bool:
+        """Атомарно: відгук, кількість і сума оцінок. False — відгук уже є."""
+        ...
+
+    async def edit_review(self, adventure_id: str, user_id: str, rating: int, text: str,
+                          edited_at: datetime) -> bool:
+        ...
+
+    async def remove_review(self, adventure_id: str, user_id: str) -> UserReview | None:
+        ...
+
+    async def add_counts(self, changes: Mapping[str, ActivityDelta]) -> int:
+        """Атомарний приріст лічильників лайків і завантажень пакетом."""
+        ...
+
+    async def set_likes(self, counts: Mapping[str, int]) -> int:
+        """Звіряння лічильника лайків з кількістю лайків."""
+        ...
+
+    async def delete_for(self, adventure_ids: Sequence[str]) -> int:
+        ...
+
+    async def delete_all(self) -> int:
+        ...
+
+
+@runtime_checkable
+class PasswordHasher(Protocol):
+    """Хешування паролів: відкритий пароль ніде не зберігається."""
+
+    async def hash(self, password: str) -> str:
+        ...
+
+    async def verify(self, password: str, encoded: str) -> bool:
+        ...
+
+
+@runtime_checkable
+class SessionStore(Protocol):
+    """Сеанси після входу й лічильник невдалих спроб входу."""
+
+    async def issue(self, session: Session, ttl_seconds: int) -> str:
+        """Новий сеанс; повертає токен, який клієнт показує в кожному запиті."""
+        ...
+
+    async def resolve(self, token: str) -> Session | None:
+        """Сеанс за токеном; None — токен невідомий або сеанс закінчився."""
+        ...
+
+    async def revoke(self, token: str) -> None:
+        ...
+
+    async def revoke_user(self, user_id: str) -> None:
+        """Закрити всі сеанси користувача (після зміни ролі чи пароля): він
+        входить знову, і новий сеанс несе нову роль."""
+        ...
+
+    async def failures(self, login: str) -> int:
+        """Невдалі спроби входу за поточне вікно."""
+        ...
+
+    async def register_failure(self, login: str, window_seconds: int) -> int:
+        ...
+
+    async def reset_failures(self, login: str) -> None:
+        ...
+
+
+@runtime_checkable
+class ActivityBuffer(Protocol):
+    """Зміни активності між сховищем і пошуковим індексом.
+
+    Буфер завантажень (режим buffered): прирости накопичуються в Redis і
+    скидаються пакетом — гарячий документ отримує одну операцію $inc за
+    інтервал замість сотень. Множина змінених пригод — що синхронізувати з
+    індексом (популярність) і звірити (лічильник лайків).
+    """
+
+    async def add_downloads(self, adventure_id: str, amount: int = 1) -> None:
+        ...
+
+    async def pending_downloads(self, adventure_ids: Sequence[str]) -> dict[str, int]:
+        ...
+
+    async def drain_downloads(self, limit: int) -> dict[str, int]:
+        """Атомарно забирає накопичені прирости (не більше `limit` пригод)."""
+        ...
+
+    async def restore_downloads(self, counts: Mapping[str, int]) -> None:
+        """Повертає прирости, які не вдалося записати."""
+        ...
+
+    async def mark_changed(self, adventure_ids: Sequence[str]) -> None:
+        ...
+
+    async def take_changed(self, limit: int) -> list[str]:
+        ...
+
+    async def with_activity(self, adventure_ids: Sequence[str]) -> list[str]:
+        """Які з пригод уже мають активність: їх повторна індексація має
+        повернути в індекс поля популярності."""
+        ...
+
+
+@runtime_checkable
+class PopularityIndex(Protocol):
+    """Поля популярності пошукового індексу — часткове оновлення пакетом."""
+
+    async def update_popularity(self, rows: Sequence[dict]) -> int:
+        ...
+
+
+
+# --------------------------------------------------------------------------
+# Звірка сховищ (демонстрація відмови шарда, етап F)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class IndexPresence(Protocol):
+    """Які з документів є в пошуковому індексі."""
+
+    async def existing(self, document_ids: Sequence[str]) -> set[str]:
+        ...
+
+
+@runtime_checkable
+class GraphPresence(Protocol):
+    """Які з вузлів виду є в графі."""
+
+    async def existing_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> set[str]:
+        ...
+
+
+@runtime_checkable
+class ShardLayoutControl(Protocol):
+    """Куди документне сховище складає дані: зони ключа розподілу й шарди (етап E).
+
+    `assign` лише перепризначає зони; фрагменти колекцій на нові шарди переносить
+    балансувальник сховища у фоні, тож метод повертається одразу, а `layout().settled`
+    показує, чи перенесення завершено."""
+
+    async def layout(self) -> ShardLayout:
+        ...
+
+    async def assign(self, shards: int) -> ShardLayout:
         ...

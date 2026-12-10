@@ -89,7 +89,7 @@ img { max-width: 100%; }
 /* ------------------------------------------------------------ шапка */
 .top {
   position: sticky; top: 0; z-index: 40;
-  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 28px;
+  display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: 28px;
   padding: 10px max(20px, calc((100vw - 1240px) / 2));
   background: linear-gradient(180deg, rgba(14, 9, 7, .96), rgba(22, 14, 10, .93));
   border-bottom: 1px solid var(--seam);
@@ -551,17 +551,128 @@ td.q { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space:
 .hp.Dead .bar i { background: #5b4331; box-shadow: none; }
 .timeline { display: flex; flex-wrap: wrap; gap: 8px; }
 
+/* ------------------------------------------------------------ користувач, ролі й дії гравців (блок K) */
+.account { display: flex; align-items: center; gap: 10px; justify-self: end; white-space: nowrap; }
+.account .who { display: grid; line-height: 1.15; text-align: right; }
+.account .who b { font-weight: 500; color: var(--gold-hi); }
+.account .who small { font-size: 12.5px; color: var(--muted); }
+.account .who small.role-admin { color: var(--ember); }
+.ghost.small { padding: 7px 12px; font-size: 15px; }
+.ghost.tiny { padding: 3px 8px; font-size: 13px; }
+.ghost.danger { border-color: #6a2a1c; color: #ffb9a8; }
+.ghost.danger:hover { border-color: var(--bad); color: #fff; }
+.rune.danger { background: linear-gradient(180deg, #a3261a, #6a130b 60%, #400a05); }
+.linklike { background: none; border: 0; padding: 0; color: var(--gold); cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.linklike:hover { color: var(--gold-hi); }
+.auth-dialog {
+  width: min(420px, calc(100vw - 32px)); padding: 26px 28px; color: var(--text); border: 1px solid var(--gold-lo); border-radius: 4px;
+  background: linear-gradient(180deg, var(--basalt-2), var(--basalt)); box-shadow: 0 0 0 3px #150c08, 0 24px 60px rgba(0, 0, 0, .7);
+}
+.auth-dialog::backdrop { background: rgba(6, 3, 2, .74); backdrop-filter: blur(2px); }
+.auth-dialog form { display: grid; gap: 14px; }
+.auth-dialog h2 { margin: 0; }
+.auth-dialog .field { width: 100%; }
+.auth-dialog .error:empty, .auth-dialog .muted:empty { display: none; }
+.auth-tabs { display: flex; gap: 6px; }
+.auth-tabs button { flex: 1; cursor: pointer; font: 15.5px/1 var(--sans); padding: 9px 10px; color: var(--muted); border-radius: 3px;
+  background: rgba(255, 255, 255, .03); border: 1px solid var(--seam); }
+.auth-tabs button[aria-selected="true"] { color: var(--gold-hi); border-color: var(--gold-lo); background: rgba(255, 106, 26, .08); }
+.auth-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.activity-bar { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+.like-btn {
+  display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font: 16px/1 var(--sans); color: var(--text);
+  padding: 11px 18px; border-radius: 999px; background: rgba(255, 255, 255, .03); border: 1px solid var(--seam);
+}
+.like-btn svg { width: 20px; height: 20px; color: var(--muted); }
+.like-btn:hover { border-color: var(--gold-lo); }
+.like-btn.on { border-color: var(--magma); background: rgba(255, 106, 26, .08); }
+.like-btn.on svg { color: var(--magma); filter: drop-shadow(0 0 6px rgba(255, 106, 26, .6)); }
+.like-btn b { font-weight: 700; }
+.rune b.count { font: 15px/1 var(--sans); padding: 3px 8px; border-radius: 999px; background: rgba(0, 0, 0, .28); }
+.user-rating { color: #dccab3; }
+.user-rating .stars, .ureview .stars { color: var(--gold); letter-spacing: 1px; }
+.activity h2 { margin-top: 26px; }
+.activity .error:empty { display: none; }
+.review-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 6px 0 18px; }
+.review-form .lab.grow { flex: 1 1 360px; }
+.review-form textarea { resize: vertical; width: 100%; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; flex-basis: 100%; }
+.ureview-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; margin-bottom: 4px; }
+.ureview-head .ghost { margin-left: auto; }
+.rate-note.lock { color: var(--ember); }
+.purge-form .grow { flex: 1 1 200px; }
+.purge-result p { margin: 8px 0 0; }
+
+/* ------------------------------------------------------------ роль, права й шарди (етап E) */
+[hidden] { display: none !important; }
+code { font: 13.5px/1.45 ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace; padding: 1px 6px; border-radius: 3px;
+  background: rgba(0, 0, 0, .38); border: 1px solid var(--seam); color: #f0dcc0; overflow-wrap: anywhere; }
+.account .who { background: none; border: 0; padding: 4px 8px; margin: -4px 0; font: inherit; color: inherit; cursor: pointer; border-radius: 3px; }
+.account .who:hover b, .account .who:focus-visible b { text-decoration: underline; text-underline-offset: 3px; }
+.rune.small { padding: 8px 16px 7px; font-size: 17px; box-shadow: inset 0 1px 0 rgba(255, 224, 170, .55), inset 0 -2px 6px rgba(0, 0, 0, .45),
+  0 0 0 2px #150c08, 0 0 0 3px rgba(242, 195, 91, .3); }
+.role-strip { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; font-size: 15.5px; line-height: 1.4; color: #d8c6ae;
+  padding: 9px 56px 9px max(20px, calc((100vw - 1240px) / 2)); border-bottom: 1px solid var(--seam);
+  background: linear-gradient(180deg, rgba(242, 195, 91, .075), rgba(242, 195, 91, .03)); }
+.role-strip.role-admin { background: linear-gradient(180deg, rgba(255, 106, 26, .1), rgba(255, 106, 26, .035)); }
+.role-strip .msg { flex: 1 1 420px; max-width: 78ch; }
+.role-strip b { color: var(--gold-hi); font-weight: 500; }
+.role-strip .acts { display: flex; flex-wrap: wrap; gap: 10px; }
+.strip-close { position: absolute; right: max(14px, calc((100vw - 1240px) / 2)); top: 50%; transform: translateY(-50%); width: 30px; height: 30px; cursor: pointer;
+  font: 22px/1 var(--sans); color: var(--muted); background: none; border: 1px solid transparent; border-radius: 3px; }
+.strip-close:hover { color: var(--gold-hi); border-color: var(--seam); }
+.guest-hint { margin: 10px 0 0; }
+.auth-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; padding-top: 22px; padding-bottom: 22px; }
+code.block { display: block; margin-top: 8px; padding: 7px 10px; }
+.auth-dialog .rights { margin-top: 4px; padding-top: 14px; border-top: 1px solid var(--seam); font-size: 15px; color: #d8c6ae; }
+.auth-dialog .rights h3 { font: 20px/1.2 var(--display); color: var(--gold); margin: 0 0 8px; }
+.auth-dialog .rights table { font-size: 14.5px; }
+.auth-dialog .rights th, .auth-dialog .rights td { padding: 6px 6px; }
+.auth-dialog .rights th.c, .auth-dialog .rights td.c { text-align: center; width: 58px; }
+.auth-dialog .rights td.yes { color: var(--moss); font-size: 17px; }
+.auth-dialog .rights td.no { color: #5f5047; }
+.auth-dialog .rights p { margin: 10px 0 0; }
+.auth-dialog .rights code.block { margin-top: 6px; }
+.me-panel { display: grid; gap: 14px; }
+.me-panel h2 { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; overflow-wrap: anywhere; }
+.me-panel h2 small { font: 15px/1 var(--sans); padding: 4px 10px; border-radius: 999px; border: 1px solid var(--seam); color: var(--muted); }
+.me-panel h2 small.role-admin { color: var(--ember); border-color: var(--gold-lo); }
+.rights-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+.rights-list li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; font-size: 15.5px; line-height: 1.35; }
+.rights-list li small { display: block; margin-top: 2px; color: var(--muted); font-size: 13.5px; }
+.rights-list li.yes .mark { color: var(--moss); }
+.rights-list li.no { opacity: .62; }
+.rights-list li.no .mark { color: #8a7466; }
+#shards-panel, #purge-panel { scroll-margin-top: 130px; }
+.badge.warn { color: #2a1503; background: linear-gradient(180deg, var(--ember), #d98a1f); }
+.shards-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 14px 0 6px; }
+.shards-rows .shard { grid-template-columns: 170px 1fr 140px; }
+.shards-rows .shard.idle .sname { color: #9b8672; }
+.shards-rows .shard.idle .crucible i { background: linear-gradient(90deg, #3d2a1c, #8a4a1c); box-shadow: none; }
+.shards-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 18px 0 6px; color: #d8c6ae; }
+.seg { display: inline-flex; flex-wrap: wrap; gap: 10px; }
+.seg .rune, .seg .ghost { min-width: 112px; justify-content: center; }
+.seg .ghost { padding: 12px 18px 11px; font-size: 17px; }
+.shards-panel-note, .how { margin-top: 14px; color: #d8c6ae; }
+.how summary { cursor: pointer; color: var(--gold); font-size: 15px; width: max-content; max-width: 100%; }
+.how summary:hover { color: var(--gold-hi); }
+.how p { margin: 10px 0 0; max-width: 90ch; line-height: 1.7; }
+
 /* ------------------------------------------------------------ адаптивність */
 /* шість розділів: вужчі відступи, а на середніх екранах навігація — окремим рядком */
+@media (max-width: 1599px) {
+  .live span { display: none; }
+  .top { gap: 20px; }
+}
 @media (max-width: 1340px) {
   .nav a { padding: 8px 12px 10px; }
 }
 @media (max-width: 1220px) {
-  .top { grid-template-columns: auto 1fr; }
+  .top { grid-template-columns: auto 1fr auto; }
   .nav { grid-column: 1 / -1; order: 3; justify-content: flex-start; overflow-x: auto; }
 }
 @media (max-width: 1020px) {
-  .top { grid-template-columns: auto 1fr; }
+  .top { grid-template-columns: auto 1fr auto; }
   .nav { grid-column: 1 / -1; order: 3; justify-content: flex-start; overflow-x: auto; }
   .adv-head, .monster-layout { grid-template-columns: 1fr; }
   .frame { max-width: 420px; }
@@ -571,8 +682,11 @@ td.q { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space:
   :root { --page: calc(100vw - 32px); }
   .wordmark { font-size: 22px; }
   .wordmark small { display: none; }
-  .live span { display: none; }
   .top { gap: 10px 16px; padding-top: 8px; padding-bottom: 4px; }
+  #register-open, .account .who small { display: none; }
+  .role-strip { padding-left: 16px; }
+  .strip-close { right: 8px; }
+  .shards-rows .shard { grid-template-columns: 1fr; }
   .nav { justify-content: space-between; gap: 0; margin: 0 -8px; }
   .nav a { padding: 6px 5px 10px; }
   .nav a span { font-size: 15.5px; letter-spacing: .01em; white-space: nowrap; }
@@ -594,6 +708,11 @@ td.q { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space:
   .ranks li { grid-template-columns: 28px 1fr 60px; }
   .ranks li .bar { display: none; }
   .medians { grid-template-columns: 1fr; }
+}
+@media (max-width: 420px) {
+  .emblem { width: 38px; height: 38px; }
+  .wordmark { font-size: 19px; }
+  .top { gap: 8px 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }

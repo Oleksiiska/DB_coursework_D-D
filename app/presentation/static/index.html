@@ -39,6 +39,8 @@
     <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2.8 2.7 5.9 6.4.7-4.8 4.3 1.4 6.4L12 16.9l-5.7 3.2 1.4-6.4-4.8-4.3 6.4-.7Z" fill="currentColor"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.3 4.6 13.2a4.8 4.8 0 0 1 6.8-6.8l.6.6.6-.6a4.8 4.8 0 0 1 6.8 6.8Z" fill="currentColor"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-skull" viewBox="0 0 24 24"><path d="M12 3c-4.7 0-8 3.2-8 7.4 0 2.6 1.3 4.3 3 5.2V19a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3.4c1.7-.9 3-2.6 3-5.2C20 6.2 16.7 3 12 3Z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="11" r="1.8" fill="currentColor"/><circle cx="15" cy="11" r="1.8" fill="currentColor"/><path d="M11 20v-2.5M13 20v-2.5" stroke="currentColor" stroke-width="1.5"/></symbol>
   </defs>
 </svg>
@@ -58,8 +60,11 @@
     <a href="#/atlas" data-nav="atlas"><span>Атлас</span><small>ніші каталогу</small></a>
     <a href="#/forge" data-nav="forge"><span>Кузня</span><small>моніторинг</small></a>
   </nav>
+  <div class="account" id="account" aria-live="polite"></div>
   <a class="live off" id="live" href="#/forge" title="Потік стану системи (SSE)"><i aria-hidden="true"></i><span>потік стану: підключення…</span></a>
 </header>
+
+<aside class="role-strip" id="role-strip" aria-label="Ваша роль і що вам доступно" hidden></aside>
 
 <main id="view" tabindex="-1" aria-live="polite"></main>
 
@@ -67,6 +72,26 @@
   <p>Дані: довідник 5e SRD (5e-bits/5e-database, OGL 1.0a), записи реальних ігор FIREBALL (CC BY 4.0), каталог itch.io за тегом dnd — зібрано краулером із дотриманням robots.txt.</p>
   <p>Курсова робота з дисципліни «Бази даних та інформаційні системи», КПІ ім. Ігоря Сікорського, 2026.</p>
 </footer>
+
+<dialog class="auth-dialog" id="auth-dialog" aria-labelledby="auth-title">
+  <form method="dialog" id="auth-form" novalidate>
+    <h2 id="auth-title">Вхід</h2>
+    <p class="muted small" id="auth-note"></p>
+    <div class="auth-tabs" role="tablist">
+      <button type="button" role="tab" data-mode="login" aria-selected="true">Увійти</button>
+      <button type="button" role="tab" data-mode="register" aria-selected="false">Зареєструватися</button>
+    </div>
+    <label class="lab">Логін<input class="field" name="login" autocomplete="username" required minlength="3" maxlength="32"
+      pattern="[A-Za-z0-9_.\-]{3,32}" placeholder="латиниця, цифри, _ . -"></label>
+    <label class="lab">Пароль<input class="field" name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="128"
+      placeholder="щонайменше 8 символів"></label>
+    <p class="error small" id="auth-error" role="alert"></p>
+    <div class="auth-actions"><button class="rune" type="submit" id="auth-submit">Увійти</button>
+      <button class="ghost" type="button" id="auth-cancel">Скасувати</button></div>
+    <div class="rights" id="auth-rights"></div>
+  </form>
+  <section class="me-panel" id="me-panel" aria-labelledby="me-title" hidden></section>
+</dialog>
 
 <div id="flash" aria-hidden="true"></div>
 <canvas id="storm" aria-hidden="true"></canvas>

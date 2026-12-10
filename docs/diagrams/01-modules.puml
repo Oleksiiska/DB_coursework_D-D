@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 01.12.2026 · побудовано з вихідного коду
+станом на 10.12.2026 · побудовано з вихідного коду
 endheader
 
 skinparam componentStyle rectangle
@@ -29,6 +29,7 @@ package "presentation — подання" #F8F4EC {
   component "stream" as m_presentation_stream
 }
 package "application — сценарії" #F2EEF6 {
+  component "access" as m_application_access
   component "commands" as m_application_commands
   component "dto" as m_application_dto
   component "ports" as m_application_ports
@@ -42,13 +43,19 @@ package "domain — предметна область" #EDF4F2 {
   component "values" as m_domain_values
 }
 package "infrastructure — адаптери" #F4F4F4 {
+  component "auth" as m_infrastructure_auth
   component "config" as m_infrastructure_config
   component "messaging" as m_infrastructure_messaging
   component "observability" as m_infrastructure_observability
   component "persistence" as m_infrastructure_persistence
   component "sources" as m_infrastructure_sources
 }
+m_application_access --> m_application_dto
+m_application_access --> m_domain_errors
+m_application_access --> m_domain_values
+m_application_commands --> m_application_access
 m_application_commands --> m_application_dto
+m_application_commands --> m_application_ports
 m_application_commands --> m_domain_entities
 m_application_commands --> m_domain_errors
 m_application_commands --> m_domain_ports
@@ -57,6 +64,7 @@ m_application_commands --> m_domain_values
 m_application_dto --> m_domain_errors
 m_application_dto --> m_domain_values
 m_application_ports --> m_application_dto
+m_application_queries --> m_application_access
 m_application_queries --> m_application_dto
 m_application_queries --> m_domain_entities
 m_application_queries --> m_domain_errors
@@ -69,12 +77,14 @@ m_domain_ports --> m_domain_values
 m_domain_services --> m_domain_entities
 m_domain_services --> m_domain_errors
 m_domain_services --> m_domain_values
+m_domain_values <-- m_infrastructure_auth
+m_infrastructure_persistence <-- m_infrastructure_auth
 m_application_commands <-- m_infrastructure_config
 m_application_queries <-- m_infrastructure_config
-m_domain_entities <-- m_infrastructure_config
 m_domain_ports <-- m_infrastructure_config
 m_domain_services <-- m_infrastructure_config
 m_domain_values <-- m_infrastructure_config
+m_infrastructure_auth <-- m_infrastructure_config
 m_infrastructure_messaging <-- m_infrastructure_config
 m_infrastructure_observability <-- m_infrastructure_config
 m_infrastructure_persistence <-- m_infrastructure_config
@@ -109,15 +119,15 @@ m_processes_storage_check --> m_domain_entities
 m_processes_storage_check --> m_domain_ports
 m_processes_storage_check --> m_domain_services
 m_processes_storage_check --> m_domain_values
-m_application_ports <|.. m_application_commands
 m_application_ports <|.. m_application_queries
+m_domain_ports <|.. m_infrastructure_auth
 m_domain_ports <|.. m_infrastructure_messaging
 m_domain_ports <|.. m_infrastructure_observability
 m_domain_ports <|.. m_infrastructure_persistence
 m_domain_ports <|.. m_infrastructure_sources
 m_processes_api -[hidden]down-> m_presentation_rest
-m_presentation_rest -[hidden]down-> m_application_commands
-m_application_commands -[hidden]down-> m_domain_entities
+m_presentation_rest -[hidden]down-> m_application_access
+m_application_access -[hidden]down-> m_domain_entities
 legend right
   ──>  імпорт модуля
   ‥‥▷  реалізація портів (без імпорту)

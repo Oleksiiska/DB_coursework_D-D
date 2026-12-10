@@ -10,10 +10,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.domain.entities import Adventure
 from app.domain.services import ShardKeyService, VocabularyNormalizer
 from app.domain.values import DocumentKind
-from app.infrastructure.persistence import DataclassDocumentMapper, MongoAdventureRepository
+from app.infrastructure.persistence import MongoAdventureRepository, OdmDocumentMapper
+from app.infrastructure.persistence.orm import AdventureDocument
 
 log = logging.getLogger("shard-bench")
 
@@ -39,8 +39,9 @@ class RunResult:
         return self.documents / self.seconds if self.seconds > 0 else 0.0
 
 
-def mapper() -> DataclassDocumentMapper:
-    return DataclassDocumentMapper(Adventure, ("adventure_id",))
+def mapper() -> OdmDocumentMapper:
+    """Відображення пригоди через модель ODM — те саме, що на шляху запису системи."""
+    return OdmDocumentMapper(AdventureDocument)
 
 
 def repository(client: Any, database: str, collection: str) -> MongoAdventureRepository:

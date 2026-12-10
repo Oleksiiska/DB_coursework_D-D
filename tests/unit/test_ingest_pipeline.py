@@ -107,8 +107,10 @@ async def test_vocabularies_and_unknown_terms() -> None:
 async def test_derived_author_counters_are_recomputed() -> None:
     ingest, parts = handler()
     await ingest.handle([{"kind": "author", "origin": "csv", "author_id": "author-1", "name": "Mira"}], "csv")
-    ingest._last_refresh = 0.0
+    await ingest.settle_derived()
+    ingest._next_refresh_at = 0.0
     await ingest.handle([CRAWLED, {**CRAWLED, "itch_id": "games/2", "rating_avg": "3.5"}], "csv")
+    await ingest.settle_derived()
     author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
     assert author.adventures_count == 2 and author.avg_rating == 4.0
 
@@ -119,10 +121,85 @@ async def test_derived_counters_catch_up_without_new_batches() -> None:
     ingest, parts = handler()
     ingest.DERIVED_REFRESH_SECONDS = 0.05
     await ingest.handle([{"kind": "author", "origin": "csv", "author_id": "author-1", "name": "Mira"}], "csv")
+    await ingest.settle_derived()
     await ingest.handle([CRAWLED], "csv")
     author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
-    assert author.adventures_count == 0  # перерахунок ще не на часі
+    assert author.adventures_count == 0  # наступний перерахунок ще не на часі
     await asyncio.sleep(0.15)
+    author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
+    assert author.adventures_count == 1
+
+
+async def test_batch_does_not_wait_for_the_derived_refresh() -> None:
+    """Перерахунок за мільйони пригод триває десятки секунд: пакет повертається
+    одразу, а лічильники наздоганяють окремою задачею."""
+    ingest, parts = handler()
+    release = asyncio.Event()
+    adventures = parts["repositories"][DocumentKind.ADVENTURE]
+    original = adventures.author_stats
+
+    async def slow_stats(author_ids):
+        await release.wait()
+        return await original(author_ids)
+
+    adventures.author_stats = slow_stats
+    ingest.DERIVED_REFRESH_SECONDS = 0.01
+    await ingest.handle([{"kind": "author", "origin": "csv", "author_id": "author-1", "name": "Mira"}], "csv")
+    report = await asyncio.wait_for(ingest.handle([CRAWLED], "csv"), timeout=1)
+    assert report.saved == 1  # пакет не чекає на перерахунок
+    author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
+    assert author.adventures_count == 0
+    release.set()
+    await ingest.settle_derived(timeout=1)
+    author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
+    assert author.adventures_count == 1
+
+
+async def test_pause_between_refreshes_grows_with_their_duration() -> None:
+    """Перерахунок не займає сховище довше за 1/(1 + K) часу: пауза до наступного
+    проходу — не менше K тривалостей попереднього й не менше інтервалу."""
+    ingest, parts = handler()
+    now = [1000.0]
+    ingest._clock = lambda: now[0]
+    adventures = parts["repositories"][DocumentKind.ADVENTURE]
+    original = adventures.author_stats
+
+    async def slow_stats(author_ids):
+        now[0] += 40.0  # прохід «триває» 40 с
+        return await original(author_ids)
+
+    adventures.author_stats = slow_stats
+    await ingest.handle([{"kind": "author", "origin": "csv", "author_id": "author-1", "name": "Mira"}], "csv")
+    await ingest.settle_derived()
+    assert ingest._last_refresh == 1000.0
+    assert ingest._next_refresh_at == 1040.0 + 40.0 * ingest.DERIVED_REFRESH_PAUSE_FACTOR
+
+    # Швидкий прохід не скорочує паузу нижче інтервалу між початками
+    now[0] = ingest._next_refresh_at
+    adventures.author_stats = original
+    await ingest.handle([CRAWLED], "csv")
+    await ingest.settle_derived()
+    assert ingest._next_refresh_at == ingest._last_refresh + ingest.DERIVED_REFRESH_SECONDS
+
+
+async def test_failed_refresh_returns_objects_to_the_queue() -> None:
+    ingest, parts = handler()
+    adventures = parts["repositories"][DocumentKind.ADVENTURE]
+    original = adventures.author_stats
+    calls = []
+
+    async def failing_once(author_ids):
+        calls.append(list(author_ids))
+        if len(calls) == 1:
+            raise ConnectionError("shard unavailable")
+        return await original(author_ids)
+
+    adventures.author_stats = failing_once
+    ingest.DERIVED_REFRESH_SECONDS = 0.01
+    await ingest.handle([{"kind": "author", "origin": "csv", "author_id": "author-1", "name": "Mira"}], "csv")
+    await ingest.handle([CRAWLED], "csv")
+    await ingest.settle_derived(timeout=2)
+    assert len(calls) >= 2
     author = await parts["repositories"][DocumentKind.AUTHOR].get("author-1")
     assert author.adventures_count == 1
 

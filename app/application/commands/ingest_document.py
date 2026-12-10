@@ -20,6 +20,7 @@ from app.application.commands.documents import (
 from app.application.dto import IngestReport, LiveStatsDTO
 from app.domain.errors import PartialWrite, StorageUnavailable
 from app.domain.ports import (
+    ActivityBuffer,
     AdventureRepository,
     CrudRepository,
     DataQualityLog,
@@ -58,6 +59,12 @@ class IngestDocumentHandler:
     #: ніж раз на цей інтервал і не більше ніж для стількох об'єктів за раз
     DERIVED_REFRESH_SECONDS = 30
     DERIVED_REFRESH_LIMIT = 500
+    #: Перерахунок читає всі роботи авторів, тегів і світів пакета, тож його
+    #: тривалість росте з обсягом каталогу: на 1,9 млн пригод він забирав
+    #: понад 30 с. Тому він іде окремою задачею, а пакети його не чекають, і
+    #: наступний починається не раніше ніж через стільки його тривалостей:
+    #: перерахунок не займає сховище довше за 1/(1 + K) часу
+    DERIVED_REFRESH_PAUSE_FACTOR = 2.0
     #: Частка відхилених документів у пакеті, понад яку — WARNING (таблиця 4.17)
     REJECTED_SHARE_WARNING = 0.05
     #: Етапи пакета, тривалість яких вимірюється (п. 4.8): підготовка документів,
@@ -75,6 +82,7 @@ class IngestDocumentHandler:
         shard_keys: ShardKeyService,
         classifier: EnvironmentClassifier,
         vocabulary: VocabularyNormalizer,
+        activity_changes: ActivityBuffer | None = None,
     ) -> None:
         missing_repositories = set(DocumentKind) - set(repositories)
         if missing_repositories:
@@ -92,13 +100,21 @@ class IngestDocumentHandler:
         self._shard_keys = shard_keys
         self._classifier = classifier
         self._vocabulary = vocabulary
+        #: Пригоди з активністю користувачів (блок K): повторна індексація
+        #: такої пригоди замінює документ індексу без полів популярності,
+        #: тож їх треба повернути синхронізацією активності
+        self._activity_changes = activity_changes
         #: Об'єкти, чиї похідні лічильники треба перерахувати
         self._pending: dict[DocumentKind, set[str]] = {
             DocumentKind.AUTHOR: set(), DocumentKind.TAG: set(), DocumentKind.SETTING: set(),
         }
         self._last_refresh = 0.0
-        #: Відкладений перерахунок на випадок, коли нових пакетів немає
+        #: Не раніше цього моменту починається наступний перерахунок
+        self._next_refresh_at = 0.0
+        #: Задача перерахунку: одна на процес, живе, поки є що перераховувати
         self._deferred: asyncio.Task | None = None
+        #: Годинник винесено, щоб перевіряти паузу між перерахунками без очікування
+        self._clock = time.monotonic
         #: Теги, наявність яких у довіднику вже перевірено
         self._known_tags: set[str] = set()
         self._reported_tags: set[str] = set()
@@ -165,7 +181,7 @@ class IngestDocumentHandler:
         for vocabulary, term in self._vocabulary.drain_unknown():
             await self._quality_log.unknown_term(vocabulary, term)
             report.unknown_terms.append(f"{vocabulary}:{term}")
-        await self._refresh_derived_if_due()
+        self._schedule_derived_refresh()
 
         report.duration_ms = round((time.perf_counter() - started) * 1000)
         report.stage_ms = {stage: round(seconds * 1000) for stage, seconds in timing.items()}
@@ -318,6 +334,7 @@ class IngestDocumentHandler:
         if kind is DocumentKind.ADVENTURE:
             await self._count_filled(entities)
             await self._check_tags({tag for e in entities for tag in e.tags})
+            await self._resync_popularity([e.adventure_id for e in entities])
             for adventure in entities:
                 self._pending[DocumentKind.AUTHOR].update(adventure.author_ids)
                 self._pending[DocumentKind.TAG].update(adventure.tags)
@@ -330,6 +347,18 @@ class IngestDocumentHandler:
             self._pending[kind].update(e.name for e in entities)
         elif kind is DocumentKind.SETTING:
             self._pending[kind].update(e.setting_id for e in entities)
+
+    async def _resync_popularity(self, adventure_ids: list[str]) -> None:
+        """Пригоди з активністю, щойно переіндексовані, — у чергу синхронізації
+        популярності: індексація замінила документ індексу без цих полів."""
+        if self._activity_changes is None or not adventure_ids:
+            return
+        try:
+            known = await self._activity_changes.with_activity(adventure_ids)
+            if known:
+                await self._activity_changes.mark_changed(known)
+        except Exception as error:  # noqa: BLE001 — популярність не варта повтору всього пакета
+            log.warning("популярність %d пригод не позначено до синхронізації: %s", len(adventure_ids), error)
 
     async def _count_filled(self, adventures: list[Any]) -> None:
         """Лічильники ingest.filled.<поле>.<origin> і знаменник
@@ -370,19 +399,34 @@ class IngestDocumentHandler:
                 self._reported_tags.add(tag)
                 await self._quality_log.unknown_term("tag", tag)
 
-    async def _refresh_derived_if_due(self) -> None:
-        """Перерахунок похідних лічильників не частіше ніж раз на інтервал.
+    def _schedule_derived_refresh(self) -> None:
+        """Перерахунок похідних лічильників іде окремою задачею: пакет його
+        не чекає. Задача одна; поки вона чекає свого часу, нові об'єкти лише
+        додаються до черги `_pending`, тож їх підхопить наступний прохід.
 
-        Якщо перерахунок ще не на часі або лишилися об'єкти понад межу,
-        наступний відкладається таймером: лічильники наздоганяють записи
-        й тоді, коли нових пакетів у черзі більше немає.
+        Лічильники авторів, тегів і світів допускають відставання (таблиця 4.2),
+        а перерахунок за 1,9 млн пригод — це десятки секунд читання. Усередині
+        пакета він за кожним пакетом, що тривав довше за інтервал, знову ставав
+        «на часі», і запис падав зі 500 пакетів за секунду до 500 за 35 с.
         """
-        wait = self._last_refresh + self.DERIVED_REFRESH_SECONDS - time.monotonic()
-        if wait <= 0:
-            self._last_refresh = time.monotonic()
+        if not any(self._pending.values()):
+            return
+        if self._deferred is None or self._deferred.done():
+            self._deferred = asyncio.create_task(self._refresh_loop())
+
+    async def _refresh_loop(self) -> None:
+        """Проходи перерахунку, доки є об'єкти в черзі: не частіше ніж раз на
+        `DERIVED_REFRESH_SECONDS` і з паузою щонайменше `DERIVED_REFRESH_PAUSE_FACTOR`
+        тривалостей попереднього проходу; за помилки — повтор через інтервал."""
+        while any(self._pending.values()):
+            wait = self._next_refresh_at - self._clock()
+            if wait > 0:
+                await asyncio.sleep(wait)
             batch = {kind: set(list(ids)[: self.DERIVED_REFRESH_LIMIT]) for kind, ids in self._pending.items()}
             for kind, ids in batch.items():
                 self._pending[kind] -= ids
+            started = self._clock()
+            self._last_refresh = started
             try:
                 await self._refresh_derived(batch)
             except Exception as error:  # noqa: BLE001 — лічильники не першоджерело (таблиця 4.9)
@@ -390,14 +434,37 @@ class IngestDocumentHandler:
                             self.DERIVED_REFRESH_SECONDS, error)
                 for kind, ids in batch.items():
                     self._pending[kind] |= ids
-            wait = self.DERIVED_REFRESH_SECONDS
-        if any(self._pending.values()) and (self._deferred is None or self._deferred.done()):
-            self._deferred = asyncio.create_task(self._refresh_later(wait))
+                self._next_refresh_at = self._clock() + self.DERIVED_REFRESH_SECONDS
+                continue
+            except BaseException:
+                # Зупинка процесу: об'єкти лишаються в черзі для наступного запуску
+                for kind, ids in batch.items():
+                    self._pending[kind] |= ids
+                raise
+            finished = self._clock()
+            took = finished - started
+            self._next_refresh_at = max(started + self.DERIVED_REFRESH_SECONDS,
+                                        finished + took * self.DERIVED_REFRESH_PAUSE_FACTOR)
+            left = sum(len(ids) for ids in self._pending.values())
+            (log.info if took >= 1 else log.debug)(
+                "похідні лічильники: перераховано авторів %d, тегів %d, світів %d за %d мс; "
+                "у черзі ще %d, наступний прохід не раніше ніж за %d с",
+                len(batch[DocumentKind.AUTHOR]), len(batch[DocumentKind.TAG]), len(batch[DocumentKind.SETTING]),
+                round(took * 1000), left, max(0, round(self._next_refresh_at - finished)))
 
-    async def _refresh_later(self, delay: float) -> None:
-        await asyncio.sleep(delay)
-        self._deferred = None
-        await self._refresh_derived_if_due()
+    async def settle_derived(self, timeout: float | None = None) -> None:
+        """Дочекатися, поки черга похідних лічильників спорожніє: для тестів,
+        зупинки процесу й інструментів, що читають лічильники одразу після запису."""
+
+        async def drained() -> None:
+            while True:
+                self._schedule_derived_refresh()
+                task = self._deferred
+                if task is None or task.done():
+                    return
+                await asyncio.wait({task})
+
+        await asyncio.wait_for(drained(), timeout)
 
     async def _refresh_derived(self, batch: dict[DocumentKind, set[str]]) -> None:
         """Похідні лічильники (таблиця 2.14) перераховуються за роботами,

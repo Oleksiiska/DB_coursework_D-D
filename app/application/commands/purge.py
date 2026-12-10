@@ -8,7 +8,15 @@ import time
 from typing import Awaitable, Callable, Mapping
 
 from app.application.dto import PurgeReportDTO, PurgeRequestDTO
-from app.domain.ports import CacheEraser, DocumentEraser, EventPublisher, GraphEraser, IndexEraser
+from app.domain.ports import (
+    ActivityRepository,
+    CacheEraser,
+    DocumentEraser,
+    EventPublisher,
+    GraphEraser,
+    IndexEraser,
+    LikeRepository,
+)
 from app.domain.services import ShardKeyService
 from app.domain.values import DocumentKind
 
@@ -30,13 +38,17 @@ class PurgeDocumentsHandler:
 
     Після видалення пригод перераховуються похідні лічильники їхніх авторів,
     тегів і світів (таблиця 2.14) і зникають ребра співавторства без
-    спільної пригоди. Кеш видач, карток, рекомендацій і статистики
-    очищається: інакше видача ще до 60 с показувала б видалене.
+    спільної пригоди. Разом із пригодою видаляються її активність і лайки
+    (блок K); облікові записи користувачів не видаляються ніколи. Кеш видач,
+    карток, рекомендацій і статистики очищається: інакше видача ще до 60 с
+    показувала б видалене.
     """
 
     TOPIC = "documents"
     CACHE_PREFIXES = ("search:", "card:", "rec:", "stats:", "analytics:")
     DEFERRED_PREFIX = "queue:documents:deferred"
+    #: Буфер і множини змін активності (блок K) — лише при повному видаленні
+    ACTIVITY_PREFIX = "activity:"
     #: Поля, без яких не обійтися після видалення пакета: зв'язки пригод —
     #: для перерахунку, назва тегу — ключ вузла графа, монстр участі — ребро графа
     FIELDS: dict[DocumentKind, tuple[str, ...]] = {
@@ -54,6 +66,8 @@ class PurgeDocumentsHandler:
         publisher: EventPublisher,
         shard_keys: ShardKeyService,
         recount: Recount | None = None,
+        activity: ActivityRepository | None = None,
+        likes: LikeRepository | None = None,
     ) -> None:
         missing = set(DocumentKind) - set(erasers)
         if missing:
@@ -65,6 +79,8 @@ class PurgeDocumentsHandler:
         self._publisher = publisher
         self._keys = shard_keys
         self._recount = recount
+        self._activity = activity
+        self._likes = likes
 
     async def handle(self, request: PurgeRequestDTO) -> PurgeReportDTO:
         request.validate(self._keys.shard_count)
@@ -91,9 +107,9 @@ class PurgeDocumentsHandler:
         for kind in kinds:
             report.remaining[kind.value] = await self._erasers[kind].count_matching(criteria)
         report.elapsed_seconds = round(time.perf_counter() - started, 1)
-        log.warning("видалення завершено за %.1f с: %s; індекс %d, граф %d, кеш %d, лишилося %s",
-                    report.elapsed_seconds, report.deleted, report.index_deleted, report.graph_deleted,
-                    report.cache_deleted, report.remaining)
+        log.warning("видалення завершено за %.1f с: %s; індекс %d, граф %d, кеш %d, активність %d, лайки %d, "
+                    "лишилося %s", report.elapsed_seconds, report.deleted, report.index_deleted, report.graph_deleted,
+                    report.cache_deleted, report.activity_deleted, report.likes_deleted, report.remaining)
         return report
 
     async def _purge_kind(self, kind: DocumentKind, criteria, batch_size: int, report: PurgeReportDTO) -> None:
@@ -113,6 +129,10 @@ class PurgeDocumentsHandler:
                 report.graph_deleted += await self._graph.delete_nodes(kind, graph_keys)
             deleted += await eraser.delete_keys(keys)
             if kind is DocumentKind.ADVENTURE:
+                if self._activity is not None:
+                    report.activity_deleted += await self._activity.delete_for(keys)
+                if self._likes is not None:
+                    report.likes_deleted += await self._likes.delete_for(keys)
                 for document in documents:
                     authors.update(document.get("author_ids") or [])
                     tags.update(document.get("tags") or [])
@@ -133,4 +153,9 @@ class PurgeDocumentsHandler:
         for kind in DocumentKind:
             report.deleted[kind.value] = await self._erasers[kind].delete_all()
             log.info("видалення %s: %d", kind.value, report.deleted[kind.value])
+        if self._activity is not None:
+            report.activity_deleted = await self._activity.delete_all()
+        if self._likes is not None:
+            report.likes_deleted = await self._likes.delete_all()
+        report.cache_deleted += await self._cache.delete_prefix(self.ACTIVITY_PREFIX)
         report.deferred_deleted = await self._cache.delete_prefix(self.DEFERRED_PREFIX)

@@ -110,10 +110,38 @@ def test_crawler_identifies_itself() -> None:
 
 
 def test_only_adventures_are_sharded() -> None:
-    """П. 4.3: шардується лише колекція пригод, на три шарди, 1024 кошики."""
+    """П. 4.3: з документів каталогу шардується лише колекція пригод, на три
+    шарди, 1024 кошики; активність пригод (блок K) — тим самим ключем і з тими
+    самими зонами, решта колекцій — на первинному шарді."""
     assert Container.SHARDED_KINDS == frozenset({DocumentKind.ADVENTURE})
     assert Settings().shard_count == 3
     assert ShardKeyService.BUCKETS == 1024
+    script = (PROJECT / "docker" / "mongo-init.js").read_text(encoding="utf-8")
+    assert 'const ACTIVITY_NAMESPACE = "dnd.adventure_activity";' in script
+    assert "for (const namespace of [NAMESPACE, ACTIVITY_NAMESPACE])" in script
+    assert "shardCollection: ACTIVITY_NAMESPACE, key: SHARD_KEY" in script
+
+
+def test_users_and_activity_parameters_of_block_k() -> None:
+    """Блок K: дві ролі й гість; scrypt n = 2^14, r = 8, p = 1, сіль 16 байт;
+    5 невдалих входів за 15 хв; сеанс 24 год; відгук — оцінка 1–5 і до 2000
+    символів, на картці — останні 50; синхронізація активності раз на 2 с."""
+    from app.application.commands import LoginHandler, SyncActivityHandler
+    from app.application.queries import GetAdventureActivityHandler
+    from app.domain.entities import User, UserReview
+    from app.domain.values import ROLE_PERMISSIONS, Permission, Role
+    from app.infrastructure.auth import ScryptPasswordHasher
+
+    assert ROLE_PERMISSIONS[None] == frozenset()
+    assert ROLE_PERMISSIONS[Role.USER] == {Permission.LIKE, Permission.REVIEW, Permission.DOWNLOAD}
+    assert ROLE_PERMISSIONS[Role.ADMIN] == frozenset(Permission) and len(Role) == 2
+    hasher = ScryptPasswordHasher
+    assert (hasher.N, hasher.R, hasher.P, hasher.SALT_BYTES) == (2 ** 14, 8, 1, 16)
+    assert (LoginHandler.MAX_FAILURES, LoginHandler.WINDOW_SECONDS, Settings().auth_session_ttl_seconds) == (5, 900, 86400)
+    assert (User.PASSWORD_MIN_LENGTH, User.PASSWORD_MAX_LENGTH, UserReview.MAX_TEXT) == (8, 128, 2000)
+    assert UserReview.problems(0, "") and UserReview.problems(6, "") and not UserReview.problems(5, "")
+    assert GetAdventureActivityHandler.REVIEWS_LIMIT == 50 and SyncActivityHandler.INTERVAL_SECONDS == 2.0
+    assert Settings().activity_counters == "direct"
 
 
 def test_cluster_compose_describes_every_container_of_table_3_7() -> None:
@@ -146,6 +174,11 @@ async def test_document_writes_are_acknowledged_after_the_journal(monkeypatch) -
         def __init__(self, uri: str, **kwargs) -> None:
             captured.update(kwargs)
             self.admin = FakeAdmin()
+
+        def __getitem__(self, name: str):
+            from tests.conftest import OfflineDatabase
+
+            return OfflineDatabase()
 
         async def close(self) -> None:
             pass
@@ -217,7 +250,8 @@ def test_index_names_of_table_4_12() -> None:
 def test_requirements_pin_the_stack_of_table_4_11() -> None:
     text = (PROJECT / "requirements.txt").read_text(encoding="utf-8")
     for package in ("pymongo==4.18", "elasticsearch[async]==9", "neo4j==", "redis==", "fastapi==", "uvicorn==",
-                    "httpx==", "beautifulsoup4==", "lxml==", "PyYAML=="):
+                    "httpx==", "beautifulsoup4==", "lxml==", "PyYAML==", "beanie==2.2", "neomodel==5.5",
+                    "redis-om==1.2"):
         assert package in text, package
     assert "locust==" in (PROJECT / "requirements-dev.txt").read_text(encoding="utf-8")
 

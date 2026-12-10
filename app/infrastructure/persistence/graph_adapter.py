@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
 import random
 import time
@@ -11,20 +12,9 @@ from collections import defaultdict
 from typing import Any, Sequence
 
 from app.domain.values import DocumentKind
+from app.infrastructure.persistence.orm.graph import NODE_MODELS, AuthorNode, MonsterNode
 
 log = logging.getLogger("db.neo4j")
-
-#: Обмеження унікальності: MERGE за ключем іде через індекс і не створює
-#: дублікатів вузлів за паралельного запису кількома процесами
-SCHEMA = (
-    "CREATE CONSTRAINT adventure_id IF NOT EXISTS FOR (n:Adventure) REQUIRE n.adventure_id IS UNIQUE",
-    "CREATE CONSTRAINT author_id IF NOT EXISTS FOR (n:Author) REQUIRE n.author_id IS UNIQUE",
-    "CREATE CONSTRAINT tag_name IF NOT EXISTS FOR (n:Tag) REQUIRE n.name IS UNIQUE",
-    "CREATE CONSTRAINT setting_id IF NOT EXISTS FOR (n:Setting) REQUIRE n.setting_id IS UNIQUE",
-    "CREATE CONSTRAINT monster_id IF NOT EXISTS FOR (n:Monster) REQUIRE n.monster_id IS UNIQUE",
-    "CREATE CONSTRAINT encounter_id IF NOT EXISTS FOR (n:Encounter) REQUIRE n.encounter_id IS UNIQUE",
-    "CREATE INDEX adventure_setting IF NOT EXISTS FOR (n:Adventure) ON (n.setting_id)",
-)
 
 #: Ідемпотентне оновлення вузлів і ребер пакетом за видом документа. Ребро
 #: до ще не записаного документа створює вузол лише з ідентифікатором, а
@@ -208,6 +198,10 @@ class GraphAdapter:
 
     Граф тримає лише ідентифікатори, назви та ребра: описи й тексти
     лишаються в документному сховищі, інакше обходи сповільнюються.
+
+    Схему (обмеження унікальності, індекси) і прості обходи веде OGM
+    neomodel за моделлю orm/graph.py поверх того самого драйвера; пакетний
+    запис і складні обходи — запити Cypher (етап 17).
     """
 
     SIMILAR_FEATURES = 12
@@ -224,11 +218,32 @@ class GraphAdapter:
         self._database = database
         #: Лічильники повторів (MetricsSink); None — без них
         self._metrics = metrics
+        self._ogm_ready = False
+        self._ogm_lock = asyncio.Lock()
+
+    async def _ogm(self) -> Any:
+        """З'єднання OGM neomodel через драйвер адаптера — одне на процес."""
+        from neomodel import adb, config
+
+        if not self._ogm_ready:
+            async with self._ogm_lock:
+                if not self._ogm_ready:
+                    config.DATABASE_NAME = self._database
+                    await adb.set_connection(driver=self._driver)
+                    self._ogm_ready = True
+        return adb
 
     async def ensure_schema(self) -> None:
-        """Обмеження унікальності й індекси; повторний виклик нічого не змінює."""
-        for statement in SCHEMA:
-            await self._driver.execute_query(statement, database_=self._database)
+        """Обмеження унікальності ключів і індекси з моделі OGM: MERGE за
+        ключем іде через індекс і не створює дублікатів вузлів за паралельного
+        запису кількома процесами. Наявні обмеження (зокрема створені раніше
+        під іншими назвами) не дублюються; повторний виклик нічого не змінює."""
+        database = await self._ogm()
+        report = io.StringIO()
+        for model in NODE_MODELS:
+            await database.install_labels(model, quiet=True, stdout=report)
+        for line in report.getvalue().splitlines():
+            log.debug("схема графа: %s", line)
 
     async def similar_adventures(self, adventure_id: str, limit: int = 10) -> list[str]:
         """Обхід через спільні теги та монстрів із ранжуванням."""
@@ -237,19 +252,25 @@ class GraphAdapter:
         return [record["id"] for record in records]
 
     async def adventures_with_monster(self, monster_id: str, limit: int = 20) -> list[tuple[str, str]]:
-        records = await self._read(
-            "MATCH (:Monster {monster_id: $id})<-[:FEATURES]-(a:Adventure) "
-            "RETURN a.adventure_id AS id, coalesce(a.title, a.adventure_id) AS title LIMIT $limit",
-            id=monster_id, limit=limit,
-        )
-        return [(record["id"], record["title"]) for record in records]
+        """Пригоди з монстром — обхід ребра FEATURES засобами OGM, перші за ключем."""
+        await self._ogm()
+        started = time.perf_counter()
+        monster = await MonsterNode.nodes.get_or_none(monster_id=monster_id)
+        if monster is None:
+            return []
+        page = await monster.featured_in.order_by("adventure_id").get_item(slice(0, limit))
+        nodes = await page.all()
+        log.debug("OGM: пригоди з монстром %s — %d, %.0f мс", monster_id, len(nodes),
+                  (time.perf_counter() - started) * 1000)
+        return [(node.adventure_id, node.title or node.adventure_id) for node in nodes]
 
     async def co_authors(self, author_id: str) -> list[str]:
-        records = await self._read(
-            "MATCH (:Author {author_id: $id})-[:CO_AUTHOR]-(o:Author) RETURN DISTINCT o.author_id AS id ORDER BY id",
-            id=author_id,
-        )
-        return [record["id"] for record in records]
+        """Співавтори — обхід ребра CO_AUTHOR (без напрямку) засобами OGM."""
+        await self._ogm()
+        author = await AuthorNode.nodes.get_or_none(author_id=author_id)
+        if author is None:
+            return []
+        return sorted({other.author_id for other in await author.co_authors.all()})
 
     async def seen_together(self, monster_id: str, limit: int = 10) -> list[tuple[str, int]]:
         """Обхід на дві ланки через вузли зустрічей, ранжування за
@@ -417,6 +438,21 @@ class GraphAdapter:
                 chunk=self.DELETE_CHUNK)
             record = await result.single()
         return int(record["removed"]) if record else 0
+
+    # --- звірка (порт GraphPresence, tools/failover) ---
+
+    async def existing_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> set[str]:
+        """Які вузли виду є в графі — пошуком за ключем через обмеження унікальності."""
+        if not ids or kind.value not in NODE_KEYS:
+            return set()
+        label, key = NODE_KEYS[kind.value]
+        found: set[str] = set()
+        ids = list(ids)
+        for start in range(0, len(ids), 1000):
+            records = await self._read(f"UNWIND $ids AS id MATCH (n:{label} {{{key}: id}}) RETURN n.{key} AS id",
+                                       ids=ids[start:start + 1000])
+            found.update(record["id"] for record in records)
+        return found
 
     async def _read(self, query: str, **parameters: Any) -> list[Any]:
         from neo4j import RoutingControl

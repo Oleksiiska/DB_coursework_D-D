@@ -24,7 +24,16 @@
   й ланцюжок кампанії (групи 4–6, 8); ідентифікатори беруться з видачі пошуку;
 * StatisticsReader — статистика реальної гри (група 7);
 * DashboardViewer — відкрита панель моніторингу: потік SSE /api/stats/stream,
-  час до першого знімка й інтервал між знімками.
+  час до першого знімка й інтервал між знімками;
+* ActivityUser (сценарій S5, блок K) — гравець системи: реєструється й входить
+  на старті, ставить і знімає лайки (вага 3), завантажує (3), залишає й змінює
+  відгук (1), читає картку з активністю (4). Частка дій LOAD_HOT_SHARE (0,3)
+  б'є в одну «гарячу» пригоду — так вимірюється, як багато одночасних змін
+  одного документа гальмують одна одну і запис із черги. Лише цей сценарій
+  під час запису генератора::
+
+    locust -f tests/load/locustfile.py ActivityUser --host http://localhost:8000 \\
+        --headless -u 200 -r 20 -t 10m --csv logs/load-s5
 
 Змінні середовища:
 
@@ -34,6 +43,11 @@
 * LOAD_RATES=100,1000,2500,5000 і LOAD_RATE_SECONDS=60 — оператор змінює
   цільову швидкість генерації сходинками через POST /api/rate, тож затримки
   шляху запитів вимірюються під навантаженням шляху команд (підрозділ 4.8);
+  швидкість змінює лише адміністратор, тому оператор входить як
+  LOAD_ADMIN_LOGIN / LOAD_ADMIN_PASSWORD (scripts/users — створити);
+* LOAD_HOT_SHARE=0.3 і LOAD_HOT_ID — частка дій S5 над однією пригодою і її
+  ключ (без ключа — перша пригода з видачі пошуку); LOAD_ACTIVITY_WEIGHT=2 —
+  вага S5 серед решти профілів;
 * LOAD_THINK=0.5,2 — пауза користувача між діями, секунди (0 — без пауз).
 """
 
@@ -60,6 +74,10 @@ STEP_SECONDS = int(os.environ.get("LOAD_STEP_SECONDS", "60"))
 RATES: list[int] = _numbers("LOAD_RATES")
 RATE_SECONDS = int(os.environ.get("LOAD_RATE_SECONDS", "60"))
 THINK: list[float] = _numbers("LOAD_THINK", float) or [0.5, 2.0]
+HOT_SHARE = float(os.environ.get("LOAD_HOT_SHARE", "0.3"))
+HOT_ID = os.environ.get("LOAD_HOT_ID") or None
+ACTIVITY_WEIGHT = int(os.environ.get("LOAD_ACTIVITY_WEIGHT", "2"))
+ADMIN = (os.environ.get("LOAD_ADMIN_LOGIN"), os.environ.get("LOAD_ADMIN_PASSWORD"))
 
 #: Запити англійською, як і корпус (підрозділ 4.6)
 WORDS = (
@@ -285,6 +303,14 @@ if RATES:
         def on_start(self) -> None:
             self._started = time.monotonic()
             self._applied: int | None = None
+            login, password = ADMIN
+            if not login or not password:
+                log.warning("LOAD_RATES без LOAD_ADMIN_LOGIN/LOAD_ADMIN_PASSWORD: швидкість змінює лише адміністратор")
+                return
+            response = self.client.post("/api/auth/login", json={"login": login, "password": password},
+                                        name="/api/auth/login")
+            if response.status_code != 200:
+                log.warning("оператор не увійшов як %s: HTTP %d", login, response.status_code)
 
         @task
         def follow_schedule(self) -> None:
@@ -294,6 +320,85 @@ if RATES:
                 if response.status_code == 200:
                     self._applied = RATES[step]
                     log.info("цільова швидкість генерації: %d док/с", RATES[step])
+
+
+class ActivityUser(HttpUser):
+    """Сценарій S5 (блок K): гравець системи — лайки, завантаження, відгуки,
+    читання картки з активністю. Кожен віртуальний користувач — окремий
+    обліковий запис: реєстрація й вхід на старті, далі сеанс у cookie."""
+
+    weight = ACTIVITY_WEIGHT
+    wait_time = _think()
+    HOT: dict[str, str | None] = {"id": HOT_ID}
+
+    def on_start(self) -> None:
+        self._liked: set[str] = set()
+        self._reviewed: set[str] = set()
+        login = f"load-{random.getrandbits(40):010x}"
+        password = "load-password-1"
+        self.client.post("/api/auth/register", json={"login": login, "password": password}, name="/api/auth/register")
+        response = self.client.post("/api/auth/login", json={"login": login, "password": password}, name="/api/auth/login")
+        if response.status_code != 200:
+            log.warning("S5: вхід %s не вдався: HTTP %d", login, response.status_code)
+        if not SEEN["adventures"]:
+            found = self.client.get("/api/search/adventures", params={"q": random.choice(POPULAR)},
+                                    name="/api/search/adventures")
+            if found.status_code == 200:
+                _remember("adventures", found.json().get("items") or [])
+        if self.HOT["id"] is None and SEEN["adventures"]:
+            self.HOT["id"] = SEEN["adventures"][0]
+            log.info("S5: гаряча пригода %s, частка дій %.0f %%", self.HOT["id"], HOT_SHARE * 100)
+
+    def _target(self) -> str | None:
+        if self.HOT["id"] and random.random() < HOT_SHARE:
+            return self.HOT["id"]
+        return random.choice(SEEN["adventures"]) if SEEN["adventures"] else None
+
+    def _call(self, method: str, path: str, name: str, ok: tuple[int, ...] = (200, 201), **kwargs) -> None:
+        with self.client.request(method, path, name=name, catch_response=True, **kwargs) as response:
+            # 404 — пригоду видалено; 409 — відгук уже є: очікувані відповіді, не збої
+            if response.status_code in ok + (404, 409):
+                response.success()
+            else:
+                response.failure(f"HTTP {response.status_code}")
+
+    @task(3)
+    def like(self) -> None:
+        target = self._target()
+        if target is None:
+            return
+        if target in self._liked and random.random() < 0.5:
+            self._liked.discard(target)
+            self._call("DELETE", f"/api/adventures/{target}/like", "/api/adventures/{id}/like [DELETE]")
+        else:
+            self._liked.add(target)
+            self._call("POST", f"/api/adventures/{target}/like", "/api/adventures/{id}/like")
+
+    @task(3)
+    def download(self) -> None:
+        target = self._target()
+        if target is not None:
+            self._call("POST", f"/api/adventures/{target}/download", "/api/adventures/{id}/download")
+
+    @task(1)
+    def review(self) -> None:
+        target = self._target()
+        if target is None:
+            return
+        body = {"rating": random.randint(1, 5), "text": " ".join(random.sample(WORDS, random.randint(3, 8)))}
+        if target in self._reviewed:
+            self._call("PATCH", f"/api/adventures/{target}/reviews/me", "/api/adventures/{id}/reviews/me", json=body)
+        else:
+            self._reviewed.add(target)
+            self._call("POST", f"/api/adventures/{target}/reviews", "/api/adventures/{id}/reviews", json=body)
+
+    @task(4)
+    def read(self) -> None:
+        target = self._target()
+        if target is None:
+            return
+        self._call("GET", f"/api/adventures/{target}", "/api/adventures/{id}")
+        self._call("GET", f"/api/adventures/{target}/activity", "/api/adventures/{id}/activity")
 
 
 if STEPS:

@@ -12,12 +12,23 @@ from app.application import ports
 from app.application.commands import (
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
+    ConfigureShardLayoutHandler,
+    DeleteDataHandler,
+    DownloadAdventureHandler,
     IngestDocumentHandler,
+    LikeAdventureHandler,
+    LoginHandler,
+    LogoutHandler,
     MonitorStorageHandler,
     PurgeDocumentsHandler,
+    RegisterUserHandler,
+    ReviewAdventureHandler,
+    SyncActivityHandler,
 )
 from app.application.queries import (
+    AuthenticateHandler,
     CachedSearchHandler,
+    GetAdventureActivityHandler,
     GetAdventureCardHandler,
     GetAuthorCardHandler,
     GetCharacterCardHandler,
@@ -27,6 +38,7 @@ from app.application.queries import (
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
+    ReconcileDocumentsHandler,
     SearchLogsHandler,
     TailLogsHandler,
 )
@@ -51,6 +63,18 @@ HANDLERS = {
     ports.ConfigureLogLevelUseCase: ConfigureLogLevelHandler,
     ports.MonitorStorageUseCase: MonitorStorageHandler,
     ports.PurgeDocumentsUseCase: PurgeDocumentsHandler,
+    ports.RegisterUserUseCase: RegisterUserHandler,
+    ports.LoginUseCase: LoginHandler,
+    ports.LogoutUseCase: LogoutHandler,
+    ports.AuthenticateUseCase: AuthenticateHandler,
+    ports.GetAdventureActivityUseCase: GetAdventureActivityHandler,
+    ports.LikeAdventureUseCase: LikeAdventureHandler,
+    ports.ReviewAdventureUseCase: ReviewAdventureHandler,
+    ports.DownloadAdventureUseCase: DownloadAdventureHandler,
+    ports.SyncActivityUseCase: SyncActivityHandler,
+    ports.DeleteDataUseCase: DeleteDataHandler,
+    ports.ConfigureShardLayoutUseCase: ConfigureShardLayoutHandler,
+    ports.ReconcileDocumentsUseCase: ReconcileDocumentsHandler,
 }
 
 

@@ -61,6 +61,223 @@ async function api(url, options) {
   return body;
 }
 
+const jsonBody = (data, method = "POST") => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+
+// ---------------------------------------------------------------- користувач і ролі (блок K)
+// Сеанс — у cookie HttpOnly, яку ставить POST /api/auth/login: скрипт сторінки
+// токена не бачить, а браузер сам надсилає cookie з кожним запитом і потоком SSE.
+// Права (матриця «дія × роль») приходять із /api/auth/me: інтерфейс ховає дії,
+// недоступні ролі, а сервер однаково перевіряє право на кожну з них
+const AUTH = { user: null, mode: "login" };
+const ROLE_LABELS = { guest: "гість", user: "гравець", admin: "адміністратор" };
+const can = (permission) => Boolean(AUTH.user && AUTH.user.permissions.includes(permission));
+
+async function loadMe() {
+  try {
+    AUTH.user = (await api("/api/auth/me")).user;
+  } catch {
+    AUTH.user = null;
+  }
+  renderAccount();
+}
+
+function renderAccount() {
+  const box = $("account");
+  if (!box) return;
+  const u = AUTH.user;
+  box.innerHTML = u
+    ? `<button class="who" type="button" id="me-open" title="Що мені доступно" aria-label="Акаунт ${esc(u.login)}, роль: ${esc(ROLE_LABELS[u.role] || u.role)}. Що мені доступно"><b>${esc(u.login)}</b><small class="role-${esc(u.role)}">${esc(ROLE_LABELS[u.role] || u.role)}</small></button>
+       <button class="ghost small" type="button" id="logout">Вийти</button>`
+    : `<button class="ghost small" type="button" id="login-open">Увійти</button>
+       <button class="rune small" type="button" id="register-open">Реєстрація</button>`;
+  $("logout")?.addEventListener("click", logout);
+  $("login-open")?.addEventListener("click", () => openAuth("login"));
+  $("register-open")?.addEventListener("click", () => openAuth("register"));
+  $("me-open")?.addEventListener("click", () => openAuth("me"));
+  renderRoleStrip();
+}
+
+// Смужка під шапкою: хто ви зараз і що вам доступно. Гостю — як створити акаунт, гравцю — де лайкати й
+// писати відгуки, адміністратору — де видаляти дані й керувати шардами. Її можна сховати до кінця сеансу
+const stripKey = (role) => `role-strip-closed:${role}`;
+function stripClosed(role) {
+  try {
+    return sessionStorage.getItem(stripKey(role)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function renderRoleStrip() {
+  const strip = $("role-strip");
+  if (!strip) return;
+  const u = AUTH.user;
+  const role = u ? u.role : "guest";
+  if (stripClosed(role)) {
+    strip.hidden = true;
+    return;
+  }
+  const who = u ? esc(u.login) : "";
+  const text = {
+    guest: "<b>Ви переглядаєте як гість.</b> Пошук і картки доступні без входу; лайкати, писати відгуки й завантажувати пригоди можуть зареєстровані гравці.",
+    user: `<b>Ви — гравець ${who}.</b> Лайки, відгуки й завантаження — на сторінці пригоди. Видаляти дані й керувати системою (швидкість, шарди, журнал) може лише адміністратор.`,
+    admin: `<b>Ви — адміністратор ${who}.</b> Видалити пригоду чи чужий відгук — на сторінці пригоди; видалення за умовами, швидкість генерації й шарди — в Кузні; журнал — окреме вікно.`,
+  }[role] || "";
+  const actions = {
+    guest: '<button class="rune small" type="button" data-open-auth="register">Створити акаунт</button><button class="ghost small" type="button" data-open-auth="login">Увійти</button>',
+    user: '<button class="ghost small" type="button" data-open-auth="me">Що мені доступно</button>',
+    admin: '<a class="ghost small" href="#/forge?panel=shards">Шарди</a><a class="ghost small" href="#/forge?panel=purge">Видалення даних</a><button class="ghost small" type="button" data-open-auth="me">Мої права</button>',
+  }[role] || "";
+  strip.className = `role-strip role-${role}`;
+  strip.hidden = false;
+  strip.innerHTML = `<span class="msg">${text}</span><span class="acts">${actions}</span>
+    <button class="strip-close" type="button" aria-label="Сховати цю підказку" title="Сховати до кінця сеансу">×</button>`;
+  strip.querySelector(".strip-close").addEventListener("click", () => {
+    try {
+      sessionStorage.setItem(stripKey(role), "1");
+    } catch {
+      /* сховище недоступне: підказка просто з'явиться знову */
+    }
+    strip.hidden = true;
+  });
+}
+
+// Що вміє кожна роль і де це робити. Перелік прав приходить із сервера (/api/auth/me → permissions); тут —
+// людські назви й підказки «де знайти». Сервер однаково перевіряє право на кожну дію, а тест
+// tests/unit/test_ui_rights.py звіряє цей список із матрицею «дія × роль»
+const RIGHT_GROUPS = [
+  { id: "view", label: "Пошук і перегляд карток, моніторинг", roles: ["guest", "user", "admin"] },
+  { id: "play", label: "Лайки, відгуки, завантаження", roles: ["user", "admin"] },
+  { id: "delete", label: "Видалення відгуків, пригод і інших даних", roles: ["admin"] },
+  { id: "operate", label: "Швидкість генерації, шарди, журнал подій", roles: ["admin"] },
+];
+const RIGHTS = [
+  { group: "view", perm: null, label: "Шукати й дивитися пригоди, монстрів, хроніки, атлас, моніторинг", where: "усі розділи, без входу" },
+  { group: "play", perm: "like", label: "Ставити лайки", where: "сторінка пригоди → «подобається»" },
+  { group: "play", perm: "review", label: "Оцінювати й писати відгуки (свій можна змінити й видалити)", where: "сторінка пригоди → «Відгуки гравців системи»" },
+  { group: "play", perm: "download", label: "Завантажувати пригоди", where: "сторінка пригоди → «Завантажити»" },
+  { group: "delete", perm: "moderate_reviews", label: "Видаляти чужі відгуки", where: "сторінка пригоди → «Видалити» біля відгуку" },
+  { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних»" },
+  { group: "operate", perm: "configure", label: "Міняти швидкість генерації й кількість шардів, що тримають дані", where: "Кузня → «Цільова швидкість» і «Шарди: де лежать дані»" },
+  { group: "operate", perm: "view_journal", label: "Читати журнал подій і міняти його рівні", where: "Кузня → «Сервісне вікно: журнал подій»" },
+];
+const ADMIN_COMMAND = "scripts\\users.ps1 create --login admin --role admin";
+
+function rightsHTML(mode) {
+  const rows = RIGHT_GROUPS.map((g) => `<tr><td>${esc(g.label)}</td>${["guest", "user", "admin"].map((role) => (g.roles.includes(role)
+    ? '<td class="c yes"><span aria-hidden="true">✓</span><span class="sr">так</span></td>' : '<td class="c no"><span aria-hidden="true">—</span><span class="sr">ні</span></td>')).join("")}</tr>`).join("");
+  return `<h3>Що дає акаунт</h3>
+    <table><thead><tr><th>Можливість</th><th class="c">гість</th><th class="c">гравець</th><th class="c">адмін</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="muted small">${mode === "register"
+      ? "Реєстрація відкрита, пошта не потрібна: логін і пароль від 8 символів. Новий акаунт отримує роль «гравець» і одразу входить."
+      : "Немає акаунта? Відкрийте вкладку «Зареєструватися» — вона теж одразу входить."}
+      Адміністратора створює оператор системи з консолі (пароль запитає двічі):</p><code class="block">${esc(ADMIN_COMMAND)}</code>`;
+}
+
+function renderMe() {
+  const u = AUTH.user;
+  const items = RIGHTS.map((r) => {
+    const allowed = r.perm ? can(r.perm) : true;
+    return `<li class="${allowed ? "yes" : "no"}"><span class="mark" aria-hidden="true">${allowed ? "✓" : "✕"}</span>
+      <span><span class="sr">${allowed ? "доступно: " : "недоступно: "}</span>${esc(r.label)}<small>${esc(r.where)}</small></span></li>`;
+  }).join("");
+  $("me-panel").innerHTML = `<h2 id="me-title">${esc(u.login)} <small class="role-${esc(u.role)}">${esc(ROLE_LABELS[u.role] || u.role)}</small></h2>
+    <ul class="rights-list">${items}</ul>
+    ${u.role === "admin" ? "" : `<p class="muted small">Роль адміністратора через сайт не видається: її призначає оператор системи з консолі;
+      нова роль діє з наступного входу:</p><code class="block">scripts\\users.ps1 role --login ${esc(u.login)} --role admin</code>`}
+    <div class="auth-actions"><button class="rune" type="button" id="me-close">Закрити</button><button class="ghost" type="button" id="me-logout">Вийти</button></div>`;
+  $("me-close").addEventListener("click", () => $("auth-dialog").close());
+  $("me-logout").addEventListener("click", async () => {
+    $("auth-dialog").close();
+    await logout();
+  });
+}
+
+function setAuthMode(mode) {
+  const me = mode === "me" && Boolean(AUTH.user);
+  AUTH.mode = me ? "me" : mode === "register" ? "register" : "login";
+  $("auth-form").hidden = me;
+  $("me-panel").hidden = !me;
+  $("auth-dialog").setAttribute("aria-labelledby", me ? "me-title" : "auth-title");
+  if (me) {
+    renderMe();
+    return;
+  }
+  const form = $("auth-form");
+  form.querySelectorAll("[role=tab]").forEach((tab) => tab.setAttribute("aria-selected", String(tab.dataset.mode === AUTH.mode)));
+  $("auth-title").textContent = AUTH.mode === "login" ? "Вхід" : "Реєстрація";
+  $("auth-submit").textContent = AUTH.mode === "login" ? "Увійти" : "Зареєструватися й увійти";
+  form.elements.password.autocomplete = AUTH.mode === "login" ? "current-password" : "new-password";
+  $("auth-error").textContent = "";
+  $("auth-rights").innerHTML = rightsHTML(AUTH.mode);
+}
+
+// Діалог входу, реєстрації й «що мені доступно»; після входу сторінка перемальовується з правами нової ролі
+function openAuth(mode = "login", note = "") {
+  const dialog = $("auth-dialog");
+  setAuthMode(mode);
+  $("auth-note").textContent = note;
+  if (!dialog.open) dialog.showModal();
+  (AUTH.mode === "me" ? $("me-close") : dialog.querySelector("input[name=login]")).focus();
+}
+
+async function submitAuth(event) {
+  event.preventDefault();
+  const form = $("auth-form");
+  const credentials = { login: form.elements.login.value.trim(), password: form.elements.password.value };
+  $("auth-error").textContent = "";
+  $("auth-submit").disabled = true;
+  try {
+    if (AUTH.mode === "register") await api("/api/auth/register", jsonBody(credentials));
+    const session = await api("/api/auth/login", jsonBody(credentials));
+    AUTH.user = session.user;
+    form.elements.password.value = "";
+    $("auth-dialog").close();
+    renderAccount();
+    route();
+  } catch (error) {
+    $("auth-error").textContent = { 401: "Невірний логін або пароль.", 409: "Цей логін уже зайнятий.",
+      429: "Забагато невдалих спроб — спробуйте за 15 хвилин." }[error.status] || error.message;
+  } finally {
+    $("auth-submit").disabled = false;
+  }
+}
+
+async function logout() {
+  await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+  AUTH.user = null;
+  renderAccount();
+  route();
+}
+
+function initAuth() {
+  document.addEventListener("click", (event) => {
+    const opener = event.target.closest("[data-open-auth]");
+    if (opener) openAuth(opener.dataset.openAuth, opener.dataset.note || "");
+  });
+  $("auth-form").addEventListener("submit", submitAuth);
+  $("auth-cancel").addEventListener("click", () => $("auth-dialog").close());
+  $("auth-form").querySelectorAll("[role=tab]").forEach((tab) => tab.addEventListener("click", () => setAuthMode(tab.dataset.mode)));
+}
+
+// Дія, що потребує входу: гостю спершу показуємо вхід (після нього — та сама
+// сторінка вже з його правами); закінчений сеанс — знову вхід
+async function withLogin(note, action) {
+  if (!AUTH.user) {
+    openAuth("login", note);
+    return;
+  }
+  try {
+    await action();
+  } catch (error) {
+    if (error.status === 401) {
+      AUTH.user = null;
+      renderAccount();
+      openAuth("login", "Сеанс закінчився — увійдіть знову.");
+    } else throw error;
+  }
+}
+
 async function loadReference() {
   try {
     const [settings, systems] = await Promise.all([api("/static/data/settings.json"), api("/static/data/systems.json")]);
@@ -266,7 +483,8 @@ function partyForm(params) {
         <label class="lab">Рік від<input class="field" type="number" name="year_from" min="1974" max="2100" value="${esc(params.get("year_from") || "")}"></label>
         <label class="lab">Рік до<input class="field" type="number" name="year_to" min="1974" max="2100" value="${esc(params.get("year_to") || "")}"></label>
         <label class="lab">Теги через кому<input class="field" name="tags" value="${esc(params.getAll("tags").join(", "))}" placeholder="horror, one-shot"></label>
-        <label class="lab">Порядок${opt("sort", [["rating", "за оцінкою"], ["reviews", "за кількістю відгуків"], ["year", "за роком"], ["duration", "за тривалістю"]], "за релевантністю")}</label>
+        <label class="lab">Порядок${opt("sort", [["rating", "за оцінкою"], ["reviews", "за кількістю відгуків"], ["year", "за роком"], ["duration", "за тривалістю"],
+          ["likes", "за лайками гравців"], ["downloads", "за завантаженнями"]], "за релевантністю")}</label>
         <label class="check" style="align-self:end;padding-bottom:10px"><input type="checkbox" name="is_free" value="true"${params.get("is_free") === "true" ? " checked" : ""}>лише безкоштовні</label>
       </div>
     </details>
@@ -385,7 +603,8 @@ async function runAdventureSearch(params) {
     const activeTags = new Set(params.getAll("tags"));
     const tagChips = Object.entries(result.tag_counts || {}).slice(0, 24)
       .map(([tag, count]) => `<button class="chip${activeTags.has(tag) ? " on" : ""}" type="button" data-tag="${esc(tag)}">${esc(tag)}<b>${fmt(count)}</b></button>`).join("");
-    const sortOptions = [["", "за релевантністю"], ["rating", "за оцінкою"], ["reviews", "за відгуками"], ["year", "за роком"], ["duration", "за тривалістю"]];
+    const sortOptions = [["", "за релевантністю"], ["rating", "за оцінкою"], ["reviews", "за відгуками"], ["year", "за роком"], ["duration", "за тривалістю"],
+      ["likes", "за лайками"], ["downloads", "за завантаженнями"]];
     const word = plural(result.total, "пригоду", "пригоди", "пригод");
     box.innerHTML = `
       <div class="results-bar">
@@ -467,9 +686,11 @@ VIEWS.adventure = {
           <div class="actions">
             ${a.source_url ? `<a class="rune" href="${esc(a.source_url)}" target="_blank" rel="noopener">Відкрити на itch.io<svg aria-hidden="true"><use href="#i-out"/></svg></a>` : ""}
             ${a.similar_urls.length ? `<a class="ghost" href="${esc(a.similar_urls[0])}" target="_blank" rel="noopener">Схожі на itch.io<svg aria-hidden="true"><use href="#i-out"/></svg></a>` : ""}
+            ${can("delete_data") ? '<button class="ghost danger" type="button" id="adv-delete" title="Видалити з усіх сховищ разом із лайками й відгуками">Видалити пригоду</button>' : ""}
           </div>
         </div>
       </div>
+      <section class="section activity" id="adv-activity">${loading}</section>
       ${a.synopsis ? `<section class="section prose"><h2>Про пригоду</h2><p>${esc(a.synopsis)}</p></section>` : ""}
       ${a.tags.length ? `<section class="section"><h2>Теги</h2><div class="chips">${a.tags.map((tag) => `<a class="chip" href="#/?tags=${enc(tag)}">${esc(tag)}</a>`).join("")}</div></section>` : ""}
       ${a.monster_ids.length ? `<section class="section"><h2>Монстри</h2><div class="people" id="adv-monsters">${a.monster_ids.map((id) =>
@@ -486,6 +707,8 @@ VIEWS.adventure = {
       box.querySelectorAll(".quote[hidden]").forEach((q) => (q.hidden = false));
       event.currentTarget.remove();
     });
+    loadActivity(a);
+    $("adv-delete")?.addEventListener("click", () => deleteAdventure(a));
     a.author_ids.forEach(async (id) => {
       const el = box.querySelector(`[data-author="${CSS.escape(id)}"]`);
       try {
@@ -520,6 +743,142 @@ VIEWS.adventure = {
     }).catch(() => {});
   },
 };
+
+// ---------------------------------------------------------------- дії гравців на сторінці пригоди (блок K)
+// Лічильники й відгуки гравців системи читаються окремо від картки (картка
+// кешується на 10 хв, активність — ні), тож власну дію видно одразу
+const reviewStars = (n) => "★".repeat(Math.max(0, Math.min(5, n))) + "☆".repeat(5 - Math.max(0, Math.min(5, n)));
+const dateText = (iso) => (iso ? new Date(iso).toLocaleDateString("uk-UA") : "");
+const RATING_WORDS = { 5: "чудово", 4: "добре", 3: "нормально", 2: "слабко", 1: "погано" };
+
+async function loadActivity(a) {
+  try {
+    paintActivity(a, await api(`/api/adventures/${enc(a.adventure_id)}/activity`));
+  } catch (error) {
+    if ($("adv-activity")) $("adv-activity").innerHTML = `<div class="error small">Дії гравців недоступні: ${esc(error.message)}</div>`;
+  }
+}
+
+function userReviewHTML(r) {
+  return `<blockquote class="quote ureview"><div class="ureview-head"><b>${esc(r.login)}</b>
+      <span class="stars" title="${r.rating} з 5">${reviewStars(r.rating)}</span>
+      <span class="muted small">${esc(dateText(r.created_at))}${r.edited_at ? " · змінено" : ""}</span>
+      ${can("moderate_reviews") ? `<button class="ghost tiny danger" type="button" data-remove-review="${esc(r.user_id)}" data-login="${esc(r.login)}">Видалити</button>` : ""}</div>
+    ${r.text ? `<p>${esc(r.text)}</p>` : '<p class="muted small">Оцінка без тексту.</p>'}</blockquote>`;
+}
+
+function reviewFormHTML(mine) {
+  if (!can("review")) {
+    return `<p class="muted">Щоб поставити оцінку й залишити відгук, <button class="linklike" type="button" id="review-login">увійдіть</button> —
+      реєстрація відкрита.</p>`;
+  }
+  const rating = mine ? mine.rating : 5;
+  return `<form class="review-form" id="review-form">
+    <label class="lab">Ваша оцінка<select class="field" name="rating">${[5, 4, 3, 2, 1].map((n) =>
+      `<option value="${n}"${n === rating ? " selected" : ""}>${reviewStars(n)} ${n} — ${RATING_WORDS[n]}</option>`).join("")}</select></label>
+    <label class="lab grow">Відгук<textarea class="field" name="text" rows="3" maxlength="2000"
+      placeholder="Що вдалося, кому підійде, скільки зайняла гра">${esc(mine ? mine.text : "")}</textarea></label>
+    <div class="review-actions"><button class="rune" type="submit">${mine ? "Зберегти зміни" : "Залишити відгук"}</button>
+      ${mine ? '<button class="ghost" type="button" id="review-delete">Видалити мій відгук</button>' : ""}
+      <span class="muted small">${mine ? `ваш відгук від ${esc(dateText(mine.created_at))}${mine.edited_at ? ", змінено" : ""}` : "один відгук на пригоду; його можна змінити"}</span></div>
+  </form>`;
+}
+
+function paintActivity(a, act) {
+  const box = $("adv-activity");
+  if (!box) return;
+  const id = enc(a.adventure_id);
+  const mine = act.my_review;
+  const others = act.reviews.filter((r) => !AUTH.user || r.user_id !== AUTH.user.user_id);
+  box.innerHTML = `
+    <div class="activity-bar">
+      <button class="like-btn${act.liked ? " on" : ""}" type="button" id="act-like" aria-pressed="${act.liked}">
+        <svg aria-hidden="true"><use href="#i-heart"/></svg><b>${fmt(act.likes_count)}</b><span>${act.liked ? "вам подобається" : "подобається"}</span></button>
+      <button class="rune" type="button" id="act-download"><svg aria-hidden="true"><use href="#i-download"/></svg>
+        ${a.source_url ? "Завантажити з itch.io" : "Завантажити опис"}<b class="count">${fmt(act.downloads_count)}</b></button>
+      <span class="user-rating">${act.rating_avg != null
+        ? `гравці системи: <span class="stars">${reviewStars(Math.round(act.rating_avg))}</span> ${fmt1(act.rating_avg)} <span class="muted">(${fmt(act.reviews_count)} ${plural(act.reviews_count, "відгук", "відгуки", "відгуків")})</span>`
+        : '<span class="muted">гравці системи ще не оцінювали</span>'}</span>
+    </div>
+    ${AUTH.user ? "" : `<p class="muted small guest-hint">Ви переглядаєте як гість: лайкати, завантажувати й залишати відгуки можуть зареєстровані гравці —
+      <button class="linklike" type="button" data-open-auth="register">створити акаунт</button> або <button class="linklike" type="button" data-open-auth="login">увійти</button>.</p>`}
+    <p class="error small" id="act-error" role="alert"></p>
+    <h2>Відгуки гравців системи</h2>
+    ${reviewFormHTML(mine)}
+    <div class="quotes ureviews">${others.map(userReviewHTML).join("") || (mine ? "" : '<p class="muted small">Відгуків ще немає — ваш може стати першим.</p>')}</div>`;
+  const fail = (error) => ($("act-error").textContent = error.message);
+  const repaint = (next) => paintActivity(a, next);
+
+  $("act-like").addEventListener("click", () => {
+    const want = !act.liked;
+    withLogin("Лайки ставлять зареєстровані гравці.", async () =>
+      repaint(await api(`/api/adventures/${id}/like`, { method: want ? "POST" : "DELETE" }))).catch(fail);
+  });
+  $("act-download").addEventListener("click", () => {
+    // вкладку відкриваємо одразу в обробнику натискання — інакше браузер вважатиме її спливною
+    const tab = a.source_url && AUTH.user ? window.open("about:blank", "_blank") : null;
+    withLogin("Завантаження рахуються для зареєстрованих гравців.", async () => {
+      const result = await api(`/api/adventures/${id}/download`, { method: "POST" });
+      box.querySelector("#act-download .count").textContent = fmt(result.downloads_count);
+      if (result.source_url) {
+        if (tab) {
+          tab.opener = null;
+          tab.location.href = result.source_url;
+        } else window.open(result.source_url, "_blank", "noopener");
+      } else saveDescription(a);
+    }).catch((error) => {
+      tab?.close();
+      fail(error);
+    });
+  });
+  $("review-login")?.addEventListener("click", () => openAuth("login", "Відгуки залишають зареєстровані гравці."));
+  $("review-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const body = { rating: Number(form.elements.rating.value), text: form.elements.text.value };
+    withLogin("Відгуки залишають зареєстровані гравці.", async () => repaint(await api(
+      mine ? `/api/adventures/${id}/reviews/me` : `/api/adventures/${id}/reviews`, jsonBody(body, mine ? "PATCH" : "POST")))).catch(fail);
+  });
+  $("review-delete")?.addEventListener("click", () => {
+    if (!confirm("Видалити ваш відгук на цю пригоду?")) return;
+    withLogin("", async () => repaint(await api(`/api/adventures/${id}/reviews/me`, { method: "DELETE" }))).catch(fail);
+  });
+  box.querySelectorAll("[data-remove-review]").forEach((button) => button.addEventListener("click", () => {
+    if (!confirm(`Видалити відгук гравця ${button.dataset.login}? Дію не скасувати.`)) return;
+    api(`/api/adventures/${id}/reviews/${enc(button.dataset.removeReview)}`, { method: "DELETE" }).then(repaint).catch(fail);
+  }));
+}
+
+// Згенерована пригода не має сторінки на itch.io — завантажується її опис
+function saveDescription(a) {
+  const lines = [a.title, "", a.hook, a.synopsis, "",
+    range(a.level_min, a.level_max) && `Рівні персонажів: ${range(a.level_min, a.level_max)}`,
+    range(a.players_min, a.players_max) && `Гравців: ${range(a.players_min, a.players_max)}`,
+    a.duration_hours != null && `Тривалість: ≈ ${fmt1(a.duration_hours)} год`,
+    settingName(a.setting_id) && `Ігровий світ: ${settingName(a.setting_id)}`,
+    a.tags.length && `Теги: ${a.tags.join(", ")}`,
+    a.location_names.length && `Локації: ${a.location_names.join(", ")}`,
+  ].filter((line) => line !== false && line != null);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }));
+  link.download = `${(a.title || a.adventure_id).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 60) || "adventure"}.txt`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function deleteAdventure(a) {
+  if (!confirm(`Видалити пригоду «${a.title}» з усіх сховищ — документ, індекс, граф, лайки й відгуки? Дію не скасувати.`)) return;
+  try {
+    const report = await api(`/api/adventures/${enc(a.adventure_id)}`, { method: "DELETE" });
+    alert(`Пригоду видалено: документів ${fmt(report.deleted.adventure || 0)}, з індексу ${fmt(report.index_deleted)}, `
+      + `вузлів і ребер графа ${fmt(report.graph_deleted)}, лайків ${fmt(report.likes_deleted)}.`);
+    go("#/");
+  } catch (error) {
+    alert(`Не видалено: ${error.message}`);
+  }
+}
 
 // ---------------------------------------------------------------- сторінка автора
 VIEWS.author = {
@@ -1128,6 +1487,7 @@ VIEWS.forge = {
           <span class="error" id="rate-error" role="alert"></span>
         </div>
         <p class="rate-note" id="rate-note">Екземплярів генератора: —. Нова швидкість діє з наступного пакета, не пізніше ніж за секунду.</p>
+        ${can("configure") ? "" : lockNote("Змінювати швидкість")}
       </div>
     </section>
     <div class="tablets">
@@ -1149,6 +1509,7 @@ VIEWS.forge = {
         <div class="dbline">Усього в колекції: <b id="db-total">0</b><br>Приріст за даними БД: <b id="db-rate">0 док/с</b><br>
           Відхилення шардів від середнього: <b id="db-dev">—</b><br><span class="muted small">Підрахунок $collStats, кешується на 1 с.</span></div></section>
     </div>
+    ${shardsPanelHTML()}
     <section class="slab section"><h2>Пакет запису: де минає час</h2>
       <p class="muted small">Середнє на пакет за останні 5 с. Три сховища пишуться паралельно, тож запис пакета триває стільки, скільки найповільніше з них.</p>
       <div class="tablets">
@@ -1159,6 +1520,15 @@ VIEWS.forge = {
       </div>
       <div class="legend" id="pipe-legend"></div>
       <div class="chartbox"><canvas id="pipe-chart" aria-label="Тривалість запису пакета в кожне сховище, мілісекунд"></canvas></div></section>
+    <section class="slab section"><h2>Дії гравців системи</h2>
+      <p class="muted small">Лайки, відгуки й завантаження: загалом і за секунду (середнє за 5 с). Лічильники пишуться окремо від документів
+        пригод; поля популярності в пошуковому індексі оновлюються пакетом раз на 2 с.</p>
+      <div class="tablets">
+        <div class="tablet"><div class="l">Лайки</div><div class="v" id="a-likes">0</div><div class="s" id="a-likes-s">0 за секунду</div></div>
+        <div class="tablet"><div class="l">Відгуки</div><div class="v" id="a-reviews">0</div><div class="s" id="a-reviews-s">0 за секунду</div></div>
+        <div class="tablet"><div class="l">Завантаження</div><div class="v" id="a-downloads">0</div><div class="s" id="a-downloads-s">0 за секунду</div></div>
+        <div class="tablet"><div class="l">Синхронізовано з індексом</div><div class="v" id="a-sync">0</div><div class="s" id="a-sync-s">пригод за секунду</div></div>
+      </div></section>
     <section class="slab section"><h2>Розмір сховищ</h2>
       <div id="storage"><div class="muted small">Перший зріз з'явиться протягом 30 с після старту API.</div></div></section>
     <div class="cols section">
@@ -1175,8 +1545,9 @@ VIEWS.forge = {
     <section class="slab section"><h2>Останні пошукові запити</h2>
       <div class="qstats"><span>частка влучань у кеш <b id="q-hit">—</b></span><span>медіана затримки <b id="q-p50">—</b></span><span>95-й процентиль <b id="q-p95">—</b></span></div>
       <div class="table-scroll"><table><thead><tr><th>Час</th><th>Вид</th><th>Запит</th><th>Статус</th><th class="num">Результатів</th><th class="num">Затримка</th><th>Кеш</th></tr></thead>
-        <tbody id="queries"></tbody></table></div></section>`,
-  after() {
+        <tbody id="queries"></tbody></table></div></section>
+    ${can("delete_data") ? purgePanelHTML() : purgeLockedHTML()}`,
+  after(main, t) {
     $("rate-ticks").innerHTML = [10, 50, 100, 500, 1000, 5000].map((t) => `<span style="left:${(rateToSlider(t) / 10).toFixed(2)}%">${fmt(t)}</span>`).join("");
     const slider = $("rate-slider");
     const input = $("rate-input");
@@ -1196,6 +1567,14 @@ VIEWS.forge = {
     slider.addEventListener("change", () => applyRate(true));
     $("rate-apply").addEventListener("click", () => applyRate(false));
     input.addEventListener("keydown", (e) => e.key === "Enter" && applyRate(false));
+    [slider, input, $("rate-apply")].forEach((control) => (control.disabled = !can("configure")));
+    main.querySelectorAll("[data-login]").forEach((b) => b.addEventListener("click", () => openAuth("login", "Керування доступне адміністратору.")));
+    wirePurgePanel();
+    stopShardsPolling();
+    leaveView = stopShardsPolling;
+    if (can("configure")) loadShards();
+    const panel = t.params.get("panel");
+    if (panel) $(`${panel}-panel`)?.scrollIntoView({ block: "start", behavior: "smooth" });
     api("/api/rate").then((r) => showRate(r.documents_per_second)).catch(() => {});
     initChart();
     initPipeChart();
@@ -1414,6 +1793,15 @@ function renderForge(s) {
     `<span><i style="border-color:${color}"></i>${label} <b>${ms(p[key])}</b></span>`).join("");
   syncPipeChart();
   $("storage").innerHTML = storageHTML(s.storage);
+  const perSecond = (key) => `${fmt1(r[key] || 0)} за секунду`;
+  $("a-likes").textContent = fmt((c["activity.like"] || 0) - (c["activity.unlike"] || 0));
+  $("a-likes-s").textContent = perSecond("activity.like");
+  $("a-reviews").textContent = fmt((c["activity.review"] || 0) - (c["activity.review_delete"] || 0));
+  $("a-reviews-s").textContent = perSecond("activity.review");
+  $("a-downloads").textContent = fmt(c["activity.download"] || 0);
+  $("a-downloads-s").textContent = perSecond("activity.download");
+  $("a-sync").textContent = fmt(c["activity.sync.adventures"] || 0);
+  $("a-sync-s").textContent = `${fmt1(r["activity.sync.adventures"] || 0)} пригод за секунду; завантажень із буфера ${fmt(c["activity.sync.downloads"] || 0)}`;
 
   $("q-hit").textContent = pct(s.cache_hit_ratio);
   $("q-p50").textContent = s.latency_p50_ms == null ? "—" : `${fmt(s.latency_p50_ms)} мс`;
@@ -1426,6 +1814,188 @@ function renderForge(s) {
     || '<tr><td colspan="7" class="muted">Запитів ще не було.</td></tr>';
   $("fill").innerHTML = Object.entries(s.fill || {}).map(([field, v]) =>
     `<tr><td>${esc(FILL_LABELS[field] || field)}</td><td class="num">${pct(v.collected)}</td><td class="num">${pct(v.generated)}</td></tr>`).join("");
+}
+
+// ---------------------------------------------------------------- шарди: де лежать дані (етап E)
+// Панель адміністратора: зони ключа розподілу → шарди, фрагменти колекцій на кожному шарді й кнопки
+// «тримати дані на 1, 2 чи 3 шардах». Зміна лише перепризначає зони, а фрагменти колекцій переносить
+// балансувальник MongoDB у фоні, тож доки він не закінчив, панель опитує сервер кожні 3 с
+const SHARD_POLL_MS = 3000;
+const shardsPanel = { timer: null, busy: false, layout: null };
+
+function stopShardsPolling() {
+  clearTimeout(shardsPanel.timer);
+  shardsPanel.timer = null;
+}
+
+const lockNote = (what) => (AUTH.user
+  ? `<p class="rate-note lock">${what} може лише адміністратор, а ваша роль — «${esc(ROLE_LABELS[AUTH.user.role] || AUTH.user.role)}».
+      <button class="linklike" type="button" data-open-auth="me">Що мені доступно</button></p>`
+  : `<p class="rate-note lock">${what} може адміністратор — <button class="linklike" type="button" data-login>увійдіть</button> з роллю admin.
+      <button class="linklike" type="button" data-open-auth="register">Як отримати акаунт</button></p>`);
+
+function shardsPanelHTML() {
+  return `<section class="slab section" id="shards-panel"><h2>Шарди: де лежать дані</h2>
+    <p class="muted small">Кластер має три шарди й три зони ключа розподілу: типово зона <i>i</i> лежить на шарді <i>i</i>. Тут шарди можна «вимкнути» логічно:
+      зони віддаються меншій кількості шардів, а балансувальник MongoDB переносить фрагменти колекцій у фоні. Запис і пошук не зупиняються — документ лягає
+      на шард, що обслуговує його зону в цю мить. Три шарди можна повернути будь-коли.</p>
+    ${can("configure") ? `<div id="shards-body">${loading}</div>` : lockNote("Керувати розміщенням шардів")}</section>`;
+}
+
+const purgeLockedHTML = () => `<section class="slab section" id="purge-panel"><h2>Видалення даних</h2>
+  <p class="muted small">Часткове видалення з усіх сховищ — MongoDB, Elasticsearch, Neo4j і кешу Redis — за умовами: вид, походження, дата, зона, тег.
+    Спершу показується план (скільки документів підпадає), потім — саме видалення. Окрему пригоду адміністратор видаляє на її сторінці.</p>
+  ${lockNote("Видаляти дані")}</section>`;
+
+const zonesOf = (layout, shard) => Object.entries(layout.zones).filter(([, list]) => list.includes(shard)).map(([zone]) => zone.replace("zone", ""));
+const chunkWord = (n) => plural(n, "фрагмент", "фрагменти", "фрагментів");
+const shardWord = (n) => plural(n, "шард", "шарди", "шардів");
+
+function shardsBodyHTML(l) {
+  if (!l.available) {
+    return `<div class="notice">Зараз працює один вузол MongoDB без шардування (docker-compose.yml): розміщувати дані за шардами нема за чим.
+      Шарди й зони дає кластерна конфігурація — її піднімає <code>scripts\\start.ps1</code>.</div>`;
+  }
+  const total = (shard) => Object.values(l.chunks).reduce((sum, byShard) => sum + (byShard[shard] || 0), 0);
+  const max = Math.max(1, ...l.shards.map(total));
+  const rows = l.shards.map((name) => {
+    const zones = zonesOf(l, name);
+    const n = total(name);
+    const role = zones.length ? `${plural(zones.length, "зона", "зони", "зон")} ${zones.join(", ")}` : n ? "зон не обслуговує, порожніє" : "зон не обслуговує";
+    return `<div class="shard${zones.length ? "" : " idle"}"><div class="sname">${esc(name)}<small>${role}</small></div>
+      <div class="crucible"><i style="width:${((n / max) * 100).toFixed(1)}%"></i></div><div class="num">${fmt(n)} ${chunkWord(n)}</div></div>`;
+  }).join("");
+  const state = l.settled
+    ? '<span class="badge ok">дані розкладено</span>'
+    : `<span class="badge warn">${l.draining ? `переносяться ${fmt(l.draining)} ${chunkWord(l.draining)}` : "балансувальник вирівнює фрагменти"}…</span>`;
+  const where = l.in_use
+    ? `дані лежать на ${l.in_use} ${plural(l.in_use, "шарді", "шардах", "шардах")}`
+    : "розміщення зон нестандартне — оберіть кількість шардів, щоб привести його до стандартного";
+  const buttons = [1, 2, 3].filter((n) => n <= l.shards.length).map((n) => `<button class="${l.in_use === n ? "rune" : "ghost"}" type="button"
+      data-shards="${n}" aria-pressed="${l.in_use === n}"${shardsPanel.busy ? " disabled" : ""}>${n} ${shardWord(n)}</button>`).join("");
+  return `<div class="shards-status">${state}<span class="muted small">${where}</span></div>
+    <div class="shards-rows">${rows}</div>
+    <div class="shards-actions"><span>Тримати дані на:</span><div class="seg" role="group" aria-label="Кількість шардів, що тримають дані">${buttons}</div></div>
+    <p class="error small" id="shards-error" role="alert"></p>
+    <details class="how"><summary>Як вимкнути шард фізично — і що тоді буде видно</summary>
+      <p class="small">Вимкнення вище нічого не зупиняє: контейнери працюють, лише зони перепризначено. Щоб побачити справжню відмову, зупиніть контейнер шарда:
+        <code>docker compose -f docker-compose.cluster.yml stop mongo-shard-2</code>. Зона цього шарда стане недоступною (блок «MongoDB: пригоди на шардах» вище це позначить),
+        її документи відкладатимуться в чергу, а запис у решту зон триватиме; <code>docker compose -f docker-compose.cluster.yml start mongo-shard-2</code>
+        повертає шард, і відкладене допишеться. Усе це з перевіркою «втрат 0» робить <code>scripts\\failover-demo.ps1 -Shard 2</code>.</p></details>`;
+}
+
+function renderShards(layout) {
+  shardsPanel.layout = layout;
+  const body = $("shards-body");
+  if (!body) return;
+  body.innerHTML = shardsBodyHTML(layout);
+  body.querySelectorAll("[data-shards]").forEach((button) => button.addEventListener("click", () => setShards(Number(button.dataset.shards))));
+  stopShardsPolling();
+  if (layout.available && !layout.settled) shardsPanel.timer = setTimeout(loadShards, SHARD_POLL_MS);
+}
+
+async function loadShards() {
+  try {
+    renderShards(await api("/api/admin/shards"));
+  } catch (error) {
+    if ($("shards-body")) $("shards-body").innerHTML = `<p class="error">Розміщення за шардами недоступне: ${esc(error.message)}</p>`;
+  }
+}
+
+async function setShards(count) {
+  const before = shardsPanel.layout;
+  if (!before || before.in_use === count) return;
+  const verb = count < (before.in_use || before.shards.length) ? "Перевести" : "Повернути";
+  if (!confirm(`${verb} дані на ${count} ${shardWord(count)}? Зони перепризначаються одразу, фрагменти колекцій переносяться у фоні; запис і пошук не зупиняються.`)) return;
+  shardsPanel.busy = true;
+  renderShards(before);
+  try {
+    const next = await api("/api/admin/shards", jsonBody({ shards: count }));
+    shardsPanel.busy = false;
+    renderShards(next);
+  } catch (error) {
+    shardsPanel.busy = false;
+    renderShards(before);
+    if ($("shards-error")) $("shards-error").textContent = `Не змінено: ${error.message}`;
+  }
+}
+
+// ---------------------------------------------------------------- видалення даних адміністратором (блок K)
+const PURGE_KINDS = { adventure: "пригоди", monster: "монстри", encounter: "зустрічі", participation: "участь монстрів",
+  character: "персонажі", author: "автори", tag: "теги", setting: "ігрові світи" };
+const ORIGIN_LABELS = { generated: "згенеровані", csv: "з CSV", crawler: "з краулера", manual: "вручну" };
+
+function purgePanelHTML() {
+  return `<section class="slab section" id="purge-panel"><h2>Видалення даних</h2>
+    <p class="muted small">Часткове видалення з усіх сховищ — MongoDB, Elasticsearch, Neo4j і кешу Redis — з перерахунком похідних лічильників
+      авторів, тегів і світів; разом із пригодами видаляються їхні лайки й відгуки, облікові записи — ніколи. Спершу — план: скільки
+      документів підпадає під умови. Дата, зона й тег стосуються лише пригод. Повне видалення — лише з консолі (scripts/purge --all).</p>
+    <form class="controls purge-form" id="purge-form">
+      <label>Вид<select class="field" name="kind">${Object.entries(PURGE_KINDS).map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></label>
+      <label>Походження<select class="field" name="origin"><option value="">будь-яке</option>${Object.entries(ORIGIN_LABELS)
+        .map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></label>
+      <label>Додані раніше<input class="field" type="date" name="older_than"></label>
+      <label>Зона<select class="field" name="zone"><option value="">будь-яка</option>${[1, 2, 3].map((z) => `<option value="${z}">зона ${z}</option>`).join("")}</select></label>
+      <label class="grow">Тег<input class="field" name="tag" placeholder="наприклад, horror"></label>
+      <div class="journal-actions"><button class="ghost" type="submit">Показати план</button>
+        <button class="rune danger" type="button" id="purge-run" disabled>Видалити</button></div>
+    </form>
+    <div class="purge-result small" id="purge-result" aria-live="polite"></div></section>`;
+}
+
+function purgeConditions() {
+  const form = $("purge-form");
+  const value = (name) => form.elements[name].value.trim();
+  return { kinds: [value("kind")], origins: value("origin") ? [value("origin")] : [], older_than: value("older_than") || null,
+    zone: value("zone") ? Number(value("zone")) : null, tag: value("tag") || null };
+}
+
+function purgeReportHTML(report) {
+  const matched = Object.entries(report.matched).map(([k, n]) => `${PURGE_KINDS[k] || k}: <b>${fmt(n)}</b>`).join(", ");
+  if (!report.executed) {
+    return `<p>Умови: ${esc(report.description)}. Під них підпадає ${matched || "нічого"}.${report.queue_depth
+      ? ` У черзі ${fmt(report.queue_depth)} пакетів — вони запишуться вже після видалення.` : ""}</p>`;
+  }
+  return `<p>Видалено за ${fmt1(report.elapsed_seconds)} с: ${Object.entries(report.deleted).map(([k, n]) => `${PURGE_KINDS[k] || k} <b>${fmt(n)}</b>`).join(", ")};
+    з індексу ${fmt(report.index_deleted)}, з графа ${fmt(report.graph_deleted)}, ключів кешу ${fmt(report.cache_deleted)},
+    лайків ${fmt(report.likes_deleted)}, документів активності ${fmt(report.activity_deleted)}.
+    Лишилося за умовами: ${Object.entries(report.remaining).map(([k, n]) => `${PURGE_KINDS[k] || k} ${fmt(n)}`).join(", ") || "0"}.</p>`;
+}
+
+function wirePurgePanel() {
+  const form = $("purge-form");
+  if (!form) return;
+  const result = $("purge-result");
+  const run = $("purge-run");
+  let planned = null;
+  form.addEventListener("input", () => {
+    planned = null;
+    run.disabled = true;
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    result.innerHTML = loading;
+    try {
+      const conditions = purgeConditions();
+      const report = await api("/api/admin/purge/plan", jsonBody(conditions));
+      result.innerHTML = purgeReportHTML(report);
+      planned = Object.values(report.matched).some(Boolean) ? conditions : null;
+      run.disabled = !planned;
+    } catch (error) {
+      result.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+    }
+  });
+  run.addEventListener("click", async () => {
+    if (!planned || !confirm("Видалити документи за цими умовами з усіх сховищ? Дію не скасувати.")) return;
+    run.disabled = true;
+    result.innerHTML = '<div class="muted small">Видалення триває — хід видно в журналі подій (підсистема purge)…</div>';
+    try {
+      result.innerHTML = purgeReportHTML(await api("/api/admin/purge", jsonBody(planned)));
+    } catch (error) {
+      result.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+    }
+    planned = null;
+  });
 }
 
 // ================================================================ ЖУРНАЛ (сервісне вікно)
@@ -1444,6 +2014,12 @@ const journal = { source: null, paused: false, rows: 0, counts: { ERROR: 0, WARN
 VIEWS.journal = {
   title: () => "Журнал подій",
   html: (t) => {
+    if (!can("view_journal")) {
+      return `<div class="forge-head"><div><h1 class="gilded">Журнал подій</h1>
+        <p class="lead">Сервісне вікно з журналами всіх процесів доступне адміністратору.</p></div>
+        <a class="ghost" href="#/forge">До моніторингу</a></div>
+        ${emptyState("Потрібен вхід адміністратора", '<button class="rune" type="button" data-login>Увійти</button>')}`;
+    }
     const v = (name) => esc(t.params.get(name) || "");
     const level = t.params.get("level") || "INFO";
     return `
@@ -1478,6 +2054,10 @@ VIEWS.journal = {
     </section>`;
   },
   after(main, t) {
+    if (!can("view_journal")) {
+      main.querySelector("[data-login]")?.addEventListener("click", () => openAuth("login", "Журнал доступний адміністратору."));
+      return;
+    }
     journal.params = new URLSearchParams();
     JOURNAL_FILTERS.forEach((name) => t.params.get(name) && journal.params.set(name, t.params.get(name)));
     if (!journal.params.get("level")) journal.params.set("level", "INFO");
@@ -1632,18 +2212,21 @@ function connectStream() {
   source.addEventListener("error", (event) => {
     indicator.classList.add("off");
     label.textContent = event.data ? `потік стану: ${JSON.parse(event.data).detail}` : "потік стану: перепідключення…";
+    indicator.title = label.textContent;
   });
   setInterval(() => {
     if (!live.at || indicator.classList.contains("off")) return;
     const seconds = Math.round((Date.now() - live.at) / 1000);
     label.textContent = seconds <= 1 ? "потік стану: наживо" : `потік стану: ${seconds} с тому`;
+    indicator.title = label.textContent;
   }, 1000);
 }
 
 // ---------------------------------------------------------------- старт
 (async function start() {
   FX.init();
-  await loadReference();
+  initAuth();
+  await Promise.all([loadReference(), loadMe()]);
   connectStream();
   route();
 })();

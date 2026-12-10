@@ -22,7 +22,9 @@ from app.domain.entities import Adventure
 from app.domain.services import ShardKeyService
 from app.domain.values import DocumentKind
 from app.infrastructure.config import Container, Settings
-from app.infrastructure.persistence import MongoAdventureRepository
+from app.infrastructure.persistence import MongoAdventureRepository, OdmDocumentMapper
+from app.infrastructure.persistence.orm import AdventureDocument
+from tools.shard_bench.cluster import ZoneLayout
 from workers.storage_check import StorageCheck
 
 pytestmark = pytest.mark.integration
@@ -59,32 +61,44 @@ async def test_shard_distribution_is_even() -> None:
     """Розподіл між зонами відхиляється від рівного не більш ніж на 5%.
 
     Точні кількості — countDocuments за діапазоном shard_key кожної зони
-    (count_in_zones, п. 4.9). У шардованому кластері приріст документів на
-    кожному шарді за $collStats збігається з приростом його зони: документ
+    (count_in_zones, п. 4.9). У шардованому кластері кількість документів на
+    кожному шарді за $collStats збігається з кількістю його зони: документ
     лягає на шард своєї зони, а не туди, куди його згодом перенесе балансувальник.
+
+    Вибірка пишеться в окрему колекцію з тими самими межами зон, що й у
+    системи, а не в колекцію пригод: поки працює генератор, у ту колекцію
+    щосекунди потрапляють чужі документи, і точний збіг приросту з вибіркою
+    неможливий.
     """
     container = Container(Settings.from_env())
     await container.connect_documents()
-    repository = container.repository(DocumentKind.ADVENTURE)
-    assert isinstance(repository, MongoAdventureRepository)
+    client = container.documents_database().client
+    database = f"dnd_test_dist_{uuid.uuid4().hex[:8]}"
+    layout = ZoneLayout(client, database)
+    shards = await layout.shards()
+    clustered = len(shards) >= 3
+    if clustered:
+        await layout.prepare("adventures", shards[:3])
     keys = container.shard_keys()
+    repository = MongoAdventureRepository(client, "adventures", OdmDocumentMapper(AdventureDocument),
+                                          database=database, shard_key_of=ShardKeyService().key_value)
     bounds = keys.zone_bounds()
-    marker = f"distribution-{uuid.uuid4().hex[:8]}"
-    batch = _adventures_with_seeded_ids(keys, DISTRIBUTION_SAMPLE, marker)
-    zones_before = await repository.count_in_zones(bounds)
-    shards_before = await repository.count_by_shard()
+    batch = _adventures_with_seeded_ids(keys, DISTRIBUTION_SAMPLE, f"distribution-{uuid.uuid4().hex[:8]}")
     try:
         for start in range(0, len(batch), 500):
             assert await repository.add_many(batch[start : start + 500]) == len(batch[start : start + 500])
-        zones = [after - before for after, before in zip(await repository.count_in_zones(bounds), zones_before)]
+        zones = await repository.count_in_zones(bounds)
         assert zones == list(keys.distribution(a.adventure_id for a in batch).values())
         even = DISTRIBUTION_SAMPLE / keys.shard_count
         assert all(abs(n / even - 1) <= DISTRIBUTION_TOLERANCE for n in zones), zones
-        shards_after = await repository.count_by_shard()
-        if len(shards_after) > 1:  # шардований кластер: шарди shard1–shard3 за зонами zone1–zone3
-            assert [shards_after[name] - shards_before.get(name, 0) for name in sorted(shards_after)] == zones
+        if clustered:  # шардований кластер: шарди shard1–shard3 за зонами zone1–zone3
+            shards_after = await repository.count_by_shard()
+            assert [shards_after[name] for name in sorted(shards_after)] == zones
     finally:
-        await container.documents_database().adventures.delete_many({"title": marker})
+        if clustered:
+            await layout.drop("adventures")
+            await layout.release(shards[:3])
+        await client.drop_database(database)
         await container.shutdown()
 
 

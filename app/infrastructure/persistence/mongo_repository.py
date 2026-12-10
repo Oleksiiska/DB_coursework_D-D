@@ -7,16 +7,10 @@
 from __future__ import annotations
 
 import asyncio
-import collections.abc
-import dataclasses
-import enum
 import itertools
 import logging
 import time
-import types
-import typing
-from abc import ABC, abstractmethod
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Generic, Sequence, TypeVar
 
 from app.domain.entities import Adventure, Encounter, Monster, PlayerCharacter
@@ -38,15 +32,13 @@ from app.domain.values import (
     ZoneBounds,
     ZonePartial,
 )
+from app.infrastructure.persistence.orm.mapper import DocumentMapper
 
 T = TypeVar("T")
 
 #: Журнал підсистеми документного сховища (п. 4.10): на рівні DEBUG —
 #: тривалість кожного звернення й вибірковий explain кожного сотого запиту
 log = logging.getLogger("db.mongo")
-
-_SCALARS = (str, int, float, bool, datetime, date, bytes, type(None))
-
 
 def _deadline(seconds: float | None) -> Any:
     """Межа часу на всі звернення до сховища всередині блоку (timeoutMS драйвера):
@@ -58,113 +50,13 @@ def _deadline(seconds: float | None) -> Any:
     return contextlib.nullcontext() if seconds is None else pymongo.timeout(seconds)
 
 
-class DocumentMapper(ABC, Generic[T]):
-    """Відображення документа сховища в сутність і навпаки.
-
-    Винесено окремо від репозиторію, щоб адаптер лишався однаковим
-    для всіх колекцій.
-    """
-
-    @abstractmethod
-    def to_entity(self, document: dict[str, Any]) -> T:
-        ...
-
-    @abstractmethod
-    def to_document(self, entity: T) -> dict[str, Any]:
-        ...
-
-    @abstractmethod
-    def key_of(self, entity: T) -> str:
-        """Ключ документа (`_id`) — ідентифікатор сутності."""
-        ...
-
-
-class DataclassDocumentMapper(DocumentMapper[T]):
-    """Універсальне відображення для сутностей-датакласів.
-
-    Один клас обслуговує всі вісім колекцій: вкладені датакласи
-    (відгуки, статблок, діапазони рівнів) розгортаються рекурсивно,
-    переліки зберігаються значеннями, а при читанні типи відновлюються
-    за анотаціями полів.
-
-    Ключ документа складається з одного чи кількох полів: асоціативний
-    клас «участь монстра» власного ключа не має й ідентифікується парою
-    «зустріч — мітка екземпляра».
-    """
-
-    def __init__(self, entity_type: type[T], key_fields: tuple[str, ...]) -> None:
-        if not dataclasses.is_dataclass(entity_type):
-            raise TypeError(f"{entity_type!r} не є датакласом")
-        self._entity_type = entity_type
-        self._key_fields = key_fields
-
-    # -- запис ---------------------------------------------------------------
-
-    def key_of(self, entity: T) -> str:
-        return ":".join(str(getattr(entity, name)) for name in self._key_fields)
-
-    def to_document(self, entity: T) -> dict[str, Any]:
-        document = self._encode(entity)
-        document["_id"] = self.key_of(entity)
-        return document
-
-    def _encode(self, value: Any) -> Any:
-        if isinstance(value, enum.Enum):
-            return value.value
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            return {f.name: self._encode(getattr(value, f.name)) for f in dataclasses.fields(value)}
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return [self._encode(item) for item in value]
-        if isinstance(value, dict):
-            return {str(k): self._encode(v) for k, v in value.items()}
-        if isinstance(value, date) and not isinstance(value, datetime):
-            return datetime(value.year, value.month, value.day)
-        if isinstance(value, _SCALARS):
-            return value
-        raise TypeError(f"тип {type(value).__name__} не підтримується сховищем")
-
-    # -- читання -------------------------------------------------------------
-
-    def to_entity(self, document: dict[str, Any]) -> T:
-        payload = {k: v for k, v in document.items() if k != "_id"}
-        return self._decode(payload, self._entity_type)
-
-    def _decode(self, value: Any, hint: Any) -> Any:
-        if value is None or hint is Any:
-            return value
-        origin = typing.get_origin(hint)
-        if origin in (typing.Union, types.UnionType):
-            options = [a for a in typing.get_args(hint) if a is not type(None)]
-            return self._decode(value, options[0]) if len(options) == 1 else value
-        if isinstance(hint, type) and dataclasses.is_dataclass(hint):
-            hints = typing.get_type_hints(hint)
-            fields = {f.name for f in dataclasses.fields(hint) if f.init}
-            return hint(**{k: self._decode(v, hints[k]) for k, v in value.items() if k in fields})
-        if isinstance(hint, type) and issubclass(hint, enum.Enum):
-            return hint(value)
-        if origin in (list, set, frozenset, collections.abc.Sequence, collections.abc.Iterable):
-            (item,) = typing.get_args(hint) or (Any,)
-            container = origin if origin in (list, set, frozenset) else list
-            return container(self._decode(v, item) for v in value)
-        if origin is tuple:
-            args = typing.get_args(hint)
-            if len(args) == 2 and args[1] is Ellipsis:
-                return tuple(self._decode(v, args[0]) for v in value)
-            return tuple(self._decode(v, a) for v, a in zip(value, args))
-        if origin is dict:
-            _, item = typing.get_args(hint) or (Any, Any)
-            return {k: self._decode(v, item) for k, v in value.items()}
-        if hint is date and isinstance(value, datetime):
-            return value.date()
-        return value
-
-
 class MongoCrudRepository(Generic[T]):
     """Узагальнена реалізація CRUD поверх документного сховища.
 
-    Параметризується назвою колекції та відображенням. Автори, теги,
-    ігрові світи й записи участі монстрів обслуговуються цим класом
-    без підкласів; решта колекцій додає лише специфічні запити.
+    Параметризується назвою колекції та відображенням через модель ODM
+    (`OdmDocumentMapper`, етап 17). Автори, теги, ігрові світи й записи
+    участі монстрів обслуговуються цим класом без підкласів; решта колекцій
+    додає лише специфічні запити.
 
     Запис ідемпотентний (умовна заміна з вставкою за ключем): черга може
     доставити пакет повторно, і повторна доставка не створює дублікатів.
@@ -186,8 +78,6 @@ class MongoCrudRepository(Generic[T]):
 
     #: Поле ключа розподілу в документі
     SHARD_KEY_FIELD = "shard_key"
-    #: Вторинні індекси колекції: (поля, параметри); створюються на старті
-    INDEXES: tuple[tuple[list[tuple[str, int]], dict[str, Any]], ...] = ()
     #: На рівні DEBUG кожен сотий запит до шардованої колекції виконується
     #: ще й з explain (executionStats) — час відповіді кожного шарда (таблиця 4.17)
     EXPLAIN_EVERY = 100
@@ -227,9 +117,15 @@ class MongoCrudRepository(Generic[T]):
         self._reads = itertools.count(1)
 
     async def ensure_indexes(self) -> None:
-        """Вторинні індекси для запитів колекції; повторний виклик нічого не змінює."""
-        for keys, options in self.INDEXES:
-            await self._documents.create_index(keys, **options)
+        """Вторинні індекси, оголошені в моделі ODM колекції (Settings.indexes),
+        на колекції цього репозиторію; повторний виклик нічого не змінює.
+
+        Канонічні колекції індексує ще й init_beanie на старті процесу; цей
+        метод потрібен колекціям з іншою назвою — наприклад, колекціям
+        заміру шардів adventures_s1…s3 (tools/shard_bench)."""
+        indexes = list(getattr(getattr(self._mapper.model, "Settings", None), "indexes", None) or [])
+        if indexes:
+            await self._documents.create_indexes(indexes)
 
     def _by_id(self, entity_id: str) -> dict[str, Any]:
         """Фільтр за ключем; для шардованої колекції — точковий."""
@@ -549,7 +445,7 @@ class MongoCrudRepository(Generic[T]):
 
     def purge_query(self, criteria: PurgeCriteria) -> dict[str, Any]:
         """Умови видалення мовою запитів сховища: походження, час додавання,
-        діапазон shard_key зони, тег."""
+        діапазон shard_key зони, тег, ключі документів (з shard_key — точково)."""
         query: dict[str, Any] = {}
         if criteria.origins:
             query["provenance.origin"] = {"$in": [origin.value for origin in criteria.origins]}
@@ -562,6 +458,10 @@ class MongoCrudRepository(Generic[T]):
                 query[self.SHARD_KEY_FIELD] = bounds
         if criteria.tag:
             query["tags"] = criteria.tag
+        if criteria.ids:
+            query["_id"] = {"$in": list(criteria.ids)}
+            if self._shard_key_of is not None and self.SHARD_KEY_FIELD not in query:
+                query[self.SHARD_KEY_FIELD] = {"$in": sorted({self._shard_key_of(i) for i in criteria.ids})}
         return query
 
     async def count_matching(self, criteria: PurgeCriteria) -> int:
@@ -622,13 +522,7 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
     функцію ключа розподілу."""
 
     COLLECTION = "adventures"
-    #: Роботи автора від новіших і статистика авторів; кількості пригод
-    #: тегу й світу для похідних лічильників (п. 4.11)
-    INDEXES = (
-        ([("author_ids", 1), ("published_year", -1)], {}),
-        ([("tags", 1)], {}),
-        ([("setting_id", 1)], {}),
-    )
+
     def _build_query(self, spec: SearchSpecification) -> dict[str, Any]:
         if not isinstance(spec, AdventureFilters):
             raise TypeError(f"adventures: очікувалися AdventureFilters, отримано {type(spec).__name__}")
@@ -1044,8 +938,6 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
 
 class MongoMonsterRepository(MongoCrudRepository[Monster]):
     COLLECTION = "monsters"
-    #: Найпопулярніші монстри (група 7)
-    INDEXES = (([("play_count", -1)], {}),)
 
     def _build_query(self, spec: SearchSpecification) -> dict[str, Any]:
         if not isinstance(spec, MonsterFilters):
@@ -1068,8 +960,6 @@ class MongoMonsterRepository(MongoCrudRepository[Monster]):
 
 class MongoCharacterRepository(MongoCrudRepository[PlayerCharacter]):
     COLLECTION = "characters"
-    #: Типові закляття класу й рівня (група 7)
-    INDEXES = (([("char_class", 1), ("level", 1)], {}),)
 
     async def typical_spells(self, char_class: str, level: int, limit: int = 10) -> list[tuple[str, int]]:
         """Агрегація по вкладеному масиву заклять."""

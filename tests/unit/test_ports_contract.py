@@ -82,21 +82,21 @@ def test_queue_adapter_implements_both_queue_ports() -> None:
 def test_infrastructure_adapters_satisfy_ports() -> None:
     from app.infrastructure.observability import FileDataQualityLog
     from app.infrastructure.persistence import (
-        DataclassDocumentMapper,
         GraphAdapter,
         MongoAdventureRepository,
         MongoCrudRepository,
+        OdmDocumentMapper,
         RedisCacheAdapter,
         RedisMetricsAdapter,
         SearchIndexAdapter,
     )
 
-    from app.domain.entities import Adventure, Author
+    from app.infrastructure.persistence.orm import AdventureDocument, AuthorDocument
 
     client: Any = None
     documents: Any = {"dnd": {"authors": object(), "adventures": object()}}
-    authors = DataclassDocumentMapper(Author, ("author_id",))
-    adventures = DataclassDocumentMapper(Adventure, ("adventure_id",))
+    authors = OdmDocumentMapper(AuthorDocument)
+    adventures = OdmDocumentMapper(AdventureDocument)
     assert isinstance(MongoCrudRepository(documents, "authors", authors), CrudRepository)
     assert isinstance(MongoAdventureRepository(documents, "adventures", adventures), AdventureRepository)
     assert isinstance(SearchIndexAdapter(client, "adventures_idx"), SearchIndex)

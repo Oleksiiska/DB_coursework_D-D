@@ -13,7 +13,8 @@ from pymongo.errors import BulkWriteError, ConnectionFailure
 from app.domain.entities import Adventure
 from app.domain.errors import PartialRead, PartialWrite, StorageUnavailable
 from app.domain.services import ShardKeyService
-from app.infrastructure.persistence import DataclassDocumentMapper, MongoCrudRepository, PartitionHealth
+from app.infrastructure.persistence import MongoCrudRepository, OdmDocumentMapper, PartitionHealth
+from app.infrastructure.persistence.orm import AdventureDocument
 from workers.storage_check import StorageCheck
 
 KEYS = ShardKeyService()
@@ -116,7 +117,7 @@ class RecordingCollection:
 def repository(sharded: bool) -> tuple[MongoCrudRepository[Adventure], RecordingCollection]:
     collection = RecordingCollection()
     client = {"dnd": {"adventures": collection}}
-    mapper = DataclassDocumentMapper(Adventure, ("adventure_id",))
+    mapper = OdmDocumentMapper(AdventureDocument)
     shard_key_of = KEYS.key_value if sharded else None
     return MongoCrudRepository(client, "adventures", mapper, shard_key_of=shard_key_of), collection
 
@@ -292,7 +293,7 @@ def _zone(entity_id: str) -> str:
 def partitioned(down: set[str]):
     collection = _PartitionedCollection(down)
     health = PartitionHealth()
-    mapper = DataclassDocumentMapper(Adventure, ("adventure_id",))
+    mapper = OdmDocumentMapper(AdventureDocument)
     repo = MongoCrudRepository({"dnd": {"adventures": collection}}, "adventures", mapper,
                                shard_key_of=KEYS.key_value, partition_of=_zone, health=health)
     return repo, collection, health

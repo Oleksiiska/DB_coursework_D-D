@@ -14,10 +14,14 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from app.application.dto import (
+    ActivityDTO,
+    ActivitySyncReportDTO,
     AdventureCardDTO,
     AuthorCardDTO,
     CampaignQueryDTO,
     CharacterCardDTO,
+    CredentialsDTO,
+    DownloadDTO,
     IngestReport,
     LiveStatsDTO,
     LogLevelSettingDTO,
@@ -30,12 +34,18 @@ from app.application.dto import (
     NicheReportDTO,
     PlayStatisticsDTO,
     PlayStatisticsQueryDTO,
+    PrincipalDTO,
     PurgeReportDTO,
     PurgeRequestDTO,
     RateSettingDTO,
     RecommendationDTO,
+    ReconcileReportDTO,
+    ReconcileRequestDTO,
+    ReviewRequestDTO,
     SearchQueryDTO,
     SearchResultDTO,
+    SessionDTO,
+    ShardLayoutDTO,
 )
 
 # --------------------------------------------------------------------------
@@ -152,6 +162,18 @@ class ConfigureRateUseCase(Protocol):
         ...
 
 
+@runtime_checkable
+class ConfigureShardLayoutUseCase(Protocol):
+    """Куди кластер складає дані: читання розміщення за шардами й зміна кількості
+    шардів, що тримають дані (етап E; лише адміністратор)."""
+
+    async def current(self, actor: PrincipalDTO | None) -> ShardLayoutDTO:
+        ...
+
+    async def handle(self, shards: int, actor: PrincipalDTO | None) -> ShardLayoutDTO:
+        ...
+
+
 # --------------------------------------------------------------------------
 # Обслуговування: журнал подій, розмір сховищ, видалення даних
 # --------------------------------------------------------------------------
@@ -206,6 +228,115 @@ class PurgeDocumentsUseCase(Protocol):
         ...
 
 
+# --------------------------------------------------------------------------
+# Користувачі й дії користувачів (блок K)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class RegisterUserUseCase(Protocol):
+    """Відкрита реєстрація: новий користувач отримує роль user."""
+
+    async def handle(self, credentials: CredentialsDTO) -> PrincipalDTO:
+        ...
+
+
+@runtime_checkable
+class LoginUseCase(Protocol):
+    """Вхід за логіном і паролем; обмеження невдалих спроб."""
+
+    async def handle(self, credentials: CredentialsDTO) -> SessionDTO:
+        ...
+
+
+@runtime_checkable
+class LogoutUseCase(Protocol):
+    async def handle(self, token: str) -> None:
+        ...
+
+
+@runtime_checkable
+class AuthenticateUseCase(Protocol):
+    """Хто діє за токеном сеансу; перевірка права на дію за матрицею ролей."""
+
+    async def handle(self, token: str | None) -> PrincipalDTO | None:
+        ...
+
+    async def require(self, token: str | None, permission: str) -> PrincipalDTO:
+        """Назва права з матриці ролей (Permission.value): ведучі адаптери не
+        залежать від доменного переліку."""
+        ...
+
+
+@runtime_checkable
+class GetAdventureActivityUseCase(Protocol):
+    """Лічильники, відгуки користувачів і стан «мій лайк / мій відгук»."""
+
+    async def handle(self, adventure_id: str, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+
+@runtime_checkable
+class LikeAdventureUseCase(Protocol):
+    async def like(self, adventure_id: str, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+    async def unlike(self, adventure_id: str, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+
+@runtime_checkable
+class ReviewAdventureUseCase(Protocol):
+    """Власний відгук: створити, змінити, видалити; чужий — видаляє адміністратор."""
+
+    async def create(self, adventure_id: str, request: ReviewRequestDTO, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+    async def edit(self, adventure_id: str, request: ReviewRequestDTO, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+    async def remove(self, adventure_id: str, user_id: str | None, actor: PrincipalDTO | None) -> ActivityDTO:
+        ...
+
+
+@runtime_checkable
+class DownloadAdventureUseCase(Protocol):
+    async def handle(self, adventure_id: str, actor: PrincipalDTO | None) -> DownloadDTO:
+        ...
+
+
+@runtime_checkable
+class SyncActivityUseCase(Protocol):
+    """Фонова синхронізація: буфер завантажень, звіряння лайків, популярність в індексі."""
+
+    async def handle(self) -> ActivitySyncReportDTO:
+        ...
+
+
+@runtime_checkable
+class DeleteDataUseCase(Protocol):
+    """Часткове видалення даних адміністратором з інтерфейсу: план, виконання
+    за умовами, видалення пригоди з усіма її слідами."""
+
+    async def plan(self, request: PurgeRequestDTO, actor: PrincipalDTO | None) -> PurgeReportDTO:
+        ...
+
+    async def execute(self, request: PurgeRequestDTO, actor: PrincipalDTO | None) -> PurgeReportDTO:
+        ...
+
+    async def delete_adventure(self, adventure_id: str, actor: PrincipalDTO | None) -> PurgeReportDTO:
+        ...
+
+
+@runtime_checkable
+class ReconcileDocumentsUseCase(Protocol):
+    """Звірка сховищ за ключами: чи є кожен документ у документному сховищі,
+    індексі й графі (доказ «втрат 0» після відмови шарда, етап F)."""
+
+    async def handle(self, request: ReconcileRequestDTO) -> ReconcileReportDTO:
+        ...
+
+
 #: Відповідність груп запитів (таблиця 1.2) вхідним портам.
 #: Перевіряється тестом: кожна група має обслуговуватися хоча б одним портом.
 QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
@@ -224,8 +355,13 @@ QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
 
 
 __all__ = [
+    "AuthenticateUseCase",
     "ConfigureLogLevelUseCase",
     "ConfigureRateUseCase",
+    "ConfigureShardLayoutUseCase",
+    "DeleteDataUseCase",
+    "DownloadAdventureUseCase",
+    "GetAdventureActivityUseCase",
     "GetAdventureCardUseCase",
     "GetAuthorCardUseCase",
     "GetCharacterCardUseCase",
@@ -236,10 +372,17 @@ __all__ = [
     "GetPlayStatisticsUseCase",
     "GetRecommendationsUseCase",
     "IngestDocumentUseCase",
+    "LikeAdventureUseCase",
+    "LoginUseCase",
+    "LogoutUseCase",
     "MonitorStorageUseCase",
     "PurgeDocumentsUseCase",
     "QUERY_GROUP_COVERAGE",
+    "ReconcileDocumentsUseCase",
+    "RegisterUserUseCase",
+    "ReviewAdventureUseCase",
     "SearchLogsUseCase",
     "SearchUseCase",
+    "SyncActivityUseCase",
     "TailLogsUseCase",
 ]

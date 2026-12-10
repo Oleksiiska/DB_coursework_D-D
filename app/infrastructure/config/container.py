@@ -20,12 +20,23 @@ from typing import Any, Mapping
 from app.application.commands import (
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
+    ConfigureShardLayoutHandler,
+    DeleteDataHandler,
+    DownloadAdventureHandler,
     IngestDocumentHandler,
+    LikeAdventureHandler,
+    LoginHandler,
+    LogoutHandler,
     MonitorStorageHandler,
     PurgeDocumentsHandler,
+    RegisterUserHandler,
+    ReviewAdventureHandler,
+    SyncActivityHandler,
 )
 from app.application.commands.documents import assign_natural_id, build_entity
 from app.application.queries import (
+    AuthenticateHandler,
+    GetAdventureActivityHandler,
     GetAdventureCardHandler,
     GetAuthorCardHandler,
     GetCharacterCardHandler,
@@ -35,6 +46,7 @@ from app.application.queries import (
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
+    ReconcileDocumentsHandler,
     SearchAdventuresHandler,
     SearchEncountersHandler,
     SearchLogsHandler,
@@ -42,6 +54,8 @@ from app.application.queries import (
     TailLogsHandler,
 )
 from app.domain.ports import (
+    ActivityBuffer,
+    ActivityRepository,
     AdventureRepository,
     CacheStore,
     CharacterRepository,
@@ -53,12 +67,17 @@ from app.domain.ports import (
     EventConsumer,
     EventPublisher,
     GraphRepository,
+    LikeRepository,
     LogJournal,
     MetricsSink,
     MonsterRepository,
+    PasswordHasher,
     SearchIndex,
+    SessionStore,
+    ShardLayoutControl,
     StorageHealth,
     StorageInspector,
+    UserRepository,
 )
 from app.domain.services import (
     DocumentValidator,
@@ -68,21 +87,15 @@ from app.domain.services import (
     ShardKeyService,
     VocabularyNormalizer,
 )
-from app.domain.entities import (
-    Adventure,
-    Author,
-    Encounter,
-    Monster,
-    MonsterParticipation,
-    PlayerCharacter,
-    Setting,
-    Tag,
-)
 from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, zone_partition
+from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
 from app.infrastructure.messaging import QueueAdapter
 from app.infrastructure.observability import FileDataQualityLog, LoggingConfigurator, RedisLogJournal
 from app.infrastructure.persistence import (
-    DataclassDocumentMapper,
+    MongoActivityRepository,
+    MongoLikeRepository,
+    MongoUserRepository,
+    RedisActivityBuffer,
     GraphAdapter,
     PartitionHealth,
     StorageInspectorAdapter,
@@ -91,9 +104,22 @@ from app.infrastructure.persistence import (
     MongoCrudRepository,
     MongoEncounterRepository,
     MongoMonsterRepository,
+    MongoShardLayout,
     RedisCacheAdapter,
     RedisMetricsAdapter,
     SearchIndexAdapter,
+)
+from app.infrastructure.persistence.orm import (
+    AdventureDocument,
+    AuthorDocument,
+    CharacterDocument,
+    EncounterDocument,
+    MonsterDocument,
+    OdmDocumentMapper,
+    ParticipationDocument,
+    SettingDocument,
+    TagDocument,
+    bind_document_models,
 )
 from app.infrastructure.sources import CrawlerSource, CsvSource, GeneratorSource, MarkovTextBuilder, PolitenessPolicy
 from app.infrastructure.sources.generator_source import (
@@ -154,6 +180,15 @@ class Settings:
     crawler_tag: str = "dnd"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    #: Сеанс користувача після входу, секунди (блок K)
+    auth_session_ttl_seconds: int = 24 * 3600
+    #: Режим лічильника завантажень (блок K): direct — $inc у документ
+    #: активності на кожне завантаження, buffered — приріст у Redis і
+    #: скидання пакетом раз на кілька секунд
+    activity_counters: str = "direct"
+    #: Інтервал оновлення пошукових індексів (refresh_interval, етап E):
+    #: порожньо — значення рушія (1 с); під довгим інтенсивним записом — 5s–30s
+    search_refresh_interval: str = ""
 
     #: Назви індексів за видом документа
     index_names: dict[DocumentKind, str] = field(
@@ -208,6 +243,15 @@ class Adapters:
     #: Спільний журнал процесів і розмір сховищ (п. 4.10, 4.8)
     journal: LogJournal
     inspector: StorageInspector
+    #: Користувачі й дії користувачів (блок K)
+    users: UserRepository
+    likes: LikeRepository
+    activity: ActivityRepository
+    activity_buffer: ActivityBuffer
+    sessions: SessionStore
+    hasher: PasswordHasher
+    #: Розміщення даних за шардами (етап E)
+    shard_layout: ShardLayoutControl
     sources: dict[str, DocumentSource] = field(default_factory=dict)
 
 
@@ -233,6 +277,18 @@ class UseCases:
     log_levels: GetLogLevelsHandler
     configure_log_level: ConfigureLogLevelHandler
     monitor_storage: MonitorStorageHandler
+    #: Користувачі й дії користувачів (блок K)
+    register: RegisterUserHandler
+    login: LoginHandler
+    logout: LogoutHandler
+    authenticate: AuthenticateHandler
+    adventure_activity: GetAdventureActivityHandler
+    like: LikeAdventureHandler
+    review: ReviewAdventureHandler
+    download: DownloadAdventureHandler
+    sync_activity: SyncActivityHandler
+    delete_data: DeleteDataHandler
+    configure_shards: ConfigureShardLayoutHandler
 
 
 class Container:
@@ -286,17 +342,18 @@ class Container:
         "crawler": CrawlerSource,
     }
 
-    #: Сутність, колекція й поля ключа документа для кожного виду.
-    #: Участь монстра власного ключа не має — ключ складений.
-    ENTITY_BINDINGS: dict[DocumentKind, tuple[type, str, tuple[str, ...]]] = {
-        DocumentKind.ADVENTURE: (Adventure, "adventures", ("adventure_id",)),
-        DocumentKind.AUTHOR: (Author, "authors", ("author_id",)),
-        DocumentKind.TAG: (Tag, "tags", ("tag_id",)),
-        DocumentKind.SETTING: (Setting, "settings", ("setting_id",)),
-        DocumentKind.MONSTER: (Monster, "monsters", ("monster_id",)),
-        DocumentKind.CHARACTER: (PlayerCharacter, "characters", ("character_id",)),
-        DocumentKind.ENCOUNTER: (Encounter, "encounters", ("encounter_id",)),
-        DocumentKind.PARTICIPATION: (MonsterParticipation, "participations", ("encounter_id", "instance_label")),
+    #: Модель ODM колекції для кожного виду (етап 17): модель знає сутність,
+    #: назву колекції, поля ключа документа й індекси. Участь монстра власного
+    #: ключа не має — ключ складений.
+    DOCUMENT_MODELS: dict[DocumentKind, type] = {
+        DocumentKind.ADVENTURE: AdventureDocument,
+        DocumentKind.AUTHOR: AuthorDocument,
+        DocumentKind.TAG: TagDocument,
+        DocumentKind.SETTING: SettingDocument,
+        DocumentKind.MONSTER: MonsterDocument,
+        DocumentKind.CHARACTER: CharacterDocument,
+        DocumentKind.ENCOUNTER: EncounterDocument,
+        DocumentKind.PARTICIPATION: ParticipationDocument,
     }
 
     #: Файл журналу за назвою процесу; масштабовані процеси пишуть кожен
@@ -355,6 +412,8 @@ class Container:
             w="majority",
         )
         await self._documents.admin.command("ping")
+        # Моделі ODM знають свої колекції з цього моменту; індекси створює ensure_storage
+        await bind_document_models(self._documents[self._settings.mongo_database], create_indexes=False)
 
     def documents_database(self) -> Any:
         """База документного сховища з налаштувань — для службових операцій
@@ -371,6 +430,15 @@ class Container:
         if url not in self._redis:
             self._redis[url] = Redis.from_url(url, health_check_interval=30)
         return self._redis[url]
+
+    def redis_text(self) -> Any:
+        """Клієнт Redis, що повертає рядки, — для моделей Redis OM (сеанси)."""
+        from redis.asyncio import Redis
+
+        key = f"text:{self._settings.cache_url}"
+        if key not in self._redis:
+            self._redis[key] = Redis.from_url(self._settings.cache_url, health_check_interval=30, decode_responses=True)
+        return self._redis[key]
 
     def search_client(self) -> Any:
         """Клієнт пошукового рушія (AsyncElasticsearch)."""
@@ -396,13 +464,13 @@ class Container:
         if self._documents is None:
             raise RuntimeError("документне сховище не під'єднано: спершу connect_documents()")
         if kind not in self._repositories:
-            entity_type, collection, key_fields = self.ENTITY_BINDINGS[kind]
+            model = self.DOCUMENT_MODELS[kind]
             repository_class = self.REPOSITORY_CLASSES.get(kind, self.GENERIC_REPOSITORY)
-            mapper = DataclassDocumentMapper(entity_type, key_fields)
             keys = self.shard_keys()
             sharded = kind in self.SHARDED_KINDS
             self._repositories[kind] = repository_class(
-                self._documents, collection, mapper, database=self._settings.mongo_database,
+                self._documents, model.Settings.name, OdmDocumentMapper(model),
+                database=self._settings.mongo_database,
                 shard_key_of=keys.key_value if sharded else None,
                 partition_of=(lambda entity_id: zone_partition(keys.shard_for(entity_id))) if sharded else None,
                 health=self.partition_health(),
@@ -460,10 +528,24 @@ class Container:
 
     def indexes(self) -> dict[DocumentKind, SearchIndexAdapter]:
         client = self.search_client()
+        refresh = self._settings.search_refresh_interval or None
         return {
-            kind: SearchIndexAdapter(client, name, kind=kind.plural)
+            kind: SearchIndexAdapter(client, name, kind=kind.plural, refresh_interval=refresh)
             for kind, name in self._settings.index_names.items()
         }
+
+    def activity_repository(self) -> MongoActivityRepository:
+        """Активність пригод — у зоні своєї пригоди: той самий ключ розподілу."""
+        keys = self.shard_keys()
+        return MongoActivityRepository(shard_key_of=keys.key_value,
+                                       partition_of=lambda adventure_id: zone_partition(keys.shard_for(adventure_id)))
+
+    @property
+    def buffered_counters(self) -> bool:
+        mode = (self._settings.activity_counters or "direct").strip().lower()
+        if mode not in ("direct", "buffered"):
+            raise ValueError(f"ACTIVITY_COUNTERS: direct або buffered, отримано {mode!r}")
+        return mode == "buffered"
 
     def quality_log(self) -> FileDataQualityLog:
         """Журнали браку й нерозпізнаних значень — окремі файли для кожного
@@ -476,7 +558,7 @@ class Container:
         """Створення клієнтів сховищ і адаптерів.
 
         Автори, теги, світи й записи участі отримують узагальнений
-        `MongoCrudRepository` з універсальним відображенням.
+        `MongoCrudRepository` з відображенням через модель ODM своєї колекції.
         """
         if self._documents is None:
             await self.connect_documents()
@@ -499,13 +581,20 @@ class Container:
             health=self.partition_health(),
             journal=self.journal(),
             inspector=self.storage_inspector(),
+            users=MongoUserRepository(),
+            likes=MongoLikeRepository(),
+            activity=self.activity_repository(),
+            activity_buffer=RedisActivityBuffer(self.redis(self._settings.cache_url)),
+            sessions=RedisSessionStore(self.redis_text()),
+            hasher=ScryptPasswordHasher(),
+            shard_layout=MongoShardLayout(self._documents, self._settings.mongo_database),
         )
 
     async def ensure_storage(self, adapters: Adapters) -> None:
-        """Вторинні індекси документного сховища, пошукові індекси таблиці 4.12
-        й обмеження графа; повторний виклик нічого не змінює."""
-        for repository in adapters.repositories.values():
-            await repository.ensure_indexes()
+        """Вторинні індекси документного сховища з моделей ODM (init_beanie),
+        пошукові індекси таблиці 4.12 з опису DSL і обмеження графа з моделі
+        OGM; повторний виклик нічого не змінює."""
+        await bind_document_models(self.documents_database(), create_indexes=True)
         for index in adapters.indexes.values():
             await index.ensure_index()
         await adapters.graph.ensure_schema()
@@ -542,6 +631,31 @@ class Container:
             log_levels=GetLogLevelsHandler(adapters.journal),
             configure_log_level=ConfigureLogLevelHandler(adapters.journal),
             monitor_storage=MonitorStorageHandler(adapters.inspector, adapters.cache),
+            **self._user_use_cases(adapters),
+        )
+
+    def _user_use_cases(self, adapters: Adapters) -> dict[str, Any]:
+        """Сценарії користувачів і їхніх дій над пригодами (блок K)."""
+        view = GetAdventureActivityHandler(adapters.activity, adapters.likes, adapters.activity_buffer)
+        buffered = self.buffered_counters
+        return dict(
+            register=RegisterUserHandler(adapters.users, adapters.hasher, metrics=adapters.metrics),
+            login=LoginHandler(adapters.users, adapters.hasher, adapters.sessions,
+                               ttl_seconds=self._settings.auth_session_ttl_seconds, metrics=adapters.metrics),
+            logout=LogoutHandler(adapters.sessions),
+            authenticate=AuthenticateHandler(adapters.sessions),
+            adventure_activity=view,
+            like=LikeAdventureHandler(adapters.adventures, adapters.likes, adapters.activity,
+                                      adapters.activity_buffer, view, adapters.metrics),
+            review=ReviewAdventureHandler(adapters.adventures, adapters.activity, adapters.activity_buffer, view,
+                                          adapters.metrics),
+            download=DownloadAdventureHandler(adapters.adventures, adapters.activity, adapters.activity_buffer,
+                                              adapters.metrics, buffered=buffered),
+            sync_activity=SyncActivityHandler(adapters.activity, adapters.likes, adapters.activity_buffer,
+                                              adapters.indexes[DocumentKind.ADVENTURE], adapters.metrics,
+                                              buffered=buffered),
+            delete_data=DeleteDataHandler(self.purge_handler(adapters)),
+            configure_shards=ConfigureShardLayoutHandler(adapters.shard_layout),
         )
 
     def ingest_handler(self, adapters: Adapters) -> IngestDocumentHandler:
@@ -556,11 +670,14 @@ class Container:
             shard_keys=s["shard_keys"],
             classifier=s["classifier"],
             vocabulary=s["vocabulary"],
+            activity_changes=adapters.activity_buffer,
         )
 
     def purge_handler(self, adapters: Adapters) -> PurgeDocumentsHandler:
-        """Сценарій видалення (tools/purge): репозиторії й індекси як порти
-        видалення, граф, кеш і перерахунок похідних лічильників процесу запису."""
+        """Сценарій видалення (tools/purge і видалення адміністратором з
+        інтерфейсу): репозиторії й індекси як порти видалення, граф, кеш,
+        перерахунок похідних лічильників процесу запису, каскад активності й
+        лайків видалених пригод (блок K)."""
         ingest = self.ingest_handler(adapters)
         return PurgeDocumentsHandler(
             erasers=adapters.repositories,
@@ -570,7 +687,13 @@ class Container:
             publisher=adapters.publisher,
             shard_keys=self._services["shard_keys"],
             recount=ingest.recount_derived,
+            activity=adapters.activity,
+            likes=adapters.likes,
         )
+
+    def reconcile_handler(self, adapters: Adapters) -> ReconcileDocumentsHandler:
+        """Звірка сховищ за ключами (tools/failover): репозиторії, індекси й граф."""
+        return ReconcileDocumentsHandler(adapters.repositories, adapters.indexes, adapters.graph)
 
     # --- джерела ---
 

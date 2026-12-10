@@ -133,21 +133,30 @@ def client():
 
     from app.application.commands import ConfigureLogLevelHandler
     from app.application.queries import GetLogLevelsHandler, SearchLogsHandler, TailLogsHandler
-    from tests.unit.fakes import FakeLogJournal
+    from tests.unit.fakes import FakeLogJournal, user_use_cases
 
     registry = RouteRegistry()
     missing = _Missing()
     journal = FakeLogJournal(JOURNAL)
+    users, _ = user_use_cases()
     registry.bind(SimpleNamespace(
         search_adventures=_Search(), search_monsters=_Search(), search_encounters=_Search(),
         adventure_card=missing, monster_card=missing, character_card=missing, author_card=missing,
         recommendations=missing, play_statistics=missing, niche_analytics=_Niches(), live_stats=_Live(),
         configure_rate=_Rate(), search_logs=SearchLogsHandler(journal), tail_logs=TailLogsHandler(journal),
         log_levels=GetLogLevelsHandler(journal), configure_log_level=ConfigureLogLevelHandler(journal),
+        **users,
     ))
     app = FastAPI()
     registry.register(app, data_dir=PROJECT / "app" / "data")
     return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def admin(client):
+    """Той самий клієнт після входу адміністратора: cookie сеансу зберігається."""
+    assert client.post("/api/auth/login", json={"login": "admin", "password": "password123"}).status_code == 200
+    return client
 
 
 def test_routes_of_table_4_15(client) -> None:
@@ -160,10 +169,11 @@ def test_routes_of_table_4_15(client) -> None:
         assert path in paths, path
 
 
-def test_log_window_routes(client) -> None:
+def test_log_window_routes(admin) -> None:
     """Сервісне вікно «Журнал» (п. 4.10): пошук за рівнем, підсистемою з
     дочірніми, процесом і текстом; сторінки від новіших до старіших; зміна
-    рівня на льоту й повернення рівня з конфігурації."""
+    рівня на льоту й повернення рівня з конфігурації. Доступне адміністратору."""
+    client = admin
     page = client.get("/api/logs", params={"level": "WARNING"}).json()
     assert [r["message"][:5] for r in page["items"]] == ["пакет", "розді"] and page["exhausted"]
     assert [r["logger"] for r in client.get("/api/logs", params={"logger": "db"}).json()["items"]] == [
@@ -192,7 +202,8 @@ def test_storage_unavailable_is_503_and_a_warning(caplog) -> None:
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-def test_search_and_error_translation(client) -> None:
+def test_search_and_error_translation(admin) -> None:
+    client = admin
     assert client.get("/api/search/adventures", params={"q": "cursed village", "level": 3}).json()["total"] == 0
     assert client.get("/api/search/planets").status_code == 422
     assert client.get("/api/search/adventures", params={"level": 99}).status_code == 422
@@ -219,12 +230,12 @@ def test_static_page_and_manual_lists(client) -> None:
     assert len(client.get("/static/data/settings.json").json()) == 13
 
 
-def test_expected_errors_do_not_reach_the_server(client, caplog) -> None:
+def test_expected_errors_do_not_reach_the_server(admin, caplog) -> None:
     """404 і 422 сценаріїв — відповіді, а не збої: виняток не доходить до
     сервера й не пишеться в журнал рівня ERROR (таблиця 4.17)."""
     from fastapi.testclient import TestClient
 
-    strict = TestClient(client.app)  # виняток, що дійшов до сервера, піднявся б тут
+    strict = TestClient(admin.app, cookies=admin.cookies)  # виняток, що дійшов до сервера, піднявся б тут
     with caplog.at_level(logging.INFO):
         assert strict.get("/api/adventures/x").status_code == 404
         assert strict.post("/api/rate", json={"documents_per_second": 1}).status_code == 422

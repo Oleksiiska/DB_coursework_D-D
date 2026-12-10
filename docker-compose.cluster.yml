@@ -15,7 +15,9 @@
 name: dnd-cluster
 
 # Вузол MongoDB: кеш WiredTiger обмежено, бо чотири процеси mongod
-# працюють на одній машині й інакше кожен претендував би на половину пам'яті
+# працюють на одній машині й інакше кожен претендував би на половину пам'яті.
+# Розмір кешу шардів — MONGO_WT_CACHE_GB (типово 0,25 ГБ; ручка заміру E2:
+# з ростом колекції індекси перестають уміщатися в кеш і запис сповільнюється)
 x-mongod: &mongod
   image: mongo:8.0
   networks: [backend]
@@ -50,6 +52,16 @@ x-app-env: &app-env
   # через скільки мс непідтверджений пакет забирає інший процес запису (п. 4.4);
   # для показу відмови шарда можна зменшити: QUEUE_CLAIM_IDLE_MS=10000
   QUEUE_CLAIM_IDLE_MS: ${QUEUE_CLAIM_IDLE_MS:-60000}
+  # документів у пакеті процесу запису (п. 4.8, ручка заміру E2)
+  BATCH_SIZE: ${BATCH_SIZE:-500}
+  # інтервал оновлення пошукових індексів: порожньо — 1 с рушія; під довгим
+  # інтенсивним записом — 5s…30s (менше сегментів і злиттів, ручка E2)
+  SEARCH_REFRESH_INTERVAL: ${SEARCH_REFRESH_INTERVAL:-}
+  # лічильник завантажень (блок K): direct — $inc на кожне завантаження,
+  # buffered — приріст у Redis і скидання пакетом раз на 2 с
+  ACTIVITY_COUNTERS: ${ACTIVITY_COUNTERS:-direct}
+  # тривалість сеансу після входу, секунди
+  AUTH_SESSION_TTL_SECONDS: ${AUTH_SESSION_TTL_SECONDS:-86400}
 
 services:
   # ---------------- документне сховище: шардований кластер ----------------
@@ -70,7 +82,7 @@ services:
   mongo-shard-1:
     <<: *mongod
     command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard1-data:/data/db
     healthcheck: &shard-health
@@ -83,7 +95,7 @@ services:
   mongo-shard-2:
     <<: *mongod
     command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard2-data:/data/db
     healthcheck: *shard-health
@@ -91,7 +103,7 @@ services:
   mongo-shard-3:
     <<: *mongod
     command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard3-data:/data/db
     healthcheck: *shard-health
@@ -140,7 +152,8 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
-      ES_JAVA_OPTS: -Xms512m -Xmx512m
+      # пам'ять рушія — ES_HEAP (ручка заміру E2)
+      ES_JAVA_OPTS: -Xms${ES_HEAP:-512m} -Xmx${ES_HEAP:-512m}
     volumes:
       - es-data:/usr/share/elasticsearch/data
     healthcheck:
@@ -155,8 +168,8 @@ services:
     networks: [backend]
     environment:
       NEO4J_AUTH: none
-      NEO4J_server_memory_heap_max__size: 512m
-      NEO4J_server_memory_pagecache_size: 256m
+      NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP:-512m}
+      NEO4J_server_memory_pagecache_size: ${NEO4J_PAGECACHE:-256m}
     volumes:
       - neo4j-data:/data
     healthcheck:

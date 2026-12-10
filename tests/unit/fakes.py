@@ -89,6 +89,8 @@ class InMemoryRepository(Generic[T]):
             lower, upper = criteria.zone_bounds.lower, criteria.zone_bounds.upper
             if (lower is not None and key < lower) or (upper is not None and key >= upper):
                 return False
+        if criteria.ids and self._key(item) not in criteria.ids:
+            return False
         return not criteria.tag or criteria.tag in getattr(item, "tags", ())
 
     async def count_matching(self, criteria: PurgeCriteria) -> int:
@@ -205,6 +207,12 @@ class FakeSearchIndex:
     async def delete_all(self) -> int:
         self.deleted.append("*")
         return len(self.indexed)
+
+    # --- порт IndexPresence ---
+
+    async def existing(self, document_ids: Sequence[str]) -> set[str]:
+        indexed = {d["id"] for d in self.indexed} - set(self.deleted)
+        return {i for i in document_ids if i in indexed}
 
 
 class FakeCacheStore:
@@ -337,6 +345,13 @@ class FakeGraphRepository:
     async def delete_all(self) -> int:
         self.deleted.append(("*", "*"))
         return len(self.merged)
+
+    # --- порт GraphPresence ---
+
+    async def existing_nodes(self, kind: DocumentKind, ids: Sequence[str]) -> set[str]:
+        merged = {d.get("id") for d in self.merged if d.get("kind") == kind.value}
+        removed = {i for k, i in self.deleted if k == kind.value}
+        return {i for i in ids if i in merged and i not in removed}
 
 
 class FakeQueue:
@@ -474,3 +489,382 @@ class FakeStorageInspector:
 
     async def snapshot(self) -> dict:
         return self._snapshots.pop(0) if len(self._snapshots) > 1 else dict(self._snapshots[0])
+
+
+# --------------------------------------------------------------------------
+# Користувачі й дії користувачів (блок K)
+# --------------------------------------------------------------------------
+
+
+class FakeUserRepository:
+    """Облікові записи в пам'яті; логін унікальний."""
+
+    def __init__(self) -> None:
+        self.users: dict[str, object] = {}
+
+    async def get(self, user_id):
+        return self.users.get(user_id)
+
+    async def find_by_login(self, login):
+        return next((u for u in self.users.values() if u.login == login), None)
+
+    async def add(self, user) -> bool:
+        if user.user_id in self.users or await self.find_by_login(user.login) is not None:
+            return False
+        self.users[user.user_id] = user
+        return True
+
+    async def set_role(self, login, role) -> bool:
+        user = await self.find_by_login(login)
+        if user is None:
+            return False
+        user.role = role
+        return True
+
+    async def set_password_hash(self, login, password_hash) -> bool:
+        user = await self.find_by_login(login)
+        if user is None:
+            return False
+        user.password_hash = password_hash
+        return True
+
+    async def list_users(self, limit: int = 100):
+        return sorted(self.users.values(), key=lambda u: u.login)[:limit]
+
+    async def count_users(self) -> int:
+        return len(self.users)
+
+
+class FakePasswordHasher:
+    """Без справжнього scrypt — швидко й детерміновано."""
+
+    async def hash(self, password: str) -> str:
+        return f"plain${password}"
+
+    async def verify(self, password: str, encoded: str) -> bool:
+        return encoded == f"plain${password}"
+
+
+class FakeSessionStore:
+    def __init__(self) -> None:
+        self.sessions: dict[str, object] = {}
+        self.failed: dict[str, int] = {}
+        self._next = 0
+
+    async def issue(self, session, ttl_seconds: int) -> str:
+        self._next += 1
+        token = f"token-{self._next}"
+        self.sessions[token] = session
+        return token
+
+    async def resolve(self, token):
+        return self.sessions.get(token)
+
+    async def revoke(self, token) -> None:
+        self.sessions.pop(token, None)
+
+    async def revoke_user(self, user_id: str) -> None:
+        for token in [t for t, s in self.sessions.items() if s.user_id == user_id]:
+            del self.sessions[token]
+
+    async def failures(self, login: str) -> int:
+        return self.failed.get(login, 0)
+
+    async def register_failure(self, login: str, window_seconds: int) -> int:
+        self.failed[login] = self.failed.get(login, 0) + 1
+        return self.failed[login]
+
+    async def reset_failures(self, login: str) -> None:
+        self.failed.pop(login, None)
+
+
+class FakeLikeRepository:
+    def __init__(self) -> None:
+        self.likes: dict[str, object] = {}
+
+    async def add(self, like) -> bool:
+        if like.key in self.likes:
+            return False
+        self.likes[like.key] = like
+        return True
+
+    async def remove(self, user_id, adventure_id) -> bool:
+        return self.likes.pop(f"{user_id}:{adventure_id}", None) is not None
+
+    async def liked(self, user_id, adventure_ids):
+        return {a for a in adventure_ids if f"{user_id}:{a}" in self.likes}
+
+    async def count_for(self, adventure_ids):
+        counts: dict[str, int] = {}
+        for like in self.likes.values():
+            if like.adventure_id in adventure_ids:
+                counts[like.adventure_id] = counts.get(like.adventure_id, 0) + 1
+        return counts
+
+    async def delete_for(self, adventure_ids) -> int:
+        keys = [k for k, like in self.likes.items() if like.adventure_id in set(adventure_ids)]
+        for key in keys:
+            del self.likes[key]
+        return len(keys)
+
+    async def delete_all(self) -> int:
+        count = len(self.likes)
+        self.likes.clear()
+        return count
+
+
+class FakeActivityRepository:
+    """Активність у пам'яті з тими самими правилами, що й адаптер сховища."""
+
+    def __init__(self) -> None:
+        from app.domain.entities import AdventureActivity
+
+        self._factory = AdventureActivity
+        self.items: dict[str, object] = {}
+        self.fail = False
+
+    def _check(self) -> None:
+        if self.fail:
+            raise ConnectionError("сховище активності недоступне")
+
+    def _of(self, adventure_id):
+        return self.items.setdefault(adventure_id, self._factory(adventure_id=adventure_id))
+
+    async def get(self, adventure_id, reviews_limit=None):
+        self._check()
+        import copy
+
+        activity = copy.deepcopy(self.items.get(adventure_id))
+        if activity is not None and reviews_limit is not None:
+            activity.reviews = activity.reviews[-reviews_limit:] if reviews_limit else []
+        return activity
+
+    async def get_many(self, adventure_ids):
+        self._check()
+        return [self.items[a] for a in adventure_ids if a in self.items]
+
+    async def review_of(self, adventure_id, user_id):
+        activity = self.items.get(adventure_id)
+        return activity.review_of(user_id) if activity is not None else None
+
+    async def add_review(self, adventure_id, review) -> bool:
+        self._check()
+        activity = self._of(adventure_id)
+        if activity.review_of(review.user_id) is not None:
+            return False
+        activity.reviews.append(review)
+        activity.reviews_count += 1
+        activity.rating_sum += review.rating
+        return True
+
+    async def edit_review(self, adventure_id, user_id, rating, text, edited_at) -> bool:
+        review = await self.review_of(adventure_id, user_id)
+        if review is None:
+            return False
+        activity = self.items[adventure_id]
+        activity.rating_sum += rating - review.rating
+        review.rating, review.text, review.edited_at = rating, text, edited_at
+        return True
+
+    async def remove_review(self, adventure_id, user_id):
+        review = await self.review_of(adventure_id, user_id)
+        if review is None:
+            return None
+        activity = self.items[adventure_id]
+        activity.reviews.remove(review)
+        activity.reviews_count -= 1
+        activity.rating_sum -= review.rating
+        return review
+
+    async def add_counts(self, changes) -> int:
+        self._check()
+        for adventure_id, delta in changes.items():
+            activity = self._of(adventure_id)
+            activity.likes_count += delta.likes
+            activity.downloads_count += delta.downloads
+        return len(changes)
+
+    async def set_likes(self, counts) -> int:
+        self._check()
+        for adventure_id, count in counts.items():
+            if count or adventure_id in self.items:
+                self._of(adventure_id).likes_count = count
+        return len(counts)
+
+    async def delete_for(self, adventure_ids) -> int:
+        removed = [a for a in adventure_ids if self.items.pop(a, None) is not None]
+        return len(removed)
+
+    async def delete_all(self) -> int:
+        count = len(self.items)
+        self.items.clear()
+        return count
+
+
+class FakeActivityBuffer:
+    def __init__(self) -> None:
+        self.pending: dict[str, int] = {}
+        self.changed: set[str] = set()
+        self.known: set[str] = set()
+
+    async def add_downloads(self, adventure_id, amount=1) -> None:
+        self.pending[adventure_id] = self.pending.get(adventure_id, 0) + amount
+        self.changed.add(adventure_id)
+        self.known.add(adventure_id)
+
+    async def pending_downloads(self, adventure_ids):
+        return {a: self.pending[a] for a in adventure_ids if self.pending.get(a)}
+
+    async def drain_downloads(self, limit):
+        taken = dict(list(self.pending.items())[:limit])
+        for key in taken:
+            del self.pending[key]
+        return taken
+
+    async def restore_downloads(self, counts) -> None:
+        for key, value in counts.items():
+            self.pending[key] = self.pending.get(key, 0) + value
+
+    async def mark_changed(self, adventure_ids) -> None:
+        self.changed.update(adventure_ids)
+        self.known.update(adventure_ids)
+
+    async def take_changed(self, limit):
+        taken = sorted(self.changed)[:limit]
+        self.changed.difference_update(taken)
+        return taken
+
+    async def with_activity(self, adventure_ids):
+        return [a for a in adventure_ids if a in self.known]
+
+
+class FakePopularityIndex:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {}
+        self.fail = False
+
+    async def update_popularity(self, rows) -> int:
+        if self.fail:
+            raise ConnectionError("індекс недоступний")
+        for row in rows:
+            self.rows[row["id"]] = dict(row)
+        return len(rows)
+
+
+class FakePurge:
+    """Сценарій видалення, що лише запам'ятовує запити (для DeleteDataHandler)."""
+
+    def __init__(self, matched: int = 1) -> None:
+        self.requests: list = []
+        self.matched = matched
+
+    async def handle(self, request):
+        from app.application.dto import PurgeReportDTO
+
+        self.requests.append(request)
+        kinds = [k.value for k in request.criteria.kinds]
+        return PurgeReportDTO(description=request.criteria.describe(), executed=request.execute,
+                              matched={k: self.matched for k in kinds},
+                              deleted={k: self.matched for k in kinds} if request.execute else {})
+
+
+class FakeShardLayout:
+    """Розміщення даних за шардами в пам'яті (порт `ShardLayoutControl`).
+
+    Імітує кластер із трьох шардів і стандартні зони: зона N лежить на shardN;
+    `assign(k)` залишає в роботі k перших шардів, останній з яких бере решту зон
+    (як `mapping_for` адаптера). Фрагментів колекції — по 4 на шард; ті, що лежать
+    на шардах без зон, лічаться як такі, що ще переносяться (`settle()` завершує
+    перенесення: фрагменти рівномірно лягають на шарди зон).
+    """
+
+    SHARDS = ("shard1", "shard2", "shard3")
+
+    def __init__(self, available: bool = True, in_use: int = 3) -> None:
+        self.available = available
+        self.calls: list[int] = []
+        self.moving_chunks = 0
+        self._zones = self._mapping(in_use)
+        self._chunks = {"adventures": {shard: 4 for shard in self.SHARDS}}
+
+    @classmethod
+    def _mapping(cls, count: int) -> dict[str, list[str]]:
+        return {f"zone{n}": [cls.SHARDS[min(n - 1, count - 1)]] for n in (1, 2, 3)}
+
+    async def layout(self):
+        from app.domain.values import ShardLayout
+
+        if not self.available:
+            return ShardLayout(available=False)
+        serving = {shard for shards in self._zones.values() for shard in shards}
+        moving = sum(count for shard, count in self._chunks["adventures"].items() if shard not in serving)
+        in_use = len(serving) if self._zones == self._mapping(len(serving)) else None
+        return ShardLayout(
+            available=True, shards=list(self.SHARDS), zones={z: list(s) for z, s in self._zones.items()},
+            chunks={name: dict(counts) for name, counts in self._chunks.items()},
+            moving=moving, settled=moving == 0, in_use=in_use,
+        )
+
+    async def assign(self, shards: int):
+        self.calls.append(shards)
+        self._zones = self._mapping(shards)
+        self.moving_chunks = sum(count for shard, count in self._chunks["adventures"].items()
+                                 if shard not in {s for v in self._zones.values() for s in v})
+        return await self.layout()
+
+    def settle(self) -> None:
+        """Балансувальник переніс усе: фрагменти лежать на шардах своїх зон."""
+        serving = [shard for shard in self.SHARDS if any(shard in v for v in self._zones.values())]
+        total = sum(self._chunks["adventures"].values())
+        base, extra = divmod(total, len(serving))
+        self._chunks["adventures"] = {shard: 0 for shard in self.SHARDS}
+        for position, shard in enumerate(serving):
+            self._chunks["adventures"][shard] = base + (1 if position < extra else 0)
+
+
+def user_use_cases(adventures=None, buffered: bool = False):
+    """Сценарії блоків K і E на фейках, що потребують прав (користувачі, видалення,
+    шарди); повертає (сценарії, стан). У стані вже є адміністратор admin і
+    користувач bob з паролем password123."""
+    from types import SimpleNamespace
+
+    from app.application.commands import (
+        ConfigureShardLayoutHandler,
+        DeleteDataHandler,
+        DownloadAdventureHandler,
+        LikeAdventureHandler,
+        LoginHandler,
+        LogoutHandler,
+        RegisterUserHandler,
+        ReviewAdventureHandler,
+        SyncActivityHandler,
+    )
+    from app.application.queries import AuthenticateHandler, GetAdventureActivityHandler
+    from app.domain.entities import User
+    from app.domain.values import Role
+
+    state = SimpleNamespace(
+        users=FakeUserRepository(), hasher=FakePasswordHasher(), sessions=FakeSessionStore(),
+        likes=FakeLikeRepository(), activity=FakeActivityRepository(), buffer=FakeActivityBuffer(),
+        popularity=FakePopularityIndex(), metrics=FakeMetricsSink(), purge=FakePurge(), shards=FakeShardLayout(),
+        adventures=adventures if adventures is not None else InMemoryAdventureRepository(),
+    )
+    for user_id, login, role in (("u-admin", "admin", Role.ADMIN), ("u-bob", "bob", Role.USER)):
+        state.users.users[user_id] = User(user_id=user_id, login=login, password_hash="plain$password123", role=role)
+    view = GetAdventureActivityHandler(state.activity, state.likes, state.buffer)
+    use_cases = dict(
+        register=RegisterUserHandler(state.users, state.hasher, metrics=state.metrics),
+        login=LoginHandler(state.users, state.hasher, state.sessions, metrics=state.metrics),
+        logout=LogoutHandler(state.sessions),
+        authenticate=AuthenticateHandler(state.sessions),
+        adventure_activity=view,
+        like=LikeAdventureHandler(state.adventures, state.likes, state.activity, state.buffer, view, state.metrics),
+        review=ReviewAdventureHandler(state.adventures, state.activity, state.buffer, view, state.metrics),
+        download=DownloadAdventureHandler(state.adventures, state.activity, state.buffer, state.metrics,
+                                          buffered=buffered),
+        sync_activity=SyncActivityHandler(state.activity, state.likes, state.buffer, state.popularity,
+                                          state.metrics, buffered=buffered),
+        delete_data=DeleteDataHandler(state.purge),
+        configure_shards=ConfigureShardLayoutHandler(state.shards),
+    )
+    return use_cases, state

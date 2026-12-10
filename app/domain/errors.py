@@ -86,3 +86,31 @@ class PartialRead(StorageUnavailable):
         self.found = list(found)
         self.missing_keys = list(missing_keys)
         super().__init__(message, partitions)
+
+
+class AuthenticationRequired(DomainError):
+    """Дія доступна лише після входу, а сеансу немає або він закінчився (блок K)."""
+
+    def __init__(self, message: str = "потрібно увійти") -> None:
+        super().__init__(message)
+
+
+class AccessDenied(DomainError):
+    """Роль користувача не дає права на дію (матриця «дія × роль»)."""
+
+    def __init__(self, action: str, role: str | None) -> None:
+        self.action = action
+        self.role = role
+        super().__init__(f"{action}: недостатньо прав (роль {role or 'гість'})")
+
+
+class Conflict(DomainError):
+    """Дія суперечить наявному стану: логін зайнятий, відгук уже залишено."""
+
+
+class TooManyAttempts(DomainError):
+    """Забагато невдалих спроб входу за вікно часу (захист від підбору пароля)."""
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(f"забагато невдалих спроб входу, повторіть за {retry_after_seconds} с")

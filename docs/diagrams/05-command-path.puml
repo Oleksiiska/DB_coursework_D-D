@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 01.12.2026 · побудовано з вихідного коду
+станом на 10.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
@@ -20,18 +20,43 @@ class CsvLoader <<процес>> #FCE9B8
 class GeneratorWorker <<процес>> #FCE9B8
 class IngestWorker <<процес>> #FCE9B8
 class StorageCheck <<процес>> #FCE9B8
+class ActivityController <<контролер>> #F1E0C0
 class AdminController <<контролер>> #F1E0C0
+class AdminDataController <<контролер>> #F1E0C0
+class AuthController <<контролер>> #F1E0C0
 class LogController <<контролер>> #F1E0C0
+class ShardController <<контролер>> #F1E0C0
 class ConfigureLogLevelHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
+class ConfigureShardLayoutHandler <<обробник>> #E2D8F3
+class DeleteDataHandler <<обробник>> #E2D8F3
+class DownloadAdventureHandler <<обробник>> #E2D8F3
 class IngestDocumentHandler <<обробник>> #E2D8F3
+class LikeAdventureHandler <<обробник>> #E2D8F3
+class LoginHandler <<обробник>> #E2D8F3
+class LogoutHandler <<обробник>> #E2D8F3
 class MonitorStorageHandler <<обробник>> #E2D8F3
 class PurgeDocumentsHandler <<обробник>> #E2D8F3
+class RegisterUserHandler <<обробник>> #E2D8F3
+class ReviewAdventureHandler <<обробник>> #E2D8F3
+class SyncActivityHandler <<обробник>> #E2D8F3
 interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
+interface ConfigureShardLayoutUseCase <<вхідний порт>> #E2D8F3
+interface DeleteDataUseCase <<вхідний порт>> #E2D8F3
+interface DownloadAdventureUseCase <<вхідний порт>> #E2D8F3
 interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
+interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3
+interface LoginUseCase <<вхідний порт>> #E2D8F3
+interface LogoutUseCase <<вхідний порт>> #E2D8F3
 interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
 interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
+interface RegisterUserUseCase <<вхідний порт>> #E2D8F3
+interface ReviewAdventureUseCase <<вхідний порт>> #E2D8F3
+interface SyncActivityUseCase <<вхідний порт>> #E2D8F3
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AdventureRepository <<вихідний порт>> #D2EADF
 interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
@@ -44,33 +69,62 @@ interface EventPublisher <<вихідний порт>> #D2EADF
 interface GraphEraser <<вихідний порт>> #D2EADF
 interface GraphRepository <<вихідний порт>> #D2EADF
 interface IndexEraser <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
+interface PasswordHasher <<вихідний порт>> #D2EADF
+interface PopularityIndex <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
+interface SessionStore <<вихідний порт>> #D2EADF
+interface ShardLayoutControl <<вихідний порт>> #D2EADF
 interface StorageHealth <<вихідний порт>> #D2EADF
 interface StorageInspector <<вихідний порт>> #D2EADF
+interface UserRepository <<вихідний порт>> #D2EADF
 class DocumentValidator <<служба>> #D2EADF
 class EnvironmentClassifier <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
 ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
 ConfigureRateUseCase <|.. ConfigureRateHandler
+ConfigureShardLayoutUseCase <|.. ConfigureShardLayoutHandler
+DeleteDataUseCase <|.. DeleteDataHandler
+DownloadAdventureUseCase <|.. DownloadAdventureHandler
 IngestDocumentUseCase <|.. IngestDocumentHandler
+LikeAdventureUseCase <|.. LikeAdventureHandler
+LoginUseCase <|.. LoginHandler
+LogoutUseCase <|.. LogoutHandler
 MonitorStorageUseCase <|.. MonitorStorageHandler
 PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
+RegisterUserUseCase <|.. RegisterUserHandler
+ReviewAdventureUseCase <|.. ReviewAdventureHandler
+SyncActivityUseCase <|.. SyncActivityHandler
+ActivityController --> DownloadAdventureUseCase
+ActivityController --> LikeAdventureUseCase
+ActivityController --> ReviewAdventureUseCase
 AdminController --> ConfigureRateUseCase
+AdminDataController --> DeleteDataUseCase
+AuthController --> LoginUseCase
+AuthController --> LogoutUseCase
+AuthController --> RegisterUserUseCase
 ConfigureLogLevelHandler --> LogJournal
 ConfigureRateHandler --> CacheStore
+ConfigureShardLayoutHandler --> ShardLayoutControl
 CrawlerWorker --> DocumentSource
 CrawlerWorker --> EventPublisher
 CrawlerWorker --> MetricsSink
 CsvLoader --> "*" DocumentSource : реєстр
 CsvLoader --> EventPublisher
 CsvLoader --> MetricsSink
+DeleteDataHandler --> PurgeDocumentsUseCase
+DownloadAdventureHandler --> ActivityBuffer
+DownloadAdventureHandler --> ActivityRepository
+DownloadAdventureHandler --> AdventureRepository
+DownloadAdventureHandler --> MetricsSink
 GeneratorWorker --> CacheStore
 GeneratorWorker --> DocumentSource
 GeneratorWorker --> EventPublisher
 GeneratorWorker --> MetricsSink
+IngestDocumentHandler --> "0..1" ActivityBuffer
 IngestDocumentHandler --> "*" CrudRepository : реєстр
 IngestDocumentHandler --> DataQualityLog
 IngestDocumentHandler --> DocumentValidator
@@ -85,17 +139,42 @@ IngestWorker --> EventConsumer
 IngestWorker --> "0..1" EventPublisher
 IngestWorker --> IngestDocumentUseCase
 IngestWorker --> "0..1" StorageHealth
+LikeAdventureHandler --> ActivityBuffer
+LikeAdventureHandler --> ActivityRepository
+LikeAdventureHandler --> AdventureRepository
+LikeAdventureHandler --> LikeRepository
+LikeAdventureHandler --> MetricsSink
 LogController --> ConfigureLogLevelUseCase
+LoginHandler --> "0..1" MetricsSink
+LoginHandler --> PasswordHasher
+LoginHandler --> SessionStore
+LoginHandler --> UserRepository
+LogoutHandler --> SessionStore
 MonitorStorageHandler --> CacheStore
 MonitorStorageHandler --> StorageInspector
+PurgeDocumentsHandler --> "0..1" ActivityRepository
 PurgeDocumentsHandler --> CacheEraser
 PurgeDocumentsHandler --> "*" DocumentEraser : реєстр
 PurgeDocumentsHandler --> EventPublisher
 PurgeDocumentsHandler --> GraphEraser
 PurgeDocumentsHandler --> "*" IndexEraser : реєстр
+PurgeDocumentsHandler --> "0..1" LikeRepository
 PurgeDocumentsHandler --> ShardKeyService
+RegisterUserHandler --> "0..1" MetricsSink
+RegisterUserHandler --> PasswordHasher
+RegisterUserHandler --> UserRepository
+ReviewAdventureHandler --> ActivityBuffer
+ReviewAdventureHandler --> ActivityRepository
+ReviewAdventureHandler --> AdventureRepository
+ReviewAdventureHandler --> MetricsSink
+ShardController --> ConfigureShardLayoutUseCase
 StorageCheck --> CrudRepository : [Adventure]
 StorageCheck --> ShardKeyService
+SyncActivityHandler --> ActivityBuffer
+SyncActivityHandler --> ActivityRepository
+SyncActivityHandler --> LikeRepository
+SyncActivityHandler --> MetricsSink
+SyncActivityHandler --> PopularityIndex
 legend right
 <back:#FCE9B8>      </back>  процеси
 <back:#F1E0C0>      </back>  presentation — подання

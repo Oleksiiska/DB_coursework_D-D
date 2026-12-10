@@ -28,25 +28,29 @@ class Application:
         self._container: Container | None = None
         self._routes = RouteRegistry()
         self._monitor: asyncio.Task | None = None
+        self._sync: asyncio.Task | None = None
 
     async def startup(self) -> None:
         """Складання об'єктного графа, підключення до сховищ, створення
         індексів і обмежень, підстановка вхідних портів у контролери;
-        фоновий зріз розміру сховищ раз на 30 с (п. 4.8)."""
+        фоновий зріз розміру сховищ раз на 30 с (п. 4.8) і синхронізація
+        активності користувачів раз на 2 с (блок K)."""
         self._container = Container(self._settings)
         adapters = await self._container.build_adapters()
         await self._container.ensure_storage(adapters)
         use_cases = self._container.build_use_cases(adapters)
         self._routes.bind(use_cases)
         self._monitor = asyncio.create_task(self._monitor_storage(use_cases.monitor_storage))
+        self._sync = asyncio.create_task(self._sync_activity(use_cases.sync_activity))
         log.info("API готовий: порт %d, сховище %s", self._settings.api_port, self._settings.redacted_mongo_uri())
 
     async def shutdown(self) -> None:
-        if self._monitor is not None:
-            self._monitor.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._monitor
-            self._monitor = None
+        for task in (self._monitor, self._sync):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._monitor = self._sync = None
         if self._container is not None:
             await self._container.shutdown()
             self._container = None
@@ -60,6 +64,19 @@ class Application:
             except Exception as error:  # noqa: BLE001
                 log.warning("зріз розміру сховищ не зроблено: %s", error)
             await asyncio.sleep(use_case.INTERVAL_SECONDS)
+
+    @staticmethod
+    async def _sync_activity(use_case) -> None:
+        """Буфер завантажень, звіряння лайків і популярність в індексі; збій
+        кроку — попередження, а зміни лишаються в черзі змінених до наступного.
+        Повний пакет — наступний крок одразу, без паузи."""
+        while True:
+            more = False
+            try:
+                more = (await use_case.handle()).more
+            except Exception as error:  # noqa: BLE001
+                log.warning("синхронізацію активності відкладено: %s", error)
+            await asyncio.sleep(0 if more else use_case.INTERVAL_SECONDS)
 
     def build(self):
         """Створення об'єкта веб-застосунку з зареєстрованими маршрутами."""

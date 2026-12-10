@@ -11,18 +11,20 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 01.12.2026 · побудовано з вихідного коду
+станом на 10.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
 package "domain — предметна область" #EDF4F2 {
 class Ability <<вкладене>>
 class Adventure <<сутність>>
+class AdventureActivity <<сутність>>
 class Author <<сутність>>
 class ClassLevel <<вкладене>>
 class CombatPayload <<вкладене>>
 class Encounter <<сутність>>
 class HitPoints <<вкладене>>
+class Like <<сутність>>
 class Monster <<сутність>>
 class MonsterParticipation <<асоціативний клас>>
 class PlayerCharacter <<сутність>>
@@ -31,6 +33,8 @@ class SearchLogEntry <<сутність>>
 class Setting <<сутність>>
 class StatBlock <<вкладене>>
 class Tag <<сутність>>
+class User <<сутність>>
+class UserReview <<вкладене>>
 enum DocumentKind <<перелік>>
 enum HpStatus <<перелік>>
 class LevelRange <<значення>>
@@ -38,6 +42,7 @@ class Money <<значення>>
 class PartySize <<значення>>
 class Provenance <<значення>>
 enum QueryStatus <<перелік>>
+enum Role <<перелік>>
 enum SourceOrigin <<перелік>>
 enum TagCategory <<перелік>>
 }
@@ -46,6 +51,7 @@ Adventure *-- "1" Money
 Adventure *-- "1" PartySize
 Adventure *-- "1" Provenance
 Adventure *-- "*" Review
+AdventureActivity *-- "*" UserReview
 Author *-- "1" Provenance
 Encounter *-- "1" Provenance
 Monster *-- "1" Provenance
@@ -64,6 +70,7 @@ Provenance --> "1" SourceOrigin
 SearchLogEntry --> "1" DocumentKind
 SearchLogEntry --> "1" QueryStatus
 Tag --> "0..1" TagCategory
+User --> "1" Role
 Adventure --> "0..1" Adventure : prev_adventure_id\nnext_adventure_id
 Adventure --> "*" Author : author_ids
 Adventure --> "*" Monster : monster_ids
@@ -71,6 +78,7 @@ Adventure --> "0..1" Setting : setting_id
 Adventure --> "*" Tag : tags
 Author --> "*" Author : co_author_ids
 Encounter --> "*" PlayerCharacter : player_character_ids
+Like --> "1" Adventure : adventure_id
 MonsterParticipation --> "1" Encounter : encounter_id
 MonsterParticipation --> "0..1" Monster : monster_id
 PlayerCharacter --> "*" Encounter : encounter_ids

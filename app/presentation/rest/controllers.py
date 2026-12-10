@@ -13,17 +13,28 @@ from typing import Any
 
 from app.application.dto import (
     CampaignQueryDTO,
+    CredentialsDTO,
     LogLevelSettingDTO,
     LogQueryDTO,
     NicheQueryDTO,
     PlayStatisticsQueryDTO,
+    PrincipalDTO,
+    PurgeRequestDTO,
     RateSettingDTO,
+    ReviewRequestDTO,
     SearchQueryDTO,
+    SessionDTO,
     dto_to_dict,
+    purge_criteria_from_request,
 )
 from app.application.ports import (
+    AuthenticateUseCase,
     ConfigureLogLevelUseCase,
     ConfigureRateUseCase,
+    ConfigureShardLayoutUseCase,
+    DeleteDataUseCase,
+    DownloadAdventureUseCase,
+    GetAdventureActivityUseCase,
     GetAdventureCardUseCase,
     GetAuthorCardUseCase,
     GetCharacterCardUseCase,
@@ -32,6 +43,11 @@ from app.application.ports import (
     GetNicheAnalyticsUseCase,
     GetPlayStatisticsUseCase,
     GetRecommendationsUseCase,
+    LikeAdventureUseCase,
+    LoginUseCase,
+    LogoutUseCase,
+    RegisterUserUseCase,
+    ReviewAdventureUseCase,
     SearchLogsUseCase,
     SearchUseCase,
 )
@@ -182,6 +198,115 @@ class LogController:
         return dto_to_dict(await self._configure_log_level.handle(setting))
 
 
+class AuthController:
+    """`/api/auth/*` — реєстрація, вхід, вихід, поточний користувач (блок K);
+    перевірка права на дію для решти контролерів."""
+
+    def __init__(self, register: RegisterUserUseCase, login: LoginUseCase, logout: LogoutUseCase,
+                 authenticate: AuthenticateUseCase) -> None:
+        self._register = register
+        self._login = login
+        self._logout = logout
+        self._authenticate = authenticate
+
+    @staticmethod
+    def _credentials(payload: dict[str, Any]) -> CredentialsDTO:
+        return CredentialsDTO(login=str(payload.get("login") or ""), password=str(payload.get("password") or ""))
+
+    async def register(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"user": dto_to_dict(await self._register.handle(self._credentials(payload)))}
+
+    async def login(self, payload: dict[str, Any]) -> SessionDTO:
+        return await self._login.handle(self._credentials(payload))
+
+    async def logout(self, token: str | None) -> None:
+        if token:
+            await self._logout.handle(token)
+
+    async def principal(self, token: str | None) -> PrincipalDTO | None:
+        return await self._authenticate.handle(token)
+
+    async def require(self, token: str | None, permission: str) -> PrincipalDTO:
+        """Користувач із правом на дію (назва права — з матриці ролей: like,
+        review, download, moderate_reviews, delete_data, configure, view_journal)."""
+        return await self._authenticate.require(token, permission)
+
+    async def me(self, token: str | None) -> dict[str, Any]:
+        principal = await self.principal(token)
+        return {"user": dto_to_dict(principal) if principal is not None else None}
+
+
+class ActivityController:
+    """Дії користувачів над пригодою: лайк, відгук, завантаження, активність картки."""
+
+    def __init__(self, activity: GetAdventureActivityUseCase, like: LikeAdventureUseCase,
+                 review: ReviewAdventureUseCase, download: DownloadAdventureUseCase) -> None:
+        self._activity = activity
+        self._like = like
+        self._review = review
+        self._download = download
+
+    async def activity(self, adventure_id: str, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._activity.handle(adventure_id, actor))
+
+    async def like(self, adventure_id: str, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._like.like(adventure_id, actor))
+
+    async def unlike(self, adventure_id: str, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._like.unlike(adventure_id, actor))
+
+    @staticmethod
+    def _review_request(payload: dict[str, Any]) -> ReviewRequestDTO:
+        return ReviewRequestDTO(rating=payload.get("rating"), text=str(payload.get("text") or ""))
+
+    async def create_review(self, adventure_id: str, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict:
+        return dto_to_dict(await self._review.create(adventure_id, self._review_request(payload), actor))
+
+    async def edit_review(self, adventure_id: str, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict:
+        return dto_to_dict(await self._review.edit(adventure_id, self._review_request(payload), actor))
+
+    async def remove_review(self, adventure_id: str, user_id: str | None, actor: PrincipalDTO | None) -> dict:
+        return dto_to_dict(await self._review.remove(adventure_id, user_id, actor))
+
+    async def download(self, adventure_id: str, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._download.handle(adventure_id, actor))
+
+
+class AdminDataController:
+    """Часткове видалення даних адміністратором (блок K): план, виконання за
+    умовами, видалення пригоди з усіма її слідами."""
+
+    def __init__(self, delete_data: DeleteDataUseCase) -> None:
+        self._delete_data = delete_data
+
+    @staticmethod
+    def _request(payload: dict[str, Any]) -> PurgeRequestDTO:
+        return PurgeRequestDTO(purge_criteria_from_request(payload), batch_size=int(payload.get("batch_size") or 2000))
+
+    async def plan(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._delete_data.plan(self._request(payload), actor))
+
+    async def execute(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._delete_data.execute(self._request(payload), actor))
+
+    async def delete_adventure(self, adventure_id: str, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._delete_data.delete_adventure(adventure_id, actor))
+
+
+class ShardController:
+    """`GET/POST /api/admin/shards` — куди кластер складає дані: розміщення за
+    шардами й зміна кількості шардів, що тримають дані (етап E, адміністратор)."""
+
+    def __init__(self, configure_shards: ConfigureShardLayoutUseCase) -> None:
+        self._configure_shards = configure_shards
+
+    async def layout(self, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._configure_shards.current(actor))
+
+    async def assign(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._configure_shards.handle(int(payload["shards"]), actor))
+
+
 def log_query(params: dict[str, Any]) -> LogQueryDTO:
     """Параметри запиту журналу → LogQueryDTO; рівень і межу перевіряє сценарій."""
     return LogQueryDTO(
@@ -202,9 +327,13 @@ class ErrorTranslator:
     """
 
     MAPPING: dict[str, int] = {
+        "AuthenticationRequired": 401,
+        "AccessDenied": 403,
         "EntityNotFound": 404,
+        "Conflict": 409,
         "ValidationError": 422,
         "UnknownVocabularyTerm": 422,
+        "TooManyAttempts": 429,
         "DomainError": 500,
         "StorageUnavailable": 503,
         "ConnectionError": 503,
@@ -228,6 +357,9 @@ class ErrorTranslator:
         partitions = getattr(error, "partitions", None)
         if partitions:
             body["partitions"] = list(partitions)
+        retry_after = getattr(error, "retry_after_seconds", None)
+        if retry_after:
+            body["retry_after"] = int(retry_after)
         if status == 503:
             log.warning("сховище недоступне: %s", error)
         elif status >= 500:

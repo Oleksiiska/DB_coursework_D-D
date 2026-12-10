@@ -11,18 +11,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.application.dto import dto_to_dict
 from app.presentation.rest.controllers import (
+    ActivityController,
     AdminController,
+    AdminDataController,
     AnalyticsController,
+    AuthController,
     CardController,
     ErrorTranslator,
     LogController,
     SearchController,
+    ShardController,
     StatisticsController,
     log_query,
 )
@@ -71,11 +76,57 @@ class RateRequest(BaseModel):
     documents_per_second: int
 
 
+class ShardsRequest(BaseModel):
+    """Тіло POST /api/admin/shards; допустимі значення 1–3 перевіряє сценарій."""
+
+    shards: int
+
+
 class LogLevelRequest(BaseModel):
     """Тіло POST /api/logs/level; порожній рівень — рівень із конфігурації."""
 
     logger: str
     level: str | None = None
+
+
+class CredentialsRequest(BaseModel):
+    """Тіло POST /api/auth/register і /api/auth/login; правила логіна й
+    пароля перевіряє сценарій (відповідь 422)."""
+
+    login: str
+    password: str
+
+
+class ReviewRequest(BaseModel):
+    """Тіло відгуку: оцінка 1–5 і текст; межі перевіряє сценарій."""
+
+    rating: int
+    text: str = ""
+
+
+class PurgeConditionsRequest(BaseModel):
+    """Умови часткового видалення адміністратором (ті самі, що в tools/purge)."""
+
+    kinds: list[str] = []
+    origins: list[str] = []
+    older_than: str | None = None
+    zone: int | None = None
+    tag: str | None = None
+    ids: list[str] = []
+    batch_size: int = 2000
+
+
+#: Назва cookie сеансу браузера (HttpOnly, SameSite=Strict)
+SESSION_COOKIE = "session"
+
+
+def token_of(request: Request) -> str | None:
+    """Токен сеансу: заголовок Authorization: Bearer (клієнти API, Locust) або
+    cookie сеансу (браузер; EventSource надсилає cookie сам)."""
+    header = request.headers.get("authorization") or ""
+    if header[:7].lower() == "bearer ":
+        return header[7:].strip() or None
+    return request.cookies.get(SESSION_COOKIE) or None
 
 
 class RouteRegistry:
@@ -93,11 +144,29 @@ class RouteRegistry:
         ("GET", "/api/analytics/niches", "AnalyticsController → GetNicheAnalyticsUseCase"),
         ("GET", "/api/stats/stream", "StatsStream → GetLiveStatsUseCase"),
         ("GET", "/api/rate", "AdminController → ConfigureRateUseCase"),
-        ("POST", "/api/rate", "AdminController → ConfigureRateUseCase"),
-        ("GET", "/api/logs", "LogController → SearchLogsUseCase"),
-        ("GET", "/api/logs/stream", "LogStream → TailLogsUseCase"),
-        ("GET", "/api/logs/levels", "LogController → GetLogLevelsUseCase"),
-        ("POST", "/api/logs/level", "LogController → ConfigureLogLevelUseCase"),
+        ("POST", "/api/rate", "AdminController → ConfigureRateUseCase (admin)"),
+        ("GET", "/api/logs", "LogController → SearchLogsUseCase (admin)"),
+        ("GET", "/api/logs/stream", "LogStream → TailLogsUseCase (admin)"),
+        ("GET", "/api/logs/levels", "LogController → GetLogLevelsUseCase (admin)"),
+        ("POST", "/api/logs/level", "LogController → ConfigureLogLevelUseCase (admin)"),
+        ("POST", "/api/auth/register", "AuthController → RegisterUserUseCase"),
+        ("POST", "/api/auth/login", "AuthController → LoginUseCase"),
+        ("POST", "/api/auth/logout", "AuthController → LogoutUseCase"),
+        ("GET", "/api/auth/me", "AuthController → AuthenticateUseCase"),
+        ("GET", "/api/adventures/{adventure_id}/activity", "ActivityController → GetAdventureActivityUseCase"),
+        ("POST", "/api/adventures/{adventure_id}/like", "ActivityController → LikeAdventureUseCase (user)"),
+        ("DELETE", "/api/adventures/{adventure_id}/like", "ActivityController → LikeAdventureUseCase (user)"),
+        ("POST", "/api/adventures/{adventure_id}/reviews", "ActivityController → ReviewAdventureUseCase (user)"),
+        ("PATCH", "/api/adventures/{adventure_id}/reviews/me", "ActivityController → ReviewAdventureUseCase (user)"),
+        ("DELETE", "/api/adventures/{adventure_id}/reviews/me", "ActivityController → ReviewAdventureUseCase (user)"),
+        ("DELETE", "/api/adventures/{adventure_id}/reviews/{user_id}",
+         "ActivityController → ReviewAdventureUseCase (admin)"),
+        ("POST", "/api/adventures/{adventure_id}/download", "ActivityController → DownloadAdventureUseCase (user)"),
+        ("DELETE", "/api/adventures/{adventure_id}", "AdminDataController → DeleteDataUseCase (admin)"),
+        ("POST", "/api/admin/purge/plan", "AdminDataController → DeleteDataUseCase (admin)"),
+        ("POST", "/api/admin/purge", "AdminDataController → DeleteDataUseCase (admin)"),
+        ("GET", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
+        ("POST", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
         ("GET", "/", "статичні файли"),
         ("GET", "/static/…", "статичні файли"),
     )
@@ -111,6 +180,10 @@ class RouteRegistry:
         self._stream: StatsStream | None = None
         self._logs: LogController | None = None
         self._log_stream: LogStream | None = None
+        self._auth: AuthController | None = None
+        self._activity: ActivityController | None = None
+        self._admin_data: AdminDataController | None = None
+        self._shards: ShardController | None = None
         self._errors = ErrorTranslator()
 
     def bind(self, use_cases: Any) -> None:
@@ -125,6 +198,11 @@ class RouteRegistry:
         self._stream = StatsStream(use_cases.live_stats)
         self._logs = LogController(use_cases.search_logs, use_cases.log_levels, use_cases.configure_log_level)
         self._log_stream = LogStream(use_cases.tail_logs)
+        self._auth = AuthController(use_cases.register, use_cases.login, use_cases.logout, use_cases.authenticate)
+        self._activity = ActivityController(use_cases.adventure_activity, use_cases.like, use_cases.review,
+                                            use_cases.download)
+        self._admin_data = AdminDataController(use_cases.delete_data)
+        self._shards = ShardController(use_cases.configure_shards)
 
     def register(self, app: FastAPI, data_dir: Path | None = None) -> None:
         """Маршрути таблиці 4.15, статичні файли та переклад помилок.
@@ -139,7 +217,7 @@ class RouteRegistry:
         async def search(
             kind: Literal["adventures", "monsters", "encounters"],
             q: str = "",
-            sort: Literal["relevance", "rating", "reviews", "year", "duration"] = "relevance",
+            sort: Literal["relevance", "rating", "reviews", "year", "duration", "likes", "downloads"] = "relevance",
             page: int = Query(1, ge=1),
             level: int | None = Query(None, ge=1, le=20),
             players: int | None = Query(None, ge=1, le=12),
@@ -236,11 +314,13 @@ class RouteRegistry:
             return await registry._admin.get_rate()
 
         @app.post("/api/rate")
-        async def set_rate(body: RateRequest) -> dict:
+        async def set_rate(body: RateRequest, request: Request) -> dict:
+            await registry._auth.require(token_of(request), "configure")
             return await registry._admin.set_rate(body.model_dump())
 
         @app.get("/api/logs")
         async def search_logs(
+            request: Request,
             level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG",
             logger: str | None = None,
             process: str | None = None,
@@ -249,16 +329,19 @@ class RouteRegistry:
             before: str | None = None,
             limit: int = Query(200, ge=1, le=500),
         ) -> dict:
+            await registry._auth.require(token_of(request), "view_journal")
             return await registry._logs.search({"level": level, "logger": logger, "process": process, "q": q,
                                                 "since": since, "before": before, "limit": limit})
 
         @app.get("/api/logs/stream")
         async def log_stream(
+            request: Request,
             level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG",
             logger: str | None = None,
             process: str | None = None,
             q: str | None = None,
         ) -> StreamingResponse:
+            await registry._auth.require(token_of(request), "view_journal")
             query = log_query({"level": level, "logger": logger, "process": process, "q": q})
             query.validate()
             return StreamingResponse(
@@ -268,12 +351,99 @@ class RouteRegistry:
             )
 
         @app.get("/api/logs/levels")
-        async def log_levels() -> dict:
+        async def log_levels(request: Request) -> dict:
+            await registry._auth.require(token_of(request), "view_journal")
             return await registry._logs.levels()
 
         @app.post("/api/logs/level")
-        async def set_log_level(body: LogLevelRequest) -> dict:
+        async def set_log_level(body: LogLevelRequest, request: Request) -> dict:
+            await registry._auth.require(token_of(request), "configure")
             return await registry._logs.set_level(body.model_dump())
+
+        # --- користувачі й дії користувачів (блок K) ---
+
+        @app.post("/api/auth/register", status_code=201)
+        async def register(body: CredentialsRequest) -> dict:
+            return await registry._auth.register(body.model_dump())
+
+        @app.post("/api/auth/login")
+        async def login(body: CredentialsRequest, request: Request) -> JSONResponse:
+            """Сеанс — у cookie HttpOnly (браузер; скрипти сторінки токена не
+            бачать) і в тілі відповіді (клієнти API передають його в заголовку
+            Authorization: Bearer). SameSite=Strict: браузер не надсилає cookie
+            із запитами з чужих сайтів (захист від підробки запитів)."""
+            session = await registry._auth.login(body.model_dump())
+            response = JSONResponse({"user": dto_to_dict(session.user), "token": session.token,
+                                     "expires_in": session.expires_in})
+            response.set_cookie(SESSION_COOKIE, session.token, max_age=session.expires_in, httponly=True,
+                                samesite="strict", secure=request.url.scheme == "https", path="/")
+            return response
+
+        @app.post("/api/auth/logout")
+        async def logout(request: Request) -> JSONResponse:
+            await registry._auth.logout(token_of(request))
+            response = JSONResponse({"user": None})
+            response.delete_cookie(SESSION_COOKIE, path="/")
+            return response
+
+        @app.get("/api/auth/me")
+        async def me(request: Request) -> dict:
+            return await registry._auth.me(token_of(request))
+
+        async def actor(request: Request):
+            return await registry._auth.principal(token_of(request))
+
+        @app.get("/api/adventures/{adventure_id}/activity")
+        async def adventure_activity(adventure_id: str, request: Request) -> dict:
+            return await registry._activity.activity(adventure_id, await actor(request))
+
+        @app.post("/api/adventures/{adventure_id}/like")
+        async def like(adventure_id: str, request: Request) -> dict:
+            return await registry._activity.like(adventure_id, await actor(request))
+
+        @app.delete("/api/adventures/{adventure_id}/like")
+        async def unlike(adventure_id: str, request: Request) -> dict:
+            return await registry._activity.unlike(adventure_id, await actor(request))
+
+        @app.post("/api/adventures/{adventure_id}/reviews", status_code=201)
+        async def create_review(adventure_id: str, body: ReviewRequest, request: Request) -> dict:
+            return await registry._activity.create_review(adventure_id, body.model_dump(), await actor(request))
+
+        @app.patch("/api/adventures/{adventure_id}/reviews/me")
+        async def edit_review(adventure_id: str, body: ReviewRequest, request: Request) -> dict:
+            return await registry._activity.edit_review(adventure_id, body.model_dump(), await actor(request))
+
+        @app.delete("/api/adventures/{adventure_id}/reviews/me")
+        async def remove_own_review(adventure_id: str, request: Request) -> dict:
+            return await registry._activity.remove_review(adventure_id, None, await actor(request))
+
+        @app.delete("/api/adventures/{adventure_id}/reviews/{user_id}")
+        async def remove_review(adventure_id: str, user_id: str, request: Request) -> dict:
+            return await registry._activity.remove_review(adventure_id, user_id, await actor(request))
+
+        @app.post("/api/adventures/{adventure_id}/download")
+        async def download(adventure_id: str, request: Request) -> dict:
+            return await registry._activity.download(adventure_id, await actor(request))
+
+        @app.delete("/api/adventures/{adventure_id}")
+        async def delete_adventure(adventure_id: str, request: Request) -> dict:
+            return await registry._admin_data.delete_adventure(adventure_id, await actor(request))
+
+        @app.post("/api/admin/purge/plan")
+        async def purge_plan(body: PurgeConditionsRequest, request: Request) -> dict:
+            return await registry._admin_data.plan(body.model_dump(), await actor(request))
+
+        @app.post("/api/admin/purge")
+        async def purge(body: PurgeConditionsRequest, request: Request) -> dict:
+            return await registry._admin_data.execute(body.model_dump(), await actor(request))
+
+        @app.get("/api/admin/shards")
+        async def get_shards(request: Request) -> dict:
+            return await registry._shards.layout(await actor(request))
+
+        @app.post("/api/admin/shards")
+        async def set_shards(body: ShardsRequest, request: Request) -> dict:
+            return await registry._shards.assign(body.model_dump(), await actor(request))
 
         @app.get("/", include_in_schema=False)
         async def index() -> FileResponse:

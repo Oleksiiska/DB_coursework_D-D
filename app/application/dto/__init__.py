@@ -814,6 +814,7 @@ __all__ = [
     "SEARCH_FILTERS",
     "SearchQueryDTO",
     "SearchResultDTO",
+    "ShardLayoutDTO",
     "ZoneRunDTO",
     "dto_from_dict",
     "dto_to_dict",
@@ -954,3 +955,211 @@ class PurgeReportDTO:
     queue_depth: int = 0
     elapsed_seconds: float = 0.0
     remaining: dict[str, int] = field(default_factory=dict)
+    #: Каскад видалення пригод (блок K): активність і лайки видалених пригод
+    activity_deleted: int = 0
+    likes_deleted: int = 0
+
+
+def purge_criteria_from_request(params: dict[str, Any]) -> Any:
+    """Умови видалення з тіла запиту адміністратора (JSON): kinds, origins,
+    older_than (дата ISO 8601, без поясу — UTC), zone, tag, ids. Повне
+    видалення через API не передбачено — лише консоллю (tools/purge)."""
+    from datetime import timezone
+
+    from app.domain.values import DocumentKind, PurgeCriteria, SourceOrigin
+
+    reasons: list[str] = []
+
+    def parse(values: Any, kind: type, name: str) -> tuple:
+        result = []
+        for value in values or []:
+            try:
+                result.append(kind(value))
+            except ValueError:
+                reasons.append(f"{name}: невідоме значення {value!r}")
+        return tuple(dict.fromkeys(result))
+
+    kinds = parse(params.get("kinds"), DocumentKind, "kinds")
+    origins = parse(params.get("origins"), SourceOrigin, "origins")
+    created_before = None
+    if params.get("older_than"):
+        try:
+            created_before = datetime.fromisoformat(str(params["older_than"]))
+            if created_before.tzinfo is None:
+                created_before = created_before.replace(tzinfo=timezone.utc)
+        except ValueError:
+            reasons.append(f"older_than: очікувалася дата ISO 8601, отримано {params['older_than']!r}")
+    zone = params.get("zone")
+    try:
+        zone = int(zone) if zone not in (None, "") else None
+    except (TypeError, ValueError):
+        reasons.append(f"zone: очікувалося ціле число, отримано {zone!r}")
+        zone = None
+    if params.get("all") or params.get("everything"):
+        reasons.append("повне видалення — лише з консолі (tools/purge --all)")
+    if reasons:
+        raise ValidationError("purge", reasons)
+    return PurgeCriteria(kinds=kinds, origins=origins, created_before=created_before, zone=zone,
+                         tag=(params.get("tag") or None),
+                         ids=tuple(dict.fromkeys(str(i) for i in params.get("ids") or [] if str(i).strip())))
+
+
+# --------------------------------------------------------------------------
+# Користувачі, сеанси й дії користувачів (блок K)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class CredentialsDTO:
+    """Логін і пароль з форми входу чи реєстрації; пароль не зберігається."""
+
+    login: str
+    password: str
+
+    def __repr__(self) -> str:  # пароль не потрапляє в журнали навіть випадково
+        return f"CredentialsDTO(login={self.login!r}, password=***)"
+
+
+@dataclass(slots=True)
+class PrincipalDTO:
+    """Хто діє: користувач після входу, його роль і права (для інтерфейсу)."""
+
+    user_id: str
+    login: str
+    role: str
+    permissions: list[str] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, user_id: str, login: str, role: Any) -> "PrincipalDTO":
+        from app.domain.values import Role, permissions_of
+
+        role = Role(role)
+        return cls(user_id=user_id, login=login, role=role.value,
+                   permissions=sorted(permission.value for permission in permissions_of(role)))
+
+    def can(self, permission: Any) -> bool:
+        return getattr(permission, "value", permission) in self.permissions
+
+
+@dataclass(slots=True)
+class SessionDTO:
+    """Результат входу: токен сеансу, термін дії й користувач."""
+
+    token: str
+    expires_in: int
+    user: PrincipalDTO
+
+    def __repr__(self) -> str:
+        return f"SessionDTO(token=***, expires_in={self.expires_in}, user={self.user!r})"
+
+
+@dataclass(slots=True)
+class ReviewRequestDTO:
+    """Оцінка 1–5 і текст відгуку (до 2000 символів)."""
+
+    rating: int
+    text: str = ""
+
+
+@dataclass(slots=True)
+class UserReviewDTO:
+    user_id: str
+    login: str
+    rating: int
+    text: str
+    created_at: datetime | None = None
+    edited_at: datetime | None = None
+
+    @classmethod
+    def from_entity(cls, review: Any) -> "UserReviewDTO":
+        return cls(user_id=review.user_id, login=review.login, rating=review.rating, text=review.text,
+                   created_at=review.created_at, edited_at=review.edited_at)
+
+
+@dataclass(slots=True)
+class ActivityDTO:
+    """Активність пригоди для картки: лічильники, середня оцінка користувачів,
+    останні відгуки й те, що стосується того, хто дивиться (його лайк і відгук)."""
+
+    adventure_id: str
+    likes_count: int = 0
+    liked: bool = False
+    downloads_count: int = 0
+    reviews_count: int = 0
+    rating_avg: float | None = None
+    reviews: list[UserReviewDTO] = field(default_factory=list)
+    my_review: UserReviewDTO | None = None
+
+
+@dataclass(slots=True)
+class ShardLayoutDTO:
+    """Куди кластер складає дані (панель «Шарди» в «Кузні», лише адміністратор).
+
+    `in_use` — скільки шардів тримають дані (1–3), якщо зони розкладено
+    стандартно; `settled` — фрагменти колекцій уже лежать на шардах своїх зон,
+    інакше балансувальник ще переносить їх; `draining` — фрагменти на шардах,
+    які вже не обслуговують жодної зони.
+    """
+
+    available: bool = False
+    shards: list[str] = field(default_factory=list)
+    zones: dict[str, list[str]] = field(default_factory=dict)
+    chunks: dict[str, dict[str, int]] = field(default_factory=dict)
+    in_use: int | None = None
+    settled: bool = True
+    draining: int = 0
+
+
+@dataclass(slots=True)
+class DownloadDTO:
+    """Завантаження: посилання на джерело пригоди й лічильник після дії."""
+
+    adventure_id: str
+    source_url: str | None
+    downloads_count: int
+
+
+@dataclass(slots=True)
+class ActivitySyncReportDTO:
+    """Один крок синхронізації активності (фоновий процес API)."""
+
+    downloads_flushed: int = 0
+    adventures_synced: int = 0
+    popularity_updated: int = 0
+    #: Крок узяв повний пакет — змін, імовірно, більше: наступний крок одразу,
+    #: без паузи, щоб черга змінених не росла під навантаженням
+    more: bool = False
+
+
+
+# --------------------------------------------------------------------------
+# Звірка сховищ (демонстрація відмови шарда, етап F)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ReconcileRequestDTO:
+    """Що звірити: вид документа й ключі (наприклад, перевірочні документи
+    демонстрації відмови шарда)."""
+
+    kind: Any
+    ids: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ReconcileReportDTO:
+    """Скільки ключів перевірено й яких бракує в кожному сховищі. `unavailable` —
+    ключі розділів документного сховища, недоступних під час звірки: їх не
+    вважають втраченими, звірку треба повторити."""
+
+    kind: str
+    checked: int = 0
+    missing_documents: list[str] = field(default_factory=list)
+    missing_index: list[str] = field(default_factory=list)
+    missing_graph: list[str] = field(default_factory=list)
+    unavailable: list[str] = field(default_factory=list)
+    unavailable_partitions: list[str] = field(default_factory=list)
+
+    @property
+    def lost(self) -> int:
+        return len(set(self.missing_documents) | set(self.missing_index) | set(self.missing_graph))

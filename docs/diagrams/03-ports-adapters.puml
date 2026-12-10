@@ -11,10 +11,12 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 01.12.2026 · побудовано з вихідного коду
+станом на 10.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
 interface AdventureRepository <<вихідний порт>> #D2EADF
 interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
@@ -28,24 +30,39 @@ interface EncounterRepository <<вихідний порт>> #D2EADF
 interface EventConsumer <<вихідний порт>> #D2EADF
 interface EventPublisher <<вихідний порт>> #D2EADF
 interface GraphEraser <<вихідний порт>> #D2EADF
+interface GraphPresence <<вихідний порт>> #D2EADF
 interface GraphRepository <<вихідний порт>> #D2EADF
 interface IndexEraser <<вихідний порт>> #D2EADF
+interface IndexPresence <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
+interface PasswordHasher <<вихідний порт>> #D2EADF
+interface PopularityIndex <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
+interface SessionStore <<вихідний порт>> #D2EADF
+interface ShardLayoutControl <<вихідний порт>> #D2EADF
 interface StorageHealth <<вихідний порт>> #D2EADF
 interface StorageInspector <<вихідний порт>> #D2EADF
+interface UserRepository <<вихідний порт>> #D2EADF
+class RedisSessionStore <<адаптер>> #E1E1E1
+class ScryptPasswordHasher <<адаптер>> #E1E1E1
 class QueueAdapter <<адаптер>> #E1E1E1
 class FileDataQualityLog <<адаптер>> #E1E1E1
 class RedisLogJournal <<адаптер>> #E1E1E1
 class GraphAdapter <<адаптер>> #E1E1E1
+class MongoActivityRepository <<адаптер>> #E1E1E1
 class MongoAdventureRepository <<адаптер>> #E1E1E1
 class MongoCharacterRepository <<адаптер>> #E1E1E1
 class MongoCrudRepository <<адаптер>> #E1E1E1
 class MongoEncounterRepository <<адаптер>> #E1E1E1
+class MongoLikeRepository <<адаптер>> #E1E1E1
 class MongoMonsterRepository <<адаптер>> #E1E1E1
+class MongoShardLayout <<адаптер>> #E1E1E1
+class MongoUserRepository <<адаптер>> #E1E1E1
 class PartitionHealth <<адаптер>> #E1E1E1
+class RedisActivityBuffer <<адаптер>> #E1E1E1
 class RedisCacheAdapter <<адаптер>> #E1E1E1
 class RedisMetricsAdapter <<адаптер>> #E1E1E1
 class SearchIndexAdapter <<адаптер>> #E1E1E1
@@ -58,24 +75,34 @@ DocumentSource <|.. CsvSource
 DataQualityLog <|.. FileDataQualityLog
 DocumentSource <|.. GeneratorSource
 GraphEraser <|.. GraphAdapter
+GraphPresence <|.. GraphAdapter
 GraphRepository <|.. GraphAdapter
+ActivityRepository <|.. MongoActivityRepository
 AdventureRepository <|.. MongoAdventureRepository
 CharacterRepository <|.. MongoCharacterRepository
 CrudRepository <|.. MongoCrudRepository
 DocumentEraser <|.. MongoCrudRepository
 EncounterRepository <|.. MongoEncounterRepository
+LikeRepository <|.. MongoLikeRepository
 MonsterRepository <|.. MongoMonsterRepository
+ShardLayoutControl <|.. MongoShardLayout
+UserRepository <|.. MongoUserRepository
 StorageHealth <|.. PartitionHealth
 StorageInspector <|.. PartitionHealth
 DeferredQueue <|.. QueueAdapter
 EventConsumer <|.. QueueAdapter
 EventPublisher <|.. QueueAdapter
+ActivityBuffer <|.. RedisActivityBuffer
 CacheEraser <|.. RedisCacheAdapter
 CacheStore <|.. RedisCacheAdapter
 LogJournal <|.. RedisLogJournal
 MetricsSink <|.. RedisMetricsAdapter
 StorageInspector <|.. RedisMetricsAdapter
+SessionStore <|.. RedisSessionStore
+PasswordHasher <|.. ScryptPasswordHasher
 IndexEraser <|.. SearchIndexAdapter
+IndexPresence <|.. SearchIndexAdapter
+PopularityIndex <|.. SearchIndexAdapter
 SearchIndex <|.. SearchIndexAdapter
 StorageInspector <|.. StorageInspectorAdapter
 CrudRepository <|-- AdventureRepository

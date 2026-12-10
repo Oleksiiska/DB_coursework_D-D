@@ -19,61 +19,45 @@ from app.domain.values import (
     Snippet,
     SortOrder,
 )
+from app.infrastructure.persistence.orm.search import INDEX_DOCUMENTS, index_properties
 
 log = logging.getLogger("db.es")
 
-_TEXT = {"type": "text", "analyzer": "english"}
-_KEYWORD = {"type": "keyword"}
-_INT = {"type": "integer"}
-_FLOAT = {"type": "float"}
-_BOOL = {"type": "boolean"}
-
 #: Склад індексів (таблиця 4.12): текстові поля з вагами, поля фільтрів і
-#: сортування точних типів, порядок видачі без тексту за замовчуванням
+#: сортування точних типів, порядок видачі без тексту за замовчуванням.
+#: Типи полів описано класами Elasticsearch DSL (orm/search.py, етап 17)
 INDEX_DEFINITIONS: dict[str, dict[str, Any]] = {
     "adventures": {
         "text_fields": {"title": 3, "hook": 2, "synopsis": 2, "location_names": 1, "full_text": 1, "reviews.text": 1},
-        "properties": {
-            "title": _TEXT, "hook": _TEXT, "synopsis": _TEXT, "location_names": _TEXT, "full_text": _TEXT,
-            "reviews": {"properties": {"text": _TEXT}},
-            "tags": _KEYWORD, "system": _KEYWORD, "edition": _KEYWORD, "setting_id": _KEYWORD,
-            "publication_language": _KEYWORD, "status": _KEYWORD, "genre": _KEYWORD, "origin": _KEYWORD,
-            "level_min": _INT, "level_max": _INT, "players_min": _INT, "players_max": _INT,
-            "duration_hours": _FLOAT, "session_count": _INT, "difficulty": _INT, "published_year": _INT,
-            "price": _FLOAT, "rating_avg": _FLOAT, "ratings_count": _INT, "reviews_count": _INT,
-            "is_free": _BOOL,
-        },
+        "properties": index_properties("adventures"),
         "default_sort": [{"published_year": {"order": "desc", "missing": "_last"}}],
         "sorts": {
             SortOrder.RATING: [{"rating_avg": {"order": "desc", "missing": "_last"}}],
             SortOrder.REVIEWS: [{"reviews_count": {"order": "desc", "missing": "_last"}}],
             SortOrder.YEAR: [{"published_year": {"order": "desc", "missing": "_last"}}],
             SortOrder.DURATION: [{"duration_hours": {"order": "asc", "missing": "_last"}}],
+            SortOrder.LIKES: [{"likes_count": {"order": "desc", "missing": "_last"}}],
+            SortOrder.DOWNLOADS: [{"downloads_count": {"order": "desc", "missing": "_last"}}],
         },
         "tag_aggregation": True,
     },
     "monsters": {
         "text_fields": {"name": 3, "abilities_text": 1, "lore": 1},
-        "properties": {
-            "name": _TEXT, "abilities_text": _TEXT, "lore": _TEXT,
-            "type": _KEYWORD, "subtype": _KEYWORD, "size": _KEYWORD, "alignment": _KEYWORD, "environment": _KEYWORD,
-            "challenge_rating": _FLOAT, "play_count": _INT,
-        },
+        "properties": index_properties("monsters"),
         "default_sort": [{"play_count": {"order": "desc"}}],
         "sorts": {},
         "tag_aggregation": False,
     },
     "encounters": {
         "text_fields": {"narrative_text": 1},
-        "properties": {
-            "narrative_text": _TEXT, "commands": _KEYWORD, "started_at": {"type": "date"},
-            "duration_seconds": _INT, "rounds_count": _INT, "participants_count": _INT, "is_abandoned": _BOOL,
-        },
+        "properties": index_properties("encounters"),
         "default_sort": [{"started_at": {"order": "desc"}}],
         "sorts": {SortOrder.DURATION: [{"duration_seconds": {"order": "asc", "missing": "_last"}}]},
         "tag_aggregation": False,
     },
 }
+#: Поля популярності пригоди (блок K): їх пише лише часткове оновлення
+POPULARITY_FIELDS = ("likes_count", "downloads_count", "user_rating_avg", "user_reviews_count")
 
 _MARK = re.compile(r"<mark>(.*?)</mark>", re.S)
 
@@ -100,26 +84,42 @@ class SearchIndexAdapter:
     FUZZY_PREFIX = 1
     TAG_BUCKETS = 30
 
-    def __init__(self, client: Any, index_name: str, kind: str | None = None) -> None:
+    def __init__(self, client: Any, index_name: str, kind: str | None = None,
+                 refresh_interval: str | None = None) -> None:
         self._client = client
         self._index_name = index_name
-        key = kind or next((k for k in INDEX_DEFINITIONS if k in index_name), "adventures")
-        self._definition = INDEX_DEFINITIONS[key]
+        self._kind = kind or next((k for k in INDEX_DEFINITIONS if k in index_name), "adventures")
+        self._definition = INDEX_DEFINITIONS[self._kind]
+        #: Як часто нові документи стають видимими пошуку (п. 4.6, етап E):
+        #: None — значення рушія, 1 с; більший інтервал зменшує кількість
+        #: сегментів і їх злиття під інтенсивним записом
+        self._refresh_interval = refresh_interval
+
+    def index_settings(self) -> dict[str, Any]:
+        settings: dict[str, Any] = dict(self.SETTINGS)
+        if self._refresh_interval:
+            settings["refresh_interval"] = self._refresh_interval
+        return settings
 
     async def ensure_index(self) -> None:
-        """Створення індексу з відображенням таблиці 4.12, якщо його ще немає."""
-        if await self._client.indices.exists(index=self._index_name):
-            return
+        """Індекс з відображенням таблиці 4.12 з опису DSL (orm/search.py).
+
+        Індексу немає — він створюється; є — до відображення додаються нові
+        поля (поля популярності блоку K), а інтервал оновлення приводиться до
+        налаштування. Наявні поля не змінюються, тож перестворювати індекс і
+        переіндексовувати документи не треба."""
+        from elasticsearch.dsl import AsyncIndex
+
+        index = AsyncIndex(self._index_name, using=self._client)
+        index.settings(**self.index_settings())
+        index.document(INDEX_DOCUMENTS[self._kind])
         try:
-            await self._client.indices.create(
-                index=self._index_name,
-                settings=self.SETTINGS,
-                mappings={"dynamic": False, "properties": self._definition["properties"]},
-            )
-            log.info("індекс %s створено", self._index_name)
-        except Exception as error:  # noqa: BLE001 — індекс створив інший процес
+            await index.save()
+        except Exception as error:  # noqa: BLE001 — індекс саме створив інший процес
             if "resource_already_exists_exception" not in str(error):
                 raise
+            await index.save()
+        log.info("індекс %s готовий (%d полів)", self._index_name, len(self._definition["properties"]))
 
     async def search(
         self,
@@ -185,7 +185,7 @@ class SearchIndexAdapter:
 
         if not documents:
             return 0
-        fields = self._definition["properties"].keys()
+        fields = [name for name in self._definition["properties"] if name not in POPULARITY_FIELDS]
         actions = []
         for document in documents:
             action = {
@@ -226,6 +226,50 @@ class SearchIndexAdapter:
     async def delete(self, document_id: str) -> bool:
         response = await self._client.options(ignore_status=404).delete(index=self._index_name, id=document_id)
         return response.get("result") == "deleted"
+
+    # --- звірка (порт IndexPresence, tools/failover) ---
+
+    async def existing(self, document_ids: Sequence[str]) -> set[str]:
+        """Які документи є в індексі: mget без тіл документів, частинами по 1000."""
+        found: set[str] = set()
+        ids = list(document_ids)
+        for start in range(0, len(ids), 1000):
+            chunk = ids[start:start + 1000]
+            response = await self._client.mget(index=self._index_name, ids=chunk, source=False)
+            found.update(doc["_id"] for doc in response["docs"] if doc.get("found"))
+        return found
+
+    # --- популярність (порт PopularityIndex, блок K) ---
+
+    async def update_popularity(self, rows: Sequence[dict]) -> int:
+        """Часткове оновлення полів популярності пакетом.
+
+        Рядок — {id, likes_count, downloads_count, user_rating_avg,
+        user_reviews_count}. Решта полів документа не змінюється. Документа ще
+        немає в індексі (404) — пропуск: пригода надійде з черги, а при її
+        повторній індексації поля популярності знову допише синхронізація.
+        Перевантаження чи збій рушія — ConnectionError: сценарій синхронізації
+        поверне пригоди в чергу змінених і повторить.
+        """
+        from elasticsearch.helpers import async_bulk
+
+        if not rows:
+            return 0
+        actions = [{
+            "_op_type": "update", "_index": self._index_name, "_id": row["id"], "retry_on_conflict": 3,
+            "doc": {name: row.get(name) for name in POPULARITY_FIELDS},
+        } for row in rows]
+        updated, errors = await async_bulk(self._client, actions, chunk_size=500, raise_on_error=False)
+        failures = [next(iter(error.values()), {}) for error in errors]
+        missing = [f for f in failures if f.get("status") == 404]
+        failures = [f for f in failures if f.get("status") != 404]
+        if failures:
+            first = failures[0]
+            raise ConnectionError(f"{self._index_name}: популярність не оновлено для {len(failures)} документів "
+                                  f"(код {first.get('status')})")
+        if missing:
+            log.debug("%s: популярність — документів ще немає в індексі: %d", self._index_name, len(missing))
+        return updated
 
     # --- видалення (порт IndexEraser, tools/purge) ---
 

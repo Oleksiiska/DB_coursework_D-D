@@ -9,11 +9,16 @@
 // 2. Шарди додаються до кластера через маршрутизатор mongos.
 // 3. Кожен шард отримує свою зону — діапазон значень shard_key; поле _id
 //    у межах зон дорівнює MinKey, наприклад { shard_key: "0342", _id: MinKey }.
+//    Зону, за якою вже закріплено шард, повторний запуск не чіпає: так
+//    переживає перезапуск перепризначення зон засобом tools/zones.
 // 4. Колекція пригод шардується за складеним ключем { shard_key: 1, _id: 1 }.
 //    Зони задано наперед, тож початкові фрагменти одразу створюються на
 //    шардах своїх зон і розміщення документів не чекає на балансувальник.
 //    Колекцію, уже шардовану за { shard_key: 1 }, переводить на складений
 //    ключ команда refineCollectionShardKey.
+// 5. Активність пригод (лічильники й відгуки користувачів, блок K)
+//    шардується тим самим ключем і з тими самими зонами: документ активності
+//    лежить на шарді своєї пригоди.
 
 const CONFIG = { id: "cfg", host: "mongo-config:27019" };
 const SHARDS = [
@@ -23,6 +28,7 @@ const SHARDS = [
 ];
 const MONGOS = "mongos:27017";
 const NAMESPACE = "dnd.adventures";
+const ACTIVITY_NAMESPACE = "dnd.adventure_activity";
 const SHARD_KEY = { shard_key: 1, _id: 1 };
 
 // Межі зон [нижня, верхня) — ті самі, що обчислює ShardKeyService.zone_bounds()
@@ -109,27 +115,37 @@ for (const shard of SHARDS) {
   }
 }
 
-// 3. Зони: шард i зберігає діапазон ZONE_BOUNDS[i]
-for (const [i, shard] of SHARDS.entries()) {
-  ok(admin.runCommand({ addShardToZone: shard.id, zone: shard.zone }), `addShardToZone ${shard.id}`);
-  const [lower, upper] = ZONE_BOUNDS[i];
-  if (config.tags.findOne({ ns: NAMESPACE, tag: shard.zone })) {
-    print(`${shard.zone}: діапазон уже задано`);
+// 3. Зони: шард i зберігає діапазон ZONE_BOUNDS[i] — для пригод і їхньої активності.
+// Зону, за якою вже закріплено шард, не чіпаємо: перепризначення зон
+// (tools/zones, замір «1 вузол проти 3») переживає перезапуск кластера
+for (const shard of SHARDS) {
+  if (config.shards.findOne({ tags: shard.zone })) {
+    print(`${shard.zone}: шард уже призначено`);
     continue;
   }
-  // Межі складеного ключа: значення shard_key і MinKey для _id; верхня межа
-  // останньої зони — MaxKey в обох полях
-  ok(admin.runCommand({
-    updateZoneKeyRange: NAMESPACE,
-    min: { shard_key: lower === null ? bsonMin() : lower, _id: bsonMin() },
-    max: upper === null ? { shard_key: bsonMax(), _id: bsonMax() } : { shard_key: upper, _id: bsonMin() },
-    zone: shard.zone,
-  }), `updateZoneKeyRange ${shard.zone}`);
-  print(`${shard.zone}: shard_key [${lower ?? "MinKey"}, ${upper ?? "MaxKey"}) → ${shard.id}`);
+  ok(admin.runCommand({ addShardToZone: shard.id, zone: shard.zone }), `addShardToZone ${shard.id}`);
+}
+for (const namespace of [NAMESPACE, ACTIVITY_NAMESPACE]) {
+  for (const [i, shard] of SHARDS.entries()) {
+    const [lower, upper] = ZONE_BOUNDS[i];
+    if (config.tags.findOne({ ns: namespace, tag: shard.zone })) {
+      print(`${namespace} ${shard.zone}: діапазон уже задано`);
+      continue;
+    }
+    // Межі складеного ключа: значення shard_key і MinKey для _id; верхня межа
+    // останньої зони — MaxKey в обох полях
+    ok(admin.runCommand({
+      updateZoneKeyRange: namespace,
+      min: { shard_key: lower === null ? bsonMin() : lower, _id: bsonMin() },
+      max: upper === null ? { shard_key: bsonMax(), _id: bsonMax() } : { shard_key: upper, _id: bsonMin() },
+      zone: shard.zone,
+    }), `updateZoneKeyRange ${namespace} ${shard.zone}`);
+    print(`${namespace} ${shard.zone}: shard_key [${lower ?? "MinKey"}, ${upper ?? "MaxKey"}) → ${shard.id}`);
+  }
 }
 
-// 4. Колекція пригод. Решта колекцій не шардуються й лишаються
-// на первинному шарді бази (п. 4.3).
+// 4. Колекція пригод. Решта колекцій, крім активності пригод (крок 5), не
+// шардуються й лишаються на первинному шарді бази (п. 4.3).
 const sharded = config.collections.findOne({ _id: NAMESPACE, unsplittable: { $ne: true } });
 if (!sharded) {
   ok(admin.runCommand({ shardCollection: NAMESPACE, key: SHARD_KEY }), "shardCollection");
@@ -144,6 +160,14 @@ if (!sharded) {
   print(`${NAMESPACE}: ключ розподілу доповнено до { shard_key: 1, _id: 1 }`);
 } else {
   print(`${NAMESPACE}: уже шардована за ${JSON.stringify(sharded.key)}`);
+}
+
+// 5. Активність пригод — той самий ключ і ті самі зони
+if (config.collections.findOne({ _id: ACTIVITY_NAMESPACE, unsplittable: { $ne: true } })) {
+  print(`${ACTIVITY_NAMESPACE}: уже шардована`);
+} else {
+  ok(admin.runCommand({ shardCollection: ACTIVITY_NAMESPACE, key: SHARD_KEY }), "shardCollection activity");
+  print(`${ACTIVITY_NAMESPACE}: шардована за { shard_key: 1, _id: 1 }`);
 }
 
 const shardIds = [];

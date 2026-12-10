@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 #: Основа просторів імен детермінованих ключів (п. 2.8.3). Простір імен
 #: виду документа — UUIDv5 від цієї адреси з назвою колекції в кінці,
@@ -106,6 +106,10 @@ class SortOrder(str, Enum):
     REVIEWS = "reviews"
     YEAR = "year"
     DURATION = "duration"
+    #: Популярність за діями користувачів (блок K): поля індексу оновлюються
+    #: пакетом раз на кілька секунд, а не на кожну подію (п. 4.4)
+    LIKES = "likes"
+    DOWNLOADS = "downloads"
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,16 +726,22 @@ class PurgeCriteria:
     zone_bounds: ZoneBounds | None = None
     tag: str | None = None
     everything: bool = False
+    #: Конкретні документи за ключами — видалення пригоди адміністратором з
+    #: інтерфейсу (блок K) і прибирання перевірочних документів (tools/failover)
+    ids: tuple[str, ...] = ()
 
     def validate(self, zone_count: int) -> list[str]:
         reasons: list[str] = []
-        if self.everything and (self.kinds or self.origins or self.created_before or self.zone is not None or self.tag):
+        if self.everything and (self.kinds or self.origins or self.created_before or self.zone is not None
+                                or self.tag or self.ids):
             reasons.append("--all не поєднується з іншими умовами")
         if not self.everything and not self.kinds:
             reasons.append("вкажіть --all або хоча б один --kind")
         only_adventures = self.created_before is not None or self.zone is not None or self.tag
         if only_adventures and tuple(self.kinds) != (DocumentKind.ADVENTURE,):
             reasons.append("--older-than, --zone і --tag застосовні лише до --kind adventure")
+        if self.ids and len(self.kinds) != 1:
+            reasons.append("ключі документів застосовні лише до одного виду")
         if self.zone is not None and not 1 <= self.zone <= zone_count:
             reasons.append(f"--zone: зона від 1 до {zone_count}")
         return reasons
@@ -748,4 +758,117 @@ class PurgeCriteria:
             parts.append(f"зона {self.zone}")
         if self.tag:
             parts.append(f"тег {self.tag}")
+        if self.ids:
+            shown = ", ".join(self.ids[:3]) + (f" і ще {len(self.ids) - 3}" if len(self.ids) > 3 else "")
+            parts.append(f"ключі {shown}")
         return "; ".join(parts)
+
+
+# --------------------------------------------------------------------------
+# Користувачі, ролі й дії користувачів (блок K)
+# --------------------------------------------------------------------------
+
+
+class Role(str, Enum):
+    """Роль зареєстрованого користувача.
+
+    Гість (без входу) ролі не має: він читає й шукає, але не змінює даних.
+    user — лайк, власний відгук, завантаження; admin — те саме, а також
+    часткове видалення даних, модерація відгуків, керування швидкістю
+    генерації, рівнями журналу й розміщенням даних за шардами та перегляд
+    журналу.
+    """
+
+    USER = "user"
+    ADMIN = "admin"
+
+
+class Permission(str, Enum):
+    """Дія, право на яку перевіряє сценарій (матриця «дія × роль»)."""
+
+    LIKE = "like"
+    REVIEW = "review"
+    DOWNLOAD = "download"
+    #: Видалення чужого відгуку
+    MODERATE_REVIEWS = "moderate_reviews"
+    #: Часткове видалення даних: пригода з усіма її слідами, видалення за умовами
+    DELETE_DATA = "delete_data"
+    #: Швидкість генерації, рівні журналу й розміщення даних за шардами
+    CONFIGURE = "configure"
+    #: Сервісне вікно «Журнал»
+    VIEW_JOURNAL = "view_journal"
+
+
+#: Матриця «дія × роль». Гість — порожня множина: лише читання й пошук
+ROLE_PERMISSIONS: dict[Role | None, frozenset[Permission]] = {
+    None: frozenset(),
+    Role.USER: frozenset({Permission.LIKE, Permission.REVIEW, Permission.DOWNLOAD}),
+    Role.ADMIN: frozenset(Permission),
+}
+
+
+def permissions_of(role: Role | None) -> frozenset[Permission]:
+    """Права ролі; None — гість."""
+    return ROLE_PERMISSIONS[role]
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    """Сеанс користувача після входу: хто діє і з якою роллю.
+
+    Сам токен сеансу в домені не з'являється: його видає й перевіряє
+    сховище сеансів, а сценарії отримують лише цей об'єкт.
+    """
+
+    user_id: str
+    login: str
+    role: Role
+    #: Час входу, секунди від початку епохи
+    issued_at: float = 0.0
+
+    def can(self, permission: Permission) -> bool:
+        return permission in permissions_of(self.role)
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityDelta:
+    """Приріст лічильників активності пригоди за один крок запису."""
+
+    likes: int = 0
+    downloads: int = 0
+
+    def __add__(self, other: "ActivityDelta") -> "ActivityDelta":
+        return ActivityDelta(self.likes + other.likes, self.downloads + other.downloads)
+
+    @property
+    def is_zero(self) -> bool:
+        return self.likes == 0 and self.downloads == 0
+
+
+@dataclass(frozen=True, slots=True)
+class ShardLayout:
+    """Куди документне сховище складає дані (етап E, «1 вузол проти 3»).
+
+    Ключ розподілу ділить пригоди на зони; кожну зону обслуговує один або
+    кілька шардів. `in_use` — скільки шардів тримають дані (1–3), якщо
+    призначення стандартне, і `None`, якщо зони розкладено інакше. `settled`
+    — фрагменти колекцій уже лежать на шардах своїх зон: після зміни
+    призначення балансувальник переносить їх у фоні й перенесення триває.
+    """
+
+    #: Кластер шардований і відповідає; на одному вузлі без mongos — ні
+    available: bool = False
+    #: Усі шарди кластера за назвою
+    shards: tuple[str, ...] = ()
+    #: Зона → шарди, що її обслуговують
+    zones: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    #: Колекція → шард → кількість фрагментів
+    chunks: dict[str, dict[str, int]] = field(default_factory=dict)
+    #: Скільки фрагментів лежить на шардах, що вже не обслуговують жодної зони, і
+    #: чекає перенесення (з 3 шардів на 1 — це фрагменти shard2 і shard3)
+    moving: int = 0
+    settled: bool = True
+    in_use: int | None = None
+
+    #: Допустима кількість шардів, що тримають дані
+    VALID_COUNTS: ClassVar[tuple[int, ...]] = (1, 2, 3)

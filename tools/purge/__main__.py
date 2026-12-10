@@ -12,7 +12,11 @@
     python -m tools.purge --kind adventure --zone 2 --yes               # пригоди зони 2 (кошики 0342–0682)
     python -m tools.purge --kind adventure --tag horror                 # пригоди з тегом
     python -m tools.purge --kind encounter --kind participation         # зустрічі разом із записами участі
+    python -m tools.purge --kind adventure --id <ключ> --id <ключ>       # конкретні пригоди
     python -m tools.purge --all                                         # усе, без зупинки сервісів
+
+Разом із пригодами видаляються їхні лайки й документи активності (блок K);
+облікові записи користувачів не видаляються ніколи.
 
 Коди завершення: 0 — виконано або лише план; 1 — сховище недоступне; 2 —
 невірні умови; 3 — підтвердження не отримано.
@@ -57,6 +61,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--older-than", type=_date, help="лише пригоди, додані раніше цієї дати (created_at)")
     parser.add_argument("--zone", type=int, help="лише пригоди зони N (1 — перша), тобто одного шарда")
     parser.add_argument("--tag", help="лише пригоди з цим тегом")
+    parser.add_argument("--id", action="append", default=[], dest="ids",
+                        help="лише документи з цим ключем (можна кілька разів; з одним --kind)")
     parser.add_argument("--batch", type=int, default=2000, help="документів у пакеті видалення (2000)")
     parser.add_argument("--yes", action="store_true", help="видалити без запитання підтвердження")
     return parser.parse_args(argv)
@@ -70,6 +76,7 @@ def criteria_of(args: argparse.Namespace) -> PurgeCriteria:
         zone=args.zone,
         tag=args.tag,
         everything=args.all,
+        ids=tuple(dict.fromkeys(args.ids)),
     )
 
 
@@ -86,6 +93,8 @@ def describe(report) -> str:
         lines.append(f"  пошуковий індекс: {report.index_deleted}; граф: {report.graph_deleted} (вузли, ребра, мітки); "
                      f"кеш: {report.cache_deleted} ключів" + (f"; відкладені частини: {report.deferred_deleted} ключів"
                                                                if report.deferred_deleted else ""))
+        if report.activity_deleted or report.likes_deleted:
+            lines.append(f"  дії гравців: документів активності {report.activity_deleted}, лайків {report.likes_deleted}")
         if report.recounted:
             lines.append("  перераховано похідні лічильники: авторів {authors}, тегів {tags}, світів {settings}"
                          .format(**report.recounted))

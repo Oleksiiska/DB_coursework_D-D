@@ -1,5 +1,7 @@
 """Обробники запитів — шлях читання CQRS."""
 
+from app.application.queries.activity import GetAdventureActivityHandler
+from app.application.queries.auth import AuthenticateHandler
 from app.application.queries.get_cards import (
     GetAdventureCardHandler,
     GetAuthorCardHandler,
@@ -10,6 +12,7 @@ from app.application.queries.get_live_stats import GetLiveStatsHandler
 from app.application.queries.logs import GetLogLevelsHandler, SearchLogsHandler, TailLogsHandler
 from app.application.queries.niche_analytics import GetNicheAnalyticsHandler
 from app.application.queries.play_statistics import GetPlayStatisticsHandler
+from app.application.queries.reconcile import ReconcileDocumentsHandler
 from app.application.queries.recommendations import GetRecommendationsHandler
 from app.application.queries.search import (
     CachedSearchHandler,
@@ -19,7 +22,9 @@ from app.application.queries.search import (
 )
 
 __all__ = [
+    "AuthenticateHandler",
     "CachedSearchHandler",
+    "GetAdventureActivityHandler",
     "GetAdventureCardHandler",
     "GetAuthorCardHandler",
     "GetCharacterCardHandler",
@@ -29,6 +34,7 @@ __all__ = [
     "GetNicheAnalyticsHandler",
     "GetPlayStatisticsHandler",
     "GetRecommendationsHandler",
+    "ReconcileDocumentsHandler",
     "SearchAdventuresHandler",
     "SearchEncountersHandler",
     "SearchLogsHandler",
