@@ -16,6 +16,8 @@ RUN pip install -r requirements.txt
 
 COPY app ./app
 COPY workers ./workers
+# Версійні міграції схем MongoDB, PostgreSQL і ClickHouse (етап 16)
+COPY migrations ./migrations
 
 # Непривілейований користувач. Каталог журналів у Compose монтується
 # з хоста, тож журнали лишаються після видалення контейнера.

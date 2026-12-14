@@ -56,15 +56,24 @@ class IngestDocumentHandler:
 
     #: Похідні лічильники авторів, тегів і світів (таблиця 2.14) допускають
     #: тимчасове відставання (таблиця 4.2): їх перераховують не частіше
-    #: ніж раз на цей інтервал і не більше ніж для стількох об'єктів за раз
+    #: ніж раз на цей інтервал і не більше ніж для стількох об'єктів кожного
+    #: виду за прохід. Прохід по 500 авторів і 500 тегів на каталозі в 2 млн
+    #: пригод тривав 28–90 с, і поки він ішов, пакет записувався в 2–5 разів
+    #: довше: порції менші, щоб навантаження на сховище було короткою й
+    #: невеликою хвилею, а не довгою й сильною
     DERIVED_REFRESH_SECONDS = 30
-    DERIVED_REFRESH_LIMIT = 500
+    DERIVED_REFRESH_LIMIT = 100
     #: Перерахунок читає всі роботи авторів, тегів і світів пакета, тож його
     #: тривалість росте з обсягом каталогу: на 1,9 млн пригод він забирав
     #: понад 30 с. Тому він іде окремою задачею, а пакети його не чекають, і
     #: наступний починається не раніше ніж через стільки його тривалостей:
-    #: перерахунок не займає сховище довше за 1/(1 + K) часу
-    DERIVED_REFRESH_PAUSE_FACTOR = 2.0
+    #: перерахунок не займає сховище довше за 1/(1 + K) часу (з K = 4 — п'яту
+    #: частину; за K = 2 на стенді він займав близько 40 % часу)
+    DERIVED_REFRESH_PAUSE_FACTOR = 4.0
+    #: Скільки підрахунків (за тегами й світами) іде до сховища одночасно:
+    #: п'ятсот запитів разом займали всі з'єднання пулу, і запис пакетів
+    #: чекав у черзі за ними
+    DERIVED_COUNT_CONCURRENCY = 4
     #: Частка відхилених документів у пакеті, понад яку — WARNING (таблиця 4.17)
     REJECTED_SHARE_WARNING = 0.05
     #: Етапи пакета, тривалість яких вимірюється (п. 4.8): підготовка документів,
@@ -493,7 +502,13 @@ class IngestDocumentHandler:
             values = sorted(batch[kind])
             if not values:
                 continue
-            counts = await asyncio.gather(*(adventures.count(filter_of(v)) for v in values))
+            gate = asyncio.Semaphore(self.DERIVED_COUNT_CONCURRENCY)
+
+            async def count(value: str, filter_of=filter_of) -> int:
+                async with gate:
+                    return await adventures.count(filter_of(value))
+
+            counts = await asyncio.gather(*(count(v) for v in values))
             by_key = {key_of(v): count for v, count in zip(values, counts)}
             entities = await self._repositories[kind].get_many(list(by_key))
             for entity in entities:

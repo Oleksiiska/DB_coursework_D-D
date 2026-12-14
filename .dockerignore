@@ -1,4 +1,4 @@
-# В образ потрапляють лише app/, workers/ і requirements.txt (таблиця 4.6);
+# В образ потрапляють лише app/, workers/, migrations/ і requirements.txt (таблиця 4.6);
 # config/logging.yaml монтується в контейнери лише для читання, а CSV —
 # з каталогу на комп'ютері
 **/__pycache__
@@ -12,5 +12,7 @@ tools
 scripts
 config
 data
+backups
+docker
 *.zip
 *.md

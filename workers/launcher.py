@@ -18,12 +18,14 @@ import logging
 import signal
 import sys
 
-from app.domain.values import DocumentKind
+from app.domain.values import DocumentKind, StoreKind
 from app.infrastructure.config import Container, Settings
+from workers.analytics_sync_worker import AnalyticsSyncWorker
 from workers.crawler_worker import CrawlerWorker
 from workers.csv_loader import CsvLoader
 from workers.generator_worker import GeneratorWorker
 from workers.ingest_worker import IngestWorker
+from workers.migrate_worker import MigrateWorker
 from workers.storage_check import StorageCheck
 
 #: Процеси за назвою в командному рядку
@@ -33,6 +35,8 @@ PROCESSES: dict[str, type] = {
     "crawler": CrawlerWorker,
     "ingest": IngestWorker,
     "storage-check": StorageCheck,
+    "migrate": MigrateWorker,
+    "analytics-sync": AnalyticsSyncWorker,
 }
 
 log = logging.getLogger("launcher")
@@ -58,6 +62,15 @@ async def build(name: str, container: Container):
         return IngestWorker(adapters.consumer, container.ingest_handler(adapters), batch_size=settings.batch_size,
                             deferred=adapters.deferred, health=adapters.health, publisher=adapters.publisher,
                             queue_limit=settings.queue_limit)
+    if name == "migrate":
+        await container.connect_documents()
+        data = container.migrate_data_handler()
+        accounts = container.accounts_in_postgres and bool(settings.accounts_auto_migrate)
+        return MigrateWorker(container.migrate_schema_handler(), data, auto_accounts=accounts,
+                             source=data.source_of(StoreKind.MONGO), target=data.target_of(StoreKind.POSTGRES))
+    if name == "analytics-sync":
+        await container.connect_documents()
+        return AnalyticsSyncWorker(container.sync_analytics_handler())
     raise ValueError(f"невідомий процес {name}")
 
 

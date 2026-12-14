@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 
 from app.application.dto import (
+    ColumnarRunDTO,
     MergedRunDTO,
     NicheQueryDTO,
     NicheReportDTO,
@@ -19,7 +20,8 @@ from app.application.dto import (
     dto_from_dict,
     dto_to_dict,
 )
-from app.domain.ports import AdventureRepository, CacheStore
+from app.domain.errors import ValidationError
+from app.domain.ports import AdventureRepository, AnalyticsStore, CacheStore
 from app.domain.services import NicheAggregator, ShardKeyService
 from app.domain.values import CatalogDimension, CatalogScope, NicheOrder, NicheStats, ReadSnapshot, ZoneBounds
 
@@ -46,12 +48,22 @@ class GetNicheAnalyticsHandler:
     неповний результат: ключ розподілу — хеш, тож кожна зона є рівномірною
     вибіркою каталогу, і частки й середні лишаються оцінками за вибіркою.
     Неповний результат не кешується.
+
+    Рушій columnar (етап 16) — той самий запит у стовпцевому сховищі
+    аналітики: рядки-проєкції пригод групуються там за готовими стовпцями,
+    тож запит триває мілісекунди замість десятків секунд; ціна — сховище
+    відстає від документного на час доставки змін потоком (відставання
+    показується у звіті поруч із результатом).
     """
 
     #: Запит переглядає весь каталог, тож результат кешується довше за видачу
     #: пошуку: частки ніш під безперервним записом змінюються повільно (табл. 4.9)
     CACHE_TTL_SECONDS = 300
-    CACHE_PREFIX = "analytics:niches:v1"
+    #: Запит стовпцевого сховища дешевий, а сховище оновлюється потоком змін:
+    #: кешується ненадовго, щоб видача не відставала більше за сам потік
+    COLUMNAR_CACHE_TTL_SECONDS = 15
+    CACHE_PREFIX = "analytics:niches:v2"
+    SYNC_KEY = "analytics:sync"
 
     def __init__(
         self,
@@ -59,40 +71,79 @@ class GetNicheAnalyticsHandler:
         shard_keys: ShardKeyService,
         aggregator: NicheAggregator,
         cache: CacheStore,
+        columnar: AnalyticsStore | None = None,
     ) -> None:
         self._adventures = adventures
         self._shard_keys = shard_keys
         self._aggregator = aggregator
         self._cache = cache
+        self._columnar = columnar
         #: Обчислення, що вже виконуються: однакові одночасні запити чекають
         #: на одне обчислення, а не запускають кожен своє
         self._inflight: dict[str, asyncio.Future] = {}
 
     async def handle(self, query: NicheQueryDTO) -> NicheReportDTO:
         query.validate()
+        if query.engine == "columnar" and self._columnar is None:
+            raise ValidationError("analytics", ["engine: стовпцеве сховище (ClickHouse) не налаштоване"])
         dimension, scope = CatalogDimension(query.dimension), CatalogScope(query.scope)
-        key = f"{self.CACHE_PREFIX}:{dimension.value}:{scope.value}"
+        key = f"{self.CACHE_PREFIX}:{query.engine}:{dimension.value}:{scope.value}"
         run = None if query.refresh else await self._from_cache(key)
         cache_hit = run is not None
         if run is None:
-            run = await self._single_flight(key, dimension, scope)
+            run = await self._single_flight(key, dimension, scope, query.engine)
         return self._report(run, NicheOrder(query.order), query.limit, cache_hit)
 
     # --- обчислення ---
 
-    async def _single_flight(self, key: str, dimension: CatalogDimension, scope: CatalogScope) -> NicheRunDTO:
+    async def _single_flight(self, key: str, dimension: CatalogDimension, scope: CatalogScope,
+                             engine: str = "mapreduce") -> NicheRunDTO:
         task = self._inflight.get(key)
         if task is None:
-            task = asyncio.ensure_future(self._compute_and_store(key, dimension, scope))
+            task = asyncio.ensure_future(self._compute_and_store(key, dimension, scope, engine))
             self._inflight[key] = task
             task.add_done_callback(lambda _: self._inflight.pop(key, None))
         return await asyncio.shield(task)
 
-    async def _compute_and_store(self, key: str, dimension: CatalogDimension, scope: CatalogScope) -> NicheRunDTO:
+    async def _compute_and_store(self, key: str, dimension: CatalogDimension, scope: CatalogScope,
+                                 engine: str = "mapreduce") -> NicheRunDTO:
+        if engine == "columnar":
+            run = await self._compute_columnar(dimension, scope)
+            await self._to_cache(key, run, self.COLUMNAR_CACHE_TTL_SECONDS)
+            return run
         run = await self._compute(dimension, scope)
         if run.complete:
             await self._to_cache(key, run)
         return run
+
+    async def _compute_columnar(self, dimension: CatalogDimension, scope: CatalogScope) -> NicheRunDTO:
+        """Той самий запит у стовпцевому сховищі: групування за готовими
+        стовпцями рядків-проєкцій; поруч — наскільки сховище відстає."""
+        assert self._columnar is not None
+        status = await self._sync_status()
+        merged = await self._columnar.niche(dimension, scope)
+        lag = status.get("lag_seconds")
+        run = NicheRunDTO(
+            dimension=dimension.value, scope=scope.value, generated_at=datetime.now(timezone.utc),
+            documents=merged.documents, groups=merged.groups, gather_ms=merged.elapsed_ms, engine="columnar",
+            columnar=ColumnarRunDTO(
+                elapsed_ms=merged.elapsed_ms, rows=merged.documents, phase=status.get("phase"),
+                synced_at=datetime.fromisoformat(status["applied_at"]) if status.get("applied_at") else None,
+                lag_seconds=float(lag) if lag is not None else None),
+        )
+        run.merged = MergedRunDTO(elapsed_ms=merged.elapsed_ms, documents=merged.documents, groups=len(merged.groups),
+                                  shards=list(merged.shards), merge_type=merged.merge_type)
+        log.info("ніші %s/%s у стовпцевому сховищі: %d док., %d груп за %d мс; потік змін: %s, відставання %s с",
+                 dimension.value, scope.value, merged.documents, len(merged.groups), merged.elapsed_ms,
+                 status.get("phase", "—"), "—" if lag is None else lag)
+        return run
+
+    async def _sync_status(self) -> dict:
+        try:
+            raw = await self._cache.get(self.SYNC_KEY)
+        except Exception:  # noqa: BLE001 — стан потоку лише супроводжує результат
+            return {}
+        return json.loads(raw) if raw else {"phase": "stopped"}
 
     async def _compute(self, dimension: CatalogDimension, scope: CatalogScope) -> NicheRunDTO:
         zones = self._shard_keys.zones()
@@ -215,6 +266,8 @@ class GetNicheAnalyticsHandler:
             merged=run.merged,
             rows=[NicheRowDTO.from_stats(key, stats, run.documents, run.by_zone.get(key, [0] * zones))
                   for key, stats in ranked],
+            engine=run.engine,
+            columnar=run.columnar,
         )
 
     async def _from_cache(self, key: str) -> NicheRunDTO | None:
@@ -225,9 +278,9 @@ class GetNicheAnalyticsHandler:
             return None
         return None if payload is None else dto_from_dict(NicheRunDTO, json.loads(payload))
 
-    async def _to_cache(self, key: str, run: NicheRunDTO) -> None:
+    async def _to_cache(self, key: str, run: NicheRunDTO, ttl: int | None = None) -> None:
         try:
             await self._cache.set(key, json.dumps(dto_to_dict(run), ensure_ascii=False).encode("utf-8"),
-                                  self.CACHE_TTL_SECONDS)
+                                  ttl or self.CACHE_TTL_SECONDS)
         except Exception as error:  # noqa: BLE001
             log.warning("кеш недоступний, аналітику не збережено: %s", error)

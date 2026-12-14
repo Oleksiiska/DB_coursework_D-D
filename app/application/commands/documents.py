@@ -342,6 +342,21 @@ def _boolean(value: Any) -> bool:
 
 
 def _dataclass(cls: type, data: dict[str, Any]) -> Any:
+    """Вкладений об'єкт із JSON: поля за анотаціями.
+
+    Обов'язковий рядок (`str`, не `str | None`) лишається рядком: порожній текст коментаря (лише
+    зображення чи емодзі) чи порожнє ім'я автора — це «», а не None. Інакше `Review` отримував би
+    None там, де оголошено рядок: модель запису пропускала готовий екземпляр без перевірки, а модель
+    читання відхиляла збережений документ, і картку пригоди не можна було відкрити (422).
+    Відсутній ключ, як і раніше, робить документ бракованим. Верхні поля сутності (`build_entity`)
+    цього правила не мають: порожня назва лишається None і йде в журнал браку.
+    """
     hints = typing.get_type_hints(cls)
     names = {f.name for f in dataclasses.fields(cls) if f.init}
-    return cls(**{k: coerce(v, hints[k], k) for k, v in dict(data).items() if k in names})
+    values: dict[str, Any] = {}
+    for key, raw in dict(data).items():
+        if key not in names:
+            continue
+        value = coerce(raw, hints[key], key)
+        values[key] = "" if value is None and hints[key] is str else value
+    return cls(**values)

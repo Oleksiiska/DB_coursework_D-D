@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, ClassVar
 
 from beanie import Document
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from pymongo import ASCENDING, DESCENDING, IndexModel
 
 from app.domain.entities import (
@@ -86,6 +86,25 @@ def _legacy_nulls() -> Any:
     return model_validator(mode="before")(classmethod(defaults_for_nulls))
 
 
+def comments_with_strings(cls: Any, value: Any) -> Any:
+    """Коментарі, збережені з null (чи без ключа) у тексті, імені автора або ключі, читаються з порожнім
+    рядком: у `Review` ці поля — обов'язкові рядки. Такі документи записувалися, поки порожній рядок
+    перетворювався на None (`coerce`), і без цього пригоду з таким коментарем не можна було прочитати."""
+    if not isinstance(value, list):
+        return value
+    fixed = []
+    for item in value:
+        if isinstance(item, dict):
+            item = {**item, **{name: "" for name in ("review_id", "author_name", "text") if item.get(name) is None}}
+        fixed.append(item)
+    return fixed
+
+
+def _legacy_comments() -> Any:
+    """Валідатор `comments_with_strings` для поля `reviews`."""
+    return field_validator("reviews", mode="before")(classmethod(comments_with_strings))
+
+
 # --------------------------------------------------------------------------
 # Каталог: вісім колекцій шляху запису (таблиця 2.3)
 # --------------------------------------------------------------------------
@@ -139,6 +158,8 @@ class AdventureDocument(Document):
     shard_key: str | None = None
     created_at: datetime | None = None
     indexed_at: datetime | None = None
+
+    _comments = _legacy_comments()
 
     class Settings:
         name = "adventures"

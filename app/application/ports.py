@@ -16,6 +16,8 @@ from typing import Protocol, runtime_checkable
 from app.application.dto import (
     ActivityDTO,
     ActivitySyncReportDTO,
+    AnalyticsSyncReportDTO,
+    AnalyticsSyncRequestDTO,
     AdventureCardDTO,
     AuthorCardDTO,
     CampaignQueryDTO,
@@ -29,6 +31,9 @@ from app.application.dto import (
     LogPageDTO,
     LogQueryDTO,
     LogTailDTO,
+    MigrationReportDTO,
+    MigrationRequestDTO,
+    MigrationStatusDTO,
     MonsterCardDTO,
     NicheQueryDTO,
     NicheReportDTO,
@@ -40,12 +45,17 @@ from app.application.dto import (
     RateSettingDTO,
     RecommendationDTO,
     ReconcileReportDTO,
+    RebuildReportDTO,
+    RebuildRequestDTO,
     ReconcileRequestDTO,
+    ReplicationActionDTO,
     ReviewRequestDTO,
+    SchemaStatusDTO,
     SearchQueryDTO,
     SearchResultDTO,
     SessionDTO,
     ShardLayoutDTO,
+    SystemStateDTO,
 )
 
 # --------------------------------------------------------------------------
@@ -337,6 +347,78 @@ class ReconcileDocumentsUseCase(Protocol):
         ...
 
 
+# --------------------------------------------------------------------------
+# Міграції (етап 16) і стовпцеве сховище аналітики
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class MigrateSchemaUseCase(Protocol):
+    """Версійні міграції схем усіх сховищ: стан і застосування відсутніх
+    (одноразовий процес migrate перед стартом системи, tools/migrate)."""
+
+    async def status(self) -> SchemaStatusDTO:
+        ...
+
+    async def handle(self) -> SchemaStatusDTO:
+        ...
+
+
+@runtime_checkable
+class MigrateDataUseCase(Protocol):
+    """Перенесення даних між СУБД за планом: пакетами за зростанням ключа,
+    з продовженням після перерви й звіркою кількостей і вибірки (етап 16)."""
+
+    async def handle(self, request: MigrationRequestDTO) -> MigrationReportDTO:
+        ...
+
+    async def status(self) -> MigrationStatusDTO:
+        ...
+
+
+@runtime_checkable
+class SyncAnalyticsUseCase(Protocol):
+    """Ведення стовпцевого сховища аналітики потоком змін документного сховища
+    (процес analytics-sync): початкове завантаження й далі — зміни за токеном."""
+
+    async def handle(self, request: AnalyticsSyncRequestDTO) -> AnalyticsSyncReportDTO:
+        ...
+
+
+@runtime_checkable
+class RebuildProjectionsUseCase(Protocol):
+    """Перебудова проекцій (пошуковий індекс, граф) з документного сховища —
+    відновлення після втрати томів індексу чи графа (етап 21)."""
+
+    async def handle(self, request: RebuildRequestDTO) -> RebuildReportDTO:
+        ...
+
+
+# --------------------------------------------------------------------------
+# Стан системи й реплікація (етап 21)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class GetSystemStateUseCase(Protocol):
+    """Зведений стан вузлів і процесів (сторінка «Система», навчальні відмови)."""
+
+    async def handle(self) -> SystemStateDTO:
+        ...
+
+
+@runtime_checkable
+class ManageReplicationUseCase(Protocol):
+    """Дії адміністратора над реплікацією: перевибори в наборі реплік шарда чи
+    сервера конфігурації, підвищення standby реляційного сховища."""
+
+    async def step_down(self, replica_set: str, actor: PrincipalDTO | None) -> ReplicationActionDTO:
+        ...
+
+    async def promote(self, actor: PrincipalDTO | None) -> ReplicationActionDTO:
+        ...
+
+
 #: Відповідність груп запитів (таблиця 1.2) вхідним портам.
 #: Перевіряється тестом: кожна група має обслуговуватися хоча б одним портом.
 QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
@@ -356,6 +438,11 @@ QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
 
 __all__ = [
     "AuthenticateUseCase",
+    "GetSystemStateUseCase",
+    "ManageReplicationUseCase",
+    "MigrateDataUseCase",
+    "MigrateSchemaUseCase",
+    "SyncAnalyticsUseCase",
     "ConfigureLogLevelUseCase",
     "ConfigureRateUseCase",
     "ConfigureShardLayoutUseCase",
@@ -378,6 +465,7 @@ __all__ = [
     "MonitorStorageUseCase",
     "PurgeDocumentsUseCase",
     "QUERY_GROUP_COVERAGE",
+    "RebuildProjectionsUseCase",
     "ReconcileDocumentsUseCase",
     "RegisterUserUseCase",
     "ReviewAdventureUseCase",

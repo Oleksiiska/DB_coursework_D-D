@@ -13,7 +13,37 @@
 #
 # Сервіс tests — інтеграційні тести (scripts/integration-tests): ті самі сховища
 # кластера, але тестові бази dnd_test*, а Redis — база № 15, тож база системи
-# dnd, черга й сеанси не зачіпаються.
+# dnd, черга й сеанси не зачіпаються. PostgreSQL і ClickHouse тести створюють
+# собі окремі бази dnd_test і analytics_test.
+#
+# Засоби tools.migrate (міграції, етап 16) і tools.drill (навчальні відмови,
+# етап 21) працюють із тими самими сховищами, що й застосунок, — змінні
+# середовища нижче повторюють x-app-env файлу кластера. Засоби запускаються з
+# --no-deps (scripts/drill, scripts/migrate): інакше docker compose run
+# запустив би зупинене для навчальної відмови сховище.
+x-tools-env: &tools-env
+  MONGO_URI: mongodb://mongos:27017,mongos-2:27017
+  MONGO_DATABASE: dnd
+  SEARCH_URL: http://elasticsearch:9200
+  GRAPH_URI: bolt://neo4j:7687
+  CACHE_URL: redis://redis:6379
+  QUEUE_URL: redis://redis:6379
+  LOG_STREAM_URL: redis://redis:6379
+  SHARD_COUNT: "3"
+  LOG_DIR: /app/logs
+  LOG_LEVEL: ${LOG_LEVEL:-}
+  QUEUE_LIMIT: "50"
+  DEFAULT_RATE: "100"
+  API_URL: http://api:8000
+  ACCOUNTS_STORE: ${ACCOUNTS_STORE:-postgres}
+  POSTGRES_URL: postgresql://${POSTGRES_USER:-dnd}:${POSTGRES_PASSWORD:-dnd}@postgres:5432,postgres-replica:5432/${POSTGRES_DB:-dnd}
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_DATABASE: analytics
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dnd}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dnd}
+  MONGO_REPLICAS: ${MONGO_REPLICAS:-1}
+  MONGO_READ_PREFERENCE: ${MONGO_READ_PREFERENCE:-primaryPreferred}
+
 services:
   tools:
     build: .
@@ -21,20 +51,7 @@ services:
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     entrypoint: ["python", "-m"]
     networks: [backend]
-    environment:
-      MONGO_URI: mongodb://mongos:27017
-      MONGO_DATABASE: dnd
-      SEARCH_URL: http://elasticsearch:9200
-      GRAPH_URI: bolt://neo4j:7687
-      CACHE_URL: redis://redis:6379
-      QUEUE_URL: redis://redis:6379
-      LOG_STREAM_URL: redis://redis:6379
-      SHARD_COUNT: "3"
-      LOG_DIR: /app/logs
-      LOG_LEVEL: ${LOG_LEVEL:-}
-      QUEUE_LIMIT: "50"
-      DEFAULT_RATE: "100"
-      API_URL: http://api:8000
+    environment: *tools-env
     volumes:
       - ./tools:/app/tools:ro
       - ./logs:/app/logs
@@ -58,7 +75,7 @@ services:
     entrypoint: ["sh", "/app/tools/run_integration_tests.sh"]
     networks: [backend]
     environment:
-      MONGO_URI: mongodb://mongos:27017
+      MONGO_URI: mongodb://mongos:27017,mongos-2:27017
       MONGO_DATABASE: dnd_test_default
       SEARCH_URL: http://elasticsearch:9200
       GRAPH_URI: bolt://neo4j:7687
@@ -69,6 +86,12 @@ services:
       LOG_DIR: /tmp/dnd-test-logs
       QUEUE_LIMIT: "50"
       DEFAULT_RATE: "100"
+      # окремі тестові бази: тести створюють і очищують їх самі
+      POSTGRES_URL: postgresql://${POSTGRES_USER:-dnd}:${POSTGRES_PASSWORD:-dnd}@postgres:5432,postgres-replica:5432/dnd_test
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: analytics_test
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dnd}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dnd}
     volumes:
       - ./tools:/app/tools:ro
       - ./tests:/app/tests:ro
@@ -85,3 +108,33 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  # Резервні копії й відновлення (scripts/backup, етап 21): ті самі образи, що й
+  # сховища, — у них є mongodump/mongorestore і pg_dump/pg_restore. Копії — у backups/
+  backup-mongo:
+    image: mongo:8.0
+    networks: [backend]
+    entrypoint: ["sh", "/backup/mongo.sh"]
+    environment:
+      MONGO_URI: mongodb://mongos:27017,mongos-2:27017
+      MONGO_DATABASE: dnd
+    volumes:
+      - ./docker/backup:/backup:ro
+      - ./backups:/backups
+
+  backup-postgres:
+    image: postgres:17
+    networks: [backend]
+    entrypoint: ["sh", "/backup/postgres.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dnd}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dnd}
+      POSTGRES_DB: ${POSTGRES_DB:-dnd}
+      PG_HOSTS: postgres:5432,postgres-replica:5432
+    volumes:
+      - ./docker/backup:/backup:ro
+      - ./backups:/backups

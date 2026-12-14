@@ -26,9 +26,11 @@ from app.presentation.rest.controllers import (
     CardController,
     ErrorTranslator,
     LogController,
+    MigrationController,
     SearchController,
     ShardController,
     StatisticsController,
+    SystemController,
     log_query,
 )
 from app.presentation.stream import LogStream, StatsStream
@@ -70,10 +72,49 @@ class ErrorResponseMiddleware:
             await JSONResponse(body, status_code=status)(scope, receive, send)
 
 
+def revalidated(files: Any) -> Any:
+    """Обгортка ASGI для статичних файлів: відповіді дістають `Cache-Control: no-cache`.
+
+    Браузер зберігає файл, але перед кожним використанням питає сервер
+    (за ETag; файл не змінився — відповідь 304 без тіла). Без заголовка браузер
+    сам вирішує, як довго файл «свіжий» (евристика: десята частина часу від
+    його зміни), і після оновлення образу годинами показує стару сторінку, хоча
+    API уже новий: здається, що `scripts\\start.ps1 -Build` нічого не змінив.
+    """
+
+    async def app(scope: dict, receive: Any, send: Any) -> None:
+        async def send_revalidated(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                if not any(name.lower() == b"cache-control" for name, _ in headers):
+                    headers.append((b"cache-control", b"no-cache"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await files(scope, receive, send_revalidated)
+
+    return app
+
+
 class RateRequest(BaseModel):
     """Тіло POST /api/rate; діапазон 10–5000 перевіряє сценарій."""
 
     documents_per_second: int
+
+
+class StepDownRequest(BaseModel):
+    """Тіло POST /api/admin/replication/stepdown: набір реплік (cfg, shard1…shard3)."""
+
+    replica_set: str
+
+
+class MigrationRequest(BaseModel):
+    """Тіло POST /api/admin/migrations: план, «з нуля» чи лише звірка."""
+
+    plan: str
+    restart: bool = False
+    verify_only: bool = False
+    sample_size: int = 200
 
 
 class ShardsRequest(BaseModel):
@@ -167,6 +208,13 @@ class RouteRegistry:
         ("POST", "/api/admin/purge", "AdminDataController → DeleteDataUseCase (admin)"),
         ("GET", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
         ("POST", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
+        ("GET", "/api/system", "SystemController → GetSystemStateUseCase"),
+        ("GET", "/api/health", "SystemController → GetSystemStateUseCase"),
+        ("GET", "/api/health/live", "процес API відповідає (перевірка контейнера)"),
+        ("POST", "/api/admin/replication/stepdown", "SystemController → ManageReplicationUseCase (admin)"),
+        ("POST", "/api/admin/replication/promote", "SystemController → ManageReplicationUseCase (admin)"),
+        ("GET", "/api/admin/migrations", "MigrationController → MigrateDataUseCase (admin)"),
+        ("POST", "/api/admin/migrations", "MigrationController → MigrateDataUseCase (admin)"),
         ("GET", "/", "статичні файли"),
         ("GET", "/static/…", "статичні файли"),
     )
@@ -184,6 +232,8 @@ class RouteRegistry:
         self._activity: ActivityController | None = None
         self._admin_data: AdminDataController | None = None
         self._shards: ShardController | None = None
+        self._system: SystemController | None = None
+        self._migrations: MigrationController | None = None
         self._errors = ErrorTranslator()
 
     def bind(self, use_cases: Any) -> None:
@@ -203,6 +253,8 @@ class RouteRegistry:
                                             use_cases.download)
         self._admin_data = AdminDataController(use_cases.delete_data)
         self._shards = ShardController(use_cases.configure_shards)
+        self._system = SystemController(use_cases.system_state, use_cases.replication)
+        self._migrations = MigrationController(use_cases.migrate_data)
 
     def register(self, app: FastAPI, data_dir: Path | None = None) -> None:
         """Маршрути таблиці 4.15, статичні файли та переклад помилок.
@@ -297,9 +349,11 @@ class RouteRegistry:
             order: Literal["count", "rating"] = "count",
             limit: int = Query(20, ge=1, le=100),
             refresh: bool = False,
+            engine: Literal["mapreduce", "columnar"] = "mapreduce",
         ) -> dict:
             return await registry._analytics.niches(
-                {"dimension": dimension, "scope": scope, "order": order, "limit": limit, "refresh": refresh})
+                {"dimension": dimension, "scope": scope, "order": order, "limit": limit, "refresh": refresh,
+                 "engine": engine})
 
         @app.get("/api/stats/stream")
         async def stats_stream() -> StreamingResponse:
@@ -445,10 +499,43 @@ class RouteRegistry:
         async def set_shards(body: ShardsRequest, request: Request) -> dict:
             return await registry._shards.assign(body.model_dump(), await actor(request))
 
+        # --- стан системи, реплікація, міграції (етапи 16, 21) ---
+
+        @app.get("/api/system")
+        async def system_state() -> dict:
+            return await registry._system.state()
+
+        @app.get("/api/health")
+        async def health() -> JSONResponse:
+            status, body = await registry._system.health()
+            return JSONResponse(body, status_code=status)
+
+        @app.get("/api/health/live", include_in_schema=False)
+        async def health_live() -> dict:
+            return {"status": "ok"}
+
+        @app.post("/api/admin/replication/stepdown")
+        async def step_down(body: StepDownRequest, request: Request) -> dict:
+            return await registry._system.step_down(body.model_dump(), await actor(request))
+
+        @app.post("/api/admin/replication/promote")
+        async def promote(request: Request) -> dict:
+            return await registry._system.promote(await actor(request))
+
+        @app.get("/api/admin/migrations")
+        async def migrations(request: Request) -> dict:
+            await registry._auth.require(token_of(request), "configure")
+            return await registry._migrations.status()
+
+        @app.post("/api/admin/migrations", status_code=202)
+        async def start_migration(body: MigrationRequest, request: Request) -> dict:
+            await registry._auth.require(token_of(request), "configure")
+            return await registry._migrations.start(body.model_dump())
+
         @app.get("/", include_in_schema=False)
         async def index() -> FileResponse:
-            return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
         if data_dir is not None:
-            app.mount("/static/data", StaticFiles(directory=data_dir), name="data")
-        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+            app.mount("/static/data", revalidated(StaticFiles(directory=data_dir)), name="data")
+        app.mount("/static", revalidated(StaticFiles(directory=STATIC_DIR)), name="static")

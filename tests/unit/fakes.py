@@ -630,7 +630,7 @@ class FakeActivityRepository:
     def _of(self, adventure_id):
         return self.items.setdefault(adventure_id, self._factory(adventure_id=adventure_id))
 
-    async def get(self, adventure_id, reviews_limit=None):
+    async def get(self, adventure_id, reviews_limit=None, fresh=True):
         self._check()
         import copy
 
@@ -822,6 +822,99 @@ class FakeShardLayout:
             self._chunks["adventures"][shard] = base + (1 if position < extra else 0)
 
 
+class FakeClusterInspector:
+    """Стан вузлів для сторінки «Система»: набори реплік з трьох вузлів, два
+    вузли PostgreSQL, решта сховищ; `down` — вузли, які «зупинено» в тесті."""
+
+    MEMBERS = {
+        "cfg": ("mongo-config:27019", "mongo-config-b:27019", "mongo-config-c:27019"),
+        **{f"shard{n}": tuple(f"mongo-shard-{n}{x}:27018" for x in ("", "b", "c")) for n in (1, 2, 3)},
+    }
+
+    def __init__(self) -> None:
+        self.down: set[str] = set()
+        self.primary = {name: hosts[0] for name, hosts in self.MEMBERS.items()}
+        self.pg_primary = "postgres"
+
+    async def routers(self):
+        return [{"host": h, "up": h not in self.down} for h in ("mongos:27017", "mongos-2:27017")]
+
+    async def replica_sets(self):
+        from app.domain.values import ReplicaMember, ReplicaSetStatus
+
+        sets = []
+        for name, primary in self.primary.items():
+            members = []
+            for host in self.MEMBERS[name]:
+                if host in self.down:
+                    members.append(ReplicaMember(host=host, state="(not reachable/healthy)", healthy=False, votes=1))
+                else:
+                    members.append(ReplicaMember(host=host, state="PRIMARY" if host == primary else "SECONDARY",
+                                                 healthy=True, votes=1, lag_seconds=0.0))
+            sets.append(ReplicaSetStatus(name=name, members=tuple(members), role="config" if name == "cfg" else "shard"))
+        return sets
+
+    async def relational(self):
+        from app.domain.values import DatabaseNode
+
+        nodes = []
+        for host in ("postgres", "postgres-replica"):
+            if host in self.down:
+                nodes.append(DatabaseNode(host=host, up=False, role="down"))
+            else:
+                nodes.append(DatabaseNode(host=host, up=True, role="primary" if host == self.pg_primary else "standby"))
+        return nodes
+
+    async def services(self):
+        return {name: {"up": name not in self.down} for name in ("elasticsearch", "neo4j", "redis", "clickhouse")}
+
+
+class FakeReplicationControl:
+    def __init__(self, inspector: FakeClusterInspector) -> None:
+        self._inspector = inspector
+
+    async def step_down(self, replica_set, seconds=30):
+        previous = self._inspector.primary[replica_set]
+        healthy = [h for h in FakeClusterInspector.MEMBERS[replica_set] if h != previous and h not in self._inspector.down]
+        if not healthy:
+            from app.domain.errors import Conflict
+
+            raise Conflict("немає здорового вторинного вузла")
+        self._inspector.primary[replica_set] = healthy[0]
+        return previous
+
+    async def promote_standby(self):
+        from app.domain.errors import Conflict
+
+        if self._inspector.pg_primary not in self._inspector.down:
+            raise Conflict("primary доступний")
+        self._inspector.pg_primary = "postgres-replica"
+        return "postgres-replica"
+
+
+class FakeMigrateData:
+    """Сценарій міграції даних без сховищ: запуски фіксуються."""
+
+    def __init__(self) -> None:
+        self.requests = []
+
+    async def handle(self, request):
+        from datetime import datetime, timezone
+
+        from app.application.dto import MigrationReportDTO, MigrationStepDTO
+
+        request.validate()
+        self.requests.append(request)
+        return MigrationReportDTO(plan=request.plan, source="mongo", target="postgres",
+                                  started_at=datetime.now(timezone.utc), finished_at=datetime.now(timezone.utc),
+                                  steps=[MigrationStepDTO(dataset="users", copied=2, source_count=2, target_count=2)])
+
+    async def status(self):
+        from app.application.dto import MigrationStatusDTO
+
+        return MigrationStatusDTO(history=[{"plan": r.plan} for r in self.requests])
+
+
 def user_use_cases(adventures=None, buffered: bool = False):
     """Сценарії блоків K і E на фейках, що потребують прав (користувачі, видалення,
     шарди); повертає (сценарії, стан). У стані вже є адміністратор admin і
@@ -866,5 +959,18 @@ def user_use_cases(adventures=None, buffered: bool = False):
                                           state.metrics, buffered=buffered),
         delete_data=DeleteDataHandler(state.purge),
         configure_shards=ConfigureShardLayoutHandler(state.shards),
+    )
+    from app.application.commands import ManageReplicationHandler
+    from app.application.queries import GetSystemStateHandler
+    from app.domain.services import ShardKeyService
+
+    state.cluster = FakeClusterInspector()
+    state.system_cache = FakeCacheStore()
+    state.migrations = FakeMigrateData()
+    use_cases.update(
+        system_state=GetSystemStateHandler(state.cluster, state.system_cache, None, None, None, ShardKeyService(3),
+                                           settings={"mongo_replicas": 3, "accounts_store": "postgres"}),
+        replication=ManageReplicationHandler(FakeReplicationControl(state.cluster)),
+        migrate_data=state.migrations,
     )
     return use_cases, state

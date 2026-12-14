@@ -1,26 +1,57 @@
 # Повна топологія системи (таблиця 3.7): шардований кластер документного
-# сховища, пошуковий індекс, графове сховище, Redis і процеси застосунку.
-# Докладно — README, розділ «Повна топологія: шардований кластер».
+# сховища, пошуковий індекс, графове сховище, Redis, реляційне сховище
+# користувачів з реплікацією, стовпцеве сховище аналітики й процеси застосунку.
+# Докладно — README, розділи «Повна топологія: шардований кластер»,
+# «Міграції», «Реплікація», «Ризики й відновлення».
 #
 #   docker compose -f docker-compose.cluster.yml up --build -d
+#   (scripts\start.ps1 -Build; з реплікацією шардів — scripts\start.ps1 -Replicas)
 #
 # Інтерфейс і API — http://127.0.0.1:8000. Генератор і процес запису
 # масштабуються збільшенням кількості контейнерів:
 #   docker compose -f docker-compose.cluster.yml up -d --scale generator=3 --scale ingest-worker=2
 #
+# Профіль replicas додає до кожного шарду й до сервера конфігурації ще два
+# вузли (набори реплік по три вузли, етап 21); без нього набори мають по
+# одному вузлу. Кількість вузлів, яку бачить mongo-init, — MONGO_REPLICAS (1 або 3).
+#
 # Сховища доступні лише в мережі backend; назовні відкрито тільки
 # маршрутизатор mongos і API на 127.0.0.1 (таблиця 4.8). Тому автентифікацію
-# сховищ у цьому локальному стенді вимкнено. Файл config/logging.yaml
-# змонтовано в усі контейнери застосунку лише для читання (п. 4.10).
+# документного сховища в цьому локальному стенді вимкнено; PostgreSQL і
+# ClickHouse мають пароль (змінні POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD у .env).
+# Файл config/logging.yaml змонтовано в усі контейнери застосунку лише для
+# читання (п. 4.10).
+#
+# restart: unless-stopped у сховищ — аварійно зупинений процес (нестача
+# пам'яті, збій) Docker перезапускає сам; зупинений вручну (docker compose
+# stop, навчальна відмова) лишається зупиненим.
 name: dnd-cluster
 
-# Вузол MongoDB: кеш WiredTiger обмежено, бо чотири процеси mongod
+# Вузол MongoDB: кеш WiredTiger обмежено, бо кілька процесів mongod
 # працюють на одній машині й інакше кожен претендував би на половину пам'яті.
-# Розмір кешу шардів — MONGO_WT_CACHE_GB (типово 0,25 ГБ; ручка заміру E2:
-# з ростом колекції індекси перестають уміщатися в кеш і запис сповільнюється)
+# Розмір кешу шардів — MONGO_WT_CACHE_GB (типово 0,25 ГБ — найменше, що
+# дозволяє mongod; ручка заміру E2: з ростом колекції індекси перестають
+# уміщатися в кеш і запис сповільнюється). periodicNoopIntervalSecs=1: шард
+# без записів раз на секунду пише порожню операцію в журнал, тож потік змін
+# через mongos (стовпцеве сховище) не чекає на нього до 10 с.
 x-mongod: &mongod
   image: mongo:8.0
   networks: [backend]
+  restart: unless-stopped
+
+x-shard-health: &shard-health
+  test: ["CMD", "mongosh", "--quiet", "--port", "27018", "--eval", "db.adminCommand('ping').ok"]
+  interval: 5s
+  timeout: 5s
+  retries: 24
+  start_period: 10s
+
+x-config-health: &config-health
+  test: ["CMD", "mongosh", "--quiet", "--port", "27019", "--eval", "db.adminCommand('ping').ok"]
+  interval: 5s
+  timeout: 5s
+  retries: 24
+  start_period: 10s
 
 # Процес застосунку: той самий образ, що й у docker-compose.yml
 x-app: &app
@@ -33,7 +64,9 @@ x-app: &app
     - ./config:/app/config:ro
 
 x-app-env: &app-env
-  MONGO_URI: mongodb://mongos:27017
+  # два маршрутизатори: драйвер розподіляє запити між ними й переходить на
+  # той, що відповідає, якщо один зупинено (етап 21)
+  MONGO_URI: mongodb://mongos:27017,mongos-2:27017
   MONGO_DATABASE: dnd
   SEARCH_URL: http://elasticsearch:9200
   GRAPH_URI: bolt://neo4j:7687
@@ -57,11 +90,52 @@ x-app-env: &app-env
   # інтервал оновлення пошукових індексів: порожньо — 1 с рушія; під довгим
   # інтенсивним записом — 5s…30s (менше сегментів і злиттів, ручка E2)
   SEARCH_REFRESH_INTERVAL: ${SEARCH_REFRESH_INTERVAL:-}
-  # лічильник завантажень (блок K): direct — $inc на кожне завантаження,
-  # buffered — приріст у Redis і скидання пакетом раз на 2 с
+  # лічильник завантажень (блок K): direct — приріст у сховище на кожне
+  # завантаження, buffered — приріст у Redis і скидання пакетом раз на 2 с
   ACTIVITY_COUNTERS: ${ACTIVITY_COUNTERS:-direct}
   # тривалість сеансу після входу, секунди
   AUTH_SESSION_TTL_SECONDS: ${AUTH_SESSION_TTL_SECONDS:-86400}
+  # користувачі, лайки й відгуки (етап 16): postgres — реляційне сховище,
+  # mongo — документне (як до міграції; зворотний план — tools.migrate)
+  ACCOUNTS_STORE: ${ACCOUNTS_STORE:-postgres}
+  # обидва вузли PostgreSQL: запис іде на той, що приймає запис (primary),
+  # читання з репліки — на standby; після перемикання — на новий primary
+  POSTGRES_URL: postgresql://${POSTGRES_USER:-dnd}:${POSTGRES_PASSWORD:-dnd}@postgres:5432,postgres-replica:5432/${POSTGRES_DB:-dnd}
+  # стовпцеве сховище аналітики (п. 4.12)
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_DATABASE: analytics
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dnd}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dnd}
+  # скільки вузлів у кожному наборі реплік (1 або 3) — для сторінки «Система»
+  MONGO_REPLICAS: ${MONGO_REPLICAS:-1}
+  # звідки читає аналітика: secondaryPreferred — вторинні вузли шардів, якщо вони є
+  MONGO_ANALYTICS_READ: ${MONGO_ANALYTICS_READ:-secondaryPreferred}
+  # звідки читають картки й пошук: primaryPreferred — під час виборів нового
+  # первинного вузла читання йде з вторинного й не зупиняється
+  MONGO_READ_PREFERENCE: ${MONGO_READ_PREFERENCE:-primaryPreferred}
+
+x-postgres: &postgres
+  image: postgres:17
+  networks: [backend]
+  restart: unless-stopped
+  # спільний сценарій вузла: роль визначається станом даних і сусіда (етап 21)
+  # bash явно: біт виконання файлу з тому Windows не гарантовано; журнал вузла
+  # дублюється в logs/postgres-<вузол>.log
+  entrypoint: ["bash", "/ha/ha-entrypoint.sh"]
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h localhost -U ${POSTGRES_USER:-dnd} -d ${POSTGRES_DB:-dnd}"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 20s
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: ${POSTGRES_USER:-dnd}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dnd}
+  POSTGRES_DB: ${POSTGRES_DB:-dnd}
+  # синхронна реплікація: PG_SYNC_STANDBY='FIRST 1 (*)' — підтвердження коміту
+  # чекає standby (RPO 0 при втраті primary, але без standby запис стоїть)
+  PG_SYNC_STANDBY: ${PG_SYNC_STANDBY:-}
 
 services:
   # ---------------- документне сховище: шардований кластер ----------------
@@ -72,44 +146,108 @@ services:
               "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
     volumes:
       - config-data:/data/configdb
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--port", "27019", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
-      timeout: 5s
-      retries: 24
-      start_period: 10s
+    healthcheck: *config-health
+
+  mongo-config-b:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--configsvr", "--replSet", "cfg", "--port", "27019",
+              "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes:
+      - config-b-data:/data/configdb
+    healthcheck: *config-health
+
+  mongo-config-c:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--configsvr", "--replSet", "cfg", "--port", "27019",
+              "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes:
+      - config-c-data:/data/configdb
+    healthcheck: *config-health
 
   mongo-shard-1:
     <<: *mongod
-    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard1-data:/data/db
-    healthcheck: &shard-health
-      test: ["CMD", "mongosh", "--quiet", "--port", "27018", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
-      timeout: 5s
-      retries: 24
-      start_period: 10s
+    healthcheck: *shard-health
+
+  mongo-shard-1b:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard1b-data:/data/db
+    healthcheck: *shard-health
+
+  mongo-shard-1c:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard1c-data:/data/db
+    healthcheck: *shard-health
 
   mongo-shard-2:
     <<: *mongod
-    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard2-data:/data/db
     healthcheck: *shard-health
 
+  mongo-shard-2b:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard2b-data:/data/db
+    healthcheck: *shard-health
+
+  mongo-shard-2c:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard2c-data:/data/db
+    healthcheck: *shard-health
+
   mongo-shard-3:
     <<: *mongod
-    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27018",
-              "--bind_ip_all", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
     volumes:
       - shard3-data:/data/db
     healthcheck: *shard-health
 
-  # Маршрутизатор приймає з'єднання, коли набір реплік сервера
-  # конфігурації ініціалізовано, тож стає здоровим після mongo-init
+  mongo-shard-3b:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard3b-data:/data/db
+    healthcheck: *shard-health
+
+  mongo-shard-3c:
+    <<: *mongod
+    profiles: ["replicas"]
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27018", "--bind_ip_all",
+              "--setParameter", "periodicNoopIntervalSecs=1", "--wiredTigerCacheSizeGB", "${MONGO_WT_CACHE_GB:-0.25}"]
+    volumes:
+      - shard3c-data:/data/db
+    healthcheck: *shard-health
+
+  # Маршрутизатори приймають з'єднання, коли набір реплік сервера
+  # конфігурації ініціалізовано, тож стають здоровими після mongo-init.
+  # Другий маршрутизатор не має власного стану (метадані — на сервері
+  # конфігурації): відмова одного не зупиняє застосунок
   mongos:
     <<: *mongod
     command: ["mongos", "--configdb", "cfg/mongo-config:27019", "--port", "27017", "--bind_ip_all"]
@@ -118,18 +256,31 @@ services:
     depends_on:
       mongo-config:
         condition: service_healthy
-    healthcheck:
+    healthcheck: &mongos-health
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 5s
       timeout: 5s
       retries: 60
       start_period: 20s
 
-  # Одноразове налаштування: набори реплік, шарди, зони, шардування
-  # колекції пригод. Повторний запуск нічого не змінює.
-  mongo-init:
+  mongos-2:
     <<: *mongod
+    command: ["mongos", "--configdb", "cfg/mongo-config:27019", "--port", "27017", "--bind_ip_all"]
+    depends_on:
+      mongo-config:
+        condition: service_healthy
+    healthcheck: *mongos-health
+
+  # Одноразове налаштування: набори реплік (1 або 3 вузли), шарди, зони,
+  # шардування колекцій пригод і активності. Повторний запуск нічого не змінює
+  mongo-init:
+    image: mongo:8.0
+    networks: [backend]
     command: ["mongosh", "--nodb", "--quiet", "/scripts/mongo-init.js"]
+    environment:
+      MONGO_REPLICAS: ${MONGO_REPLICAS:-1}
+      MONGO_REPLICAS_SHRINK: ${MONGO_REPLICAS_SHRINK:-}
+      MONGO_REPLICAS_FORCE: ${MONGO_REPLICAS_FORCE:-}
     volumes:
       - ./docker/mongo-init.js:/scripts/mongo-init.js:ro
     depends_on:
@@ -143,12 +294,38 @@ services:
         condition: service_healthy
       mongos:
         condition: service_started
+      # вузли профілю replicas — лише якщо профіль увімкнено
+      mongo-config-b:
+        condition: service_healthy
+        required: false
+      mongo-config-c:
+        condition: service_healthy
+        required: false
+      mongo-shard-1b:
+        condition: service_healthy
+        required: false
+      mongo-shard-1c:
+        condition: service_healthy
+        required: false
+      mongo-shard-2b:
+        condition: service_healthy
+        required: false
+      mongo-shard-2c:
+        condition: service_healthy
+        required: false
+      mongo-shard-3b:
+        condition: service_healthy
+        required: false
+      mongo-shard-3c:
+        condition: service_healthy
+        required: false
 
   # ---------------- пошуковий індекс, граф, черга й кеш ----------------
 
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:9.5.5
     networks: [backend]
+    restart: unless-stopped
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
@@ -166,6 +343,7 @@ services:
   neo4j:
     image: neo4j:5.26
     networks: [backend]
+    restart: unless-stopped
     environment:
       NEO4J_AUTH: none
       NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP:-512m}
@@ -186,6 +364,7 @@ services:
   redis:
     image: redis:7.4
     networks: [backend]
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redis-data:/data
@@ -195,7 +374,90 @@ services:
       timeout: 5s
       retries: 12
 
+  # ---------------- реляційне сховище користувачів (етапи 16, 21) ----------------
+
+  # Два вузли з потоковою реплікацією WAL: primary приймає запис, standby
+  # застосовує журнал і віддає читання. Початкові ролі — PG_INITIAL_ROLE; після
+  # перемикання (scripts\pg-failover.ps1 promote) старий primary під час
+  # наступного запуску сам перемотує дані (pg_rewind) і стає standby
+  postgres:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      PG_NODE_NAME: postgres
+      PG_PEER: postgres-replica
+      PG_INITIAL_ROLE: primary
+    volumes:
+      - ./docker/postgres:/ha:ro
+      - ./docker/postgres/10-replication.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+      - ./logs:/logs
+      - pg-1-data:/var/lib/postgresql/data
+
+  postgres-replica:
+    <<: *postgres
+    environment:
+      <<: *postgres-env
+      PG_NODE_NAME: postgres-replica
+      PG_PEER: postgres
+      PG_INITIAL_ROLE: standby
+    volumes:
+      - ./docker/postgres:/ha:ro
+      - ./docker/postgres/10-replication.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+      - ./logs:/logs
+      - pg-2-data:/var/lib/postgresql/data
+
+  # ---------------- стовпцеве сховище аналітики (п. 4.12) ----------------
+
+  # ClickHouse: рядки-проєкції пригод, які веде потік змін документного
+  # сховища (процес analytics-sync); пам'ять обмежено конфігурацією
+  # docker/clickhouse/low-memory.xml, системні журнали вимкнено
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    networks: [backend]
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: analytics
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dnd}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dnd}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - ch-data:/var/lib/clickhouse
+      - ./docker/clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$${CLICKHOUSE_USER}\" --password \"$${CLICKHOUSE_PASSWORD}\" --query 'SELECT 1' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
   # ---------------- процеси застосунку ----------------
+
+  # Одноразовий процес міграцій (етап 16): версії схем MongoDB, PostgreSQL і
+  # ClickHouse, а під час першого запуску з ACCOUNTS_STORE=postgres — перенесення
+  # користувачів, лайків і відгуків з MongoDB. Решта процесів чекає на нього.
+  # PostgreSQL і ClickHouse — не умова запуску системи (етап 21): якщо вони
+  # недоступні, migrate завершується з помилкою в журналі, система працює без
+  # них, а процес API застосує їхні міграції, щойно вони відповідатимуть
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    environment: *app-env
+    volumes:
+      - ./logs:/app/logs
+      - ./config:/app/config:ro
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      mongos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_started
 
   # Перевірка запису й читання (п. 4.2); працює з кластером через mongos
   # так само, як з одним вузлом
@@ -218,8 +480,14 @@ services:
     environment: *app-env
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/live', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
     depends_on: &all-stores
-      mongo-init:
+      migrate:
         condition: service_completed_successfully
       mongos:
         condition: service_healthy
@@ -280,14 +548,42 @@ services:
     environment: *app-env
     depends_on: *all-stores
 
+  # Потік змін пригод у стовпцеве сховище (етап 16): початкове завантаження,
+  # далі — зміни за токеном відновлення; після збою продовжує з токена
+  analytics-sync:
+    <<: *app
+    command: ["analytics-sync"]
+    restart: on-failure
+    environment: *app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mongos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_started
+
 networks:
   backend:
 
 volumes:
   config-data:
+  config-b-data:
+  config-c-data:
   shard1-data:
+  shard1b-data:
+  shard1c-data:
   shard2-data:
+  shard2b-data:
+  shard2c-data:
   shard3-data:
+  shard3b-data:
+  shard3c-data:
   es-data:
   neo4j-data:
   redis-data:
+  pg-1-data:
+  pg-2-data:
+  ch-data:

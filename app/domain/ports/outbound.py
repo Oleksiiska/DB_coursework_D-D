@@ -24,11 +24,22 @@ from app.domain.entities import (
 )
 from app.domain.values import (
     ActivityDelta,
+    AnalyticsRow,
+    AnalyticsSyncState,
     CatalogDimension,
     CatalogScope,
+    ChangeBatch,
+    DatabaseNode,
     DocumentKind,
     LogRecord,
     MergedAggregate,
+    MigrationCheckpoint,
+    MigrationDataset,
+    MigrationPlan,
+    MigrationWrite,
+    ReplicaSetStatus,
+    SchemaVersion,
+    StoreKind,
     Page,
     PurgeCriteria,
     QueuedBatch,
@@ -581,8 +592,12 @@ class ActivityRepository(Protocol):
     """Лічильники й відгуки користувачів — окремо від документа пригоди:
     повторна доставка пригоди їх не затирає."""
 
-    async def get(self, adventure_id: str, reviews_limit: int | None = None) -> AdventureActivity | None:
-        """Активність пригоди; reviews_limit — лише останні N відгуків (None — усі)."""
+    async def get(self, adventure_id: str, reviews_limit: int | None = None,
+                  fresh: bool = True) -> AdventureActivity | None:
+        """Активність пригоди; reviews_limit — лише останні N відгуків (None — усі).
+
+        fresh=False — досить трохи застарілих даних (гість не міг щойно нічого
+        змінити): сховище може прочитати з репліки, а не з первинного вузла."""
         ...
 
     async def get_many(self, adventure_ids: Sequence[str]) -> list[AdventureActivity]:
@@ -739,3 +754,182 @@ class ShardLayoutControl(Protocol):
 
     async def assign(self, shards: int) -> ShardLayout:
         ...
+
+
+# --------------------------------------------------------------------------
+# Міграції (етап 16): версії схем і перенесення даних між СУБД
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class SchemaMigrator(Protocol):
+    """Версійні міграції схеми одного сховища.
+
+    Міграції застосовуються по черзі за номером версії, кожна — один раз:
+    сховище веде журнал застосованих разом із контрольними сумами, і зміну
+    файлу вже застосованої міграції видно одразу. Одночасний запуск двох
+    процесів міграції виключено блокуванням у самому сховищі.
+    """
+
+    @property
+    def store(self) -> StoreKind:
+        ...
+
+    async def applied(self) -> list[SchemaVersion]:
+        ...
+
+    async def pending(self) -> list[SchemaVersion]:
+        ...
+
+    async def apply(self) -> list[SchemaVersion]:
+        """Застосовує відсутні міграції; повертає застосовані цим викликом."""
+        ...
+
+
+@runtime_checkable
+class MigrationSource(Protocol):
+    """Звідки переносяться дані: набори плану міграції за зростанням ключа."""
+
+    async def count(self, dataset: MigrationDataset) -> int:
+        ...
+
+    async def batches(self, dataset: MigrationDataset, after: str | None,
+                      size: int) -> AsyncIterator[list[tuple[str, Any]]]:
+        """Пари (ключ, сутність) пакетами за зростанням ключа, починаючи після `after`."""
+        ...
+
+    async def fetch(self, dataset: MigrationDataset, keys: Sequence[str]) -> dict[str, Any]:
+        """Сутності за ключами — для вибіркової звірки з ціллю."""
+        ...
+
+    async def sample_keys(self, dataset: MigrationDataset, size: int) -> list[str]:
+        """Випадкова вибірка ключів набору."""
+        ...
+
+    async def position(self) -> int | None:
+        """Поточний час кластера (для передачі потоку змін після початкового
+        завантаження); None — сховище такого часу не має."""
+        ...
+
+
+@runtime_checkable
+class MigrationTarget(Protocol):
+    """Куди переносяться дані: запис за ключем, тож повтор пакета нічого не дублює."""
+
+    async def write(self, dataset: MigrationDataset, items: Sequence[Any]) -> MigrationWrite:
+        ...
+
+    async def count(self, dataset: MigrationDataset) -> int:
+        ...
+
+    async def fetch(self, dataset: MigrationDataset, keys: Sequence[str]) -> dict[str, Any]:
+        ...
+
+    async def clear(self, dataset: MigrationDataset) -> int:
+        """Очищення набору перед перенесенням «з нуля» (--restart)."""
+        ...
+
+
+@runtime_checkable
+class MigrationLedger(Protocol):
+    """Місця зупинки й підсумки запусків міграції даних."""
+
+    async def load(self, plan: MigrationPlan, dataset: MigrationDataset) -> MigrationCheckpoint | None:
+        ...
+
+    async def save(self, checkpoint: MigrationCheckpoint) -> None:
+        ...
+
+    async def reset(self, plan: MigrationPlan) -> None:
+        ...
+
+    async def record(self, report: Mapping[str, Any]) -> None:
+        """Підсумок завершеного запуску — для журналу міграцій."""
+        ...
+
+    async def history(self, limit: int = 20) -> list[dict[str, Any]]:
+        ...
+
+
+# --------------------------------------------------------------------------
+# Аналітичне сховище й потік змін (п. 4.12)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ChangeFeed(Protocol):
+    """Потік змін документного сховища (change data capture) — пригоди."""
+
+    async def position(self) -> int | None:
+        ...
+
+    async def changes(self, token: str | None, start_at: int | None, batch_size: int,
+                      max_wait_ms: int) -> AsyncIterator[ChangeBatch]:
+        """Пакети змін після `token` (або від часу кластера `start_at`); порожній
+        пакет — змін не було `max_wait_ms` мілісекунд."""
+        ...
+
+
+@runtime_checkable
+class AnalyticsStore(Protocol):
+    """Стовпцеве сховище аналітики: рядки-проєкції пригод і групування ніш."""
+
+    async def write_rows(self, rows: Sequence[AnalyticsRow]) -> int:
+        ...
+
+    async def size(self) -> int:
+        """Скільки пригод у сховищі (без надгробків видалених)."""
+        ...
+
+    async def niche(self, dimension: CatalogDimension, scope: CatalogScope) -> MergedAggregate:
+        ...
+
+    async def load_state(self) -> AnalyticsSyncState | None:
+        ...
+
+    async def save_state(self, state: AnalyticsSyncState) -> None:
+        ...
+
+    async def truncate(self) -> None:
+        ...
+
+
+# --------------------------------------------------------------------------
+# Реплікація й стан вузлів (етап 21)
+# --------------------------------------------------------------------------
+
+
+@runtime_checkable
+class ClusterInspector(Protocol):
+    """Стан вузлів усіх сховищ: набори реплік документного сховища, вузли
+    реляційного з реплікацією, решта сховищ."""
+
+    async def routers(self) -> list[dict[str, Any]]:
+        """Маршрутизатори документного сховища: адреса, доступність, затримка."""
+        ...
+
+    async def replica_sets(self) -> list[ReplicaSetStatus]:
+        """Сервер конфігурації й шарди — набори реплік з членами й ролями."""
+        ...
+
+    async def relational(self) -> list[DatabaseNode]:
+        ...
+
+    async def services(self) -> dict[str, dict[str, Any]]:
+        """Пошуковий рушій, граф, Redis, стовпцеве сховище: доступність і головні числа."""
+        ...
+
+
+@runtime_checkable
+class ReplicationControl(Protocol):
+    """Керування ролями вузлів (дії адміністратора під час демонстрації й відновлення)."""
+
+    async def step_down(self, replica_set: str, seconds: int = 30) -> str:
+        """Первинний вузол набору поступається роллю: набір обирає новий. Повертає
+        адресу вузла, що поступився."""
+        ...
+
+    async def promote_standby(self) -> str:
+        """Standby реляційного сховища стає primary (після втрати primary)."""
+        ...
+

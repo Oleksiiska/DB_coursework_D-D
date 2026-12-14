@@ -121,12 +121,12 @@ function renderRoleStrip() {
   const text = {
     guest: "<b>Ви переглядаєте як гість.</b> Пошук і картки доступні без входу; лайкати, писати відгуки й завантажувати пригоди можуть зареєстровані гравці.",
     user: `<b>Ви — гравець ${who}.</b> Лайки, відгуки й завантаження — на сторінці пригоди. Видаляти дані й керувати системою (швидкість, шарди, журнал) може лише адміністратор.`,
-    admin: `<b>Ви — адміністратор ${who}.</b> Видалити пригоду чи чужий відгук — на сторінці пригоди; видалення за умовами, швидкість генерації й шарди — в Кузні; журнал — окреме вікно.`,
+    admin: `<b>Ви — адміністратор ${who}.</b> Видалити пригоду чи чужий відгук — на сторінці пригоди; видалення за умовами, швидкість генерації й шарди — в Кузні; репліки й міграції — у розділі «Система»; журнал — окреме вікно.`,
   }[role] || "";
   const actions = {
     guest: '<button class="rune small" type="button" data-open-auth="register">Створити акаунт</button><button class="ghost small" type="button" data-open-auth="login">Увійти</button>',
     user: '<button class="ghost small" type="button" data-open-auth="me">Що мені доступно</button>',
-    admin: '<a class="ghost small" href="#/forge?panel=shards">Шарди</a><a class="ghost small" href="#/forge?panel=purge">Видалення даних</a><button class="ghost small" type="button" data-open-auth="me">Мої права</button>',
+    admin: '<a class="ghost small" href="#/forge?panel=shards">Шарди</a><a class="ghost small" href="#/system">Система</a><a class="ghost small" href="#/forge?panel=purge">Видалення даних</a><button class="ghost small" type="button" data-open-auth="me">Мої права</button>',
   }[role] || "";
   strip.className = `role-strip role-${role}`;
   strip.hidden = false;
@@ -149,7 +149,7 @@ const RIGHT_GROUPS = [
   { id: "view", label: "Пошук і перегляд карток, моніторинг", roles: ["guest", "user", "admin"] },
   { id: "play", label: "Лайки, відгуки, завантаження", roles: ["user", "admin"] },
   { id: "delete", label: "Видалення відгуків, пригод і інших даних", roles: ["admin"] },
-  { id: "operate", label: "Швидкість генерації, шарди, журнал подій", roles: ["admin"] },
+  { id: "operate", label: "Швидкість генерації, шарди, репліки, міграції, журнал подій", roles: ["admin"] },
 ];
 const RIGHTS = [
   { group: "view", perm: null, label: "Шукати й дивитися пригоди, монстрів, хроніки, атлас, моніторинг", where: "усі розділи, без входу" },
@@ -158,7 +158,7 @@ const RIGHTS = [
   { group: "play", perm: "download", label: "Завантажувати пригоди", where: "сторінка пригоди → «Завантажити»" },
   { group: "delete", perm: "moderate_reviews", label: "Видаляти чужі відгуки", where: "сторінка пригоди → «Видалити» біля відгуку" },
   { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних»" },
-  { group: "operate", perm: "configure", label: "Міняти швидкість генерації й кількість шардів, що тримають дані", where: "Кузня → «Цільова швидкість» і «Шарди: де лежать дані»" },
+  { group: "operate", perm: "configure", label: "Міняти швидкість генерації й кількість шардів, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість» і «Шарди: де лежать дані»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
   { group: "operate", perm: "view_journal", label: "Читати журнал подій і міняти його рівні", where: "Кузня → «Сервісне вікно: журнал подій»" },
 ];
 const ADMIN_COMMAND = "scripts\\users.ps1 create --login admin --role admin";
@@ -386,9 +386,9 @@ const backButton = '<button class="back" type="button" data-back><svg aria-hidde
 // ---------------------------------------------------------------- маршрутизація
 // Адреси розділів — у частині після «#», тож працюють кнопки «назад» і закладки:
 // #/?q=…&level=… — пошук пригод, #/adventure/<id>, #/bestiary?…, #/monster/<id>,
-// #/chronicles?…, #/character/<id>, #/author/<id>, #/halls, #/atlas?…, #/forge, #/journal?…
+// #/chronicles?…, #/character/<id>, #/author/<id>, #/halls, #/atlas?…, #/forge, #/journal?…, #/system
 const SECTION_OF = { "": "adventures", adventure: "adventures", author: "adventures", bestiary: "bestiary", monster: "bestiary",
-  chronicles: "chronicles", character: "chronicles", halls: "halls", atlas: "atlas", forge: "forge", journal: "forge" };
+  chronicles: "chronicles", character: "chronicles", halls: "halls", atlas: "atlas", forge: "forge", journal: "forge", system: "system" };
 const VIEWS = {};
 let current = { section: null, path: null };
 let lastPointer = null;
@@ -1286,11 +1286,14 @@ VIEWS.halls = {
 // Звіт рахується по всій шардованій колекції пригод: кожен шард групує свою
 // зону ключів (map), застосунок зводить часткові результати (reduce), а
 // вбудована агрегація через mongos на тому самому знімку слугує звіркою.
+// Рушій «стовпцеве сховище» рахує той самий звіт одним запитом до ClickHouse,
+// куди пригоди потрапляють потоком змін MongoDB (етап 16)
 const DIMENSIONS = { tag: "теги", system: "системи", setting: "ігрові світи", tier: "рівні гри", year: "роки видання" };
 const SCOPES = { all: "увесь каталог", collected: "модулі itch.io", generated: "згенеровані пригоди" };
 const TIERS = { 1: "рівні 1–4", 2: "рівні 5–10", 3: "рівні 11–16", 4: "рівні 17–20" };
 const ZONE_COLORS = ["#ff6a1a", "#f2c35b", "#9db8ff", "#9ccf7f", "#e9a08f", "#c9a6ff"];
-const ATLAS_DEFAULTS = { dimension: "tag", scope: "all", order: "count", limit: "20" };
+const ENGINES = { mapreduce: "MapReduce на шардах", columnar: "ClickHouse (стовпці)" };
+const ATLAS_DEFAULTS = { dimension: "tag", scope: "all", order: "count", limit: "20", engine: "mapreduce" };
 const atlas = { chart: null, seq: 0 };
 
 function nicheName(dimension, key) {
@@ -1319,11 +1322,12 @@ VIEWS.atlas = {
         <label class="lab">Частина каталогу${select("scope", SCOPES)}</label>
         <label class="lab">Порядок${select("order", { count: "за кількістю пригод", rating: "за середньою оцінкою" })}</label>
         <label class="lab short">Ніш у звіті${select("limit", { 10: "10", 20: "20", 50: "50", 100: "100" })}</label>
+        <label class="lab">Рушій${select("engine", ENGINES)}</label>
         <div class="go"><button class="rune" type="submit">Показати</button>
           <button class="ghost" type="button" id="atlas-refresh" title="Обчислити заново, не беручи результат із кешу">Перерахувати</button></div>
       </form>
       <section class="slab section"><h2>Як зібрано звіт</h2><div id="atlas-run">${loading}</div></section>
-      <section class="slab section"><h2>Внесок шардів у верхні ніші</h2>
+      <section class="slab section"><h2 id="atlas-chart-title">Внесок шардів у верхні ніші</h2>
         <div class="legend" id="atlas-legend"></div>
         <div class="chartbox atlas-chart"><canvas id="atlas-chart" aria-label="Кількість пригод ніші за шардами"></canvas></div></section>
       <section class="slab section"><h2>Ніші</h2>
@@ -1359,26 +1363,57 @@ VIEWS.atlas = {
 
 async function loadAtlas(params, refresh) {
   const seq = ++atlas.seq;
-  $("atlas-run").innerHTML = '<div class="muted">Шарди рахують свої зони…</div>';
+  const columnar = params.get("engine") === "columnar";
+  $("atlas-run").innerHTML = `<div class="muted">${columnar ? "ClickHouse групує стовпці…" : "Шарди рахують свої зони…"}</div>`;
   if (refresh) params.set("refresh", "true");
   try {
     const report = await api(`/api/analytics/niches?${params}`);
     if (seq !== atlas.seq || !$("atlas-run")) return;
     renderAtlas(report);
   } catch (error) {
-    if (seq === atlas.seq && $("atlas-run")) $("atlas-run").innerHTML = `<div class="error">Звіт не обчислено: ${esc(error.message)}</div>`;
+    if (seq !== atlas.seq || !$("atlas-run")) return;
+    const other = new URLSearchParams(params);
+    other.set("engine", "mapreduce");
+    other.delete("refresh");
+    $("atlas-run").innerHTML = `<div class="error">Звіт не обчислено: ${esc(error.message)}</div>${columnar
+      ? `<p class="muted small">Стовпцеве сховище — проекція каталогу: якщо воно недоступне, той самий звіт рахують шарди MongoDB.
+          <a href="#/atlas?${other}">Порахувати через MapReduce на шардах</a></p>` : ""}`;
   }
+}
+
+function columnarRunHTML(r) {
+  const c = r.columnar || {};
+  const other = new URLSearchParams({ dimension: r.dimension, scope: r.scope, engine: "mapreduce" });
+  const phase = SYNC_PHASES[c.phase] || c.phase || "—";
+  const lag = c.lag_seconds == null ? "відставання невідоме" : c.lag_seconds < 1 ? "не відстає від каталогу" : `відстає на ${fmt1(c.lag_seconds)} с`;
+  return `<div class="mr">
+      <p class="mr-note">Той самий звіт — одним запитом до стовпцевого сховища ClickHouse. Там на кожну пригоду один рядок з готовими стовпцями
+        (теги, система, світ, рівень, рік, оцінка, ціна, тривалість), і групування читає лише потрібні стовпці, а не документи.
+        Рядки потрапляють туди з MongoDB потоком змін, тож звіт може на секунди відставати від каталогу.
+        ${r.cache_hit ? ` <span class="badge gen">з кешу, обчислено ${esc(stamp(r.generated_at))}</span>` : ""}</p>
+      <div class="tablets">
+        <div class="tablet key"><div class="l">запит у ClickHouse</div><div class="v">${ms(c.elapsed_ms)}</div>
+          <div class="s">${fmt(r.documents)} ${plural(r.documents || 0, "пригода", "пригоди", "пригод")} → ${fmt(r.groups_total)} ${plural(r.groups_total || 0, "ніша", "ніші", "ніш")}</div></div>
+        <div class="tablet"><div class="l">потік змін MongoDB → ClickHouse</div><div class="v">${esc(phase)}</div><div class="s">${esc(lag)}</div></div>
+        <div class="tablet"><div class="l">останній застосований пакет змін</div><div class="v">${esc(c.synced_at ? new Date(c.synced_at).toLocaleTimeString("uk-UA") : "—")}</div>
+          <div class="s">${c.rows != null ? `${fmt(c.rows)} рядків у звіті` : ""}</div></div>
+      </div>
+      <div class="mr-check">Порівняйте з <a href="#/atlas?${other}">тим самим звітом через MapReduce на шардах</a>: там видно час map на кожному шарді й
+        reduce у застосунку. ${c.phase === "backfill" ? '<span class="badge gen">триває початкове завантаження — звіт ще неповний</span>' : ""}</div>
+      ${c.error ? `<div class="error">${esc(c.error)}</div>` : ""}
+    </div>`;
 }
 
 function renderAtlas(r) {
   const zones = r.zones || [];
+  if ($("atlas-chart-title")) $("atlas-chart-title").textContent = r.engine === "columnar" ? "Верхні ніші" : "Внесок шардів у верхні ніші";
   const answered = zones.filter((z) => !z.error).length;
   const speedup = r.map_max_ms ? r.map_sum_ms / r.map_max_ms : null;
   const m = r.merged || {};
   const stages = (list) => (list && list.length ? list.map(esc).join(" → ") : "—");
   const verdict = m.matches == null ? '<span class="badge empty">не звірено</span>'
     : m.matches ? '<span class="badge ok">збігається</span>' : '<span class="badge empty">не збігається</span>';
-  $("atlas-run").innerHTML = `
+  $("atlas-run").innerHTML = r.engine === "columnar" ? columnarRunHTML(r) : `
     <div class="mr">
       <p class="mr-note">${r.snapshot ? `Усі зони прочитано на одному знімку даних${r.snapshot_at ? ` — <b>${esc(stamp(r.snapshot_at))}</b>` : ""}
         <span class="muted">(atClusterTime ${esc(r.snapshot)})</span>: нові пригоди, записані під час підрахунку, не потрапляють у жодну зону.`
@@ -1423,7 +1458,8 @@ function renderAtlas(r) {
       <td class="num">${pct(row.collected_share)}</td></tr>`).join("")
     || '<tr><td colspan="13" class="muted">Пригод ще немає: запустіть генератор або завантажте CSV у кузні даних.</td></tr>';
 
-  $("atlas-legend").innerHTML = zones.map((z, i) => `<span><i style="border-color:${ZONE_COLORS[i % ZONE_COLORS.length]}"></i>${esc(z.shard || `зона ${z.index + 1}`)} · ключі ${esc(z.label)}</span>`).join("");
+  $("atlas-legend").innerHTML = r.engine === "columnar" ? `<span><i style="border-color:${ZONE_COLORS[0]}"></i>пригод у ніші (ClickHouse)</span>`
+    : zones.map((z, i) => `<span><i style="border-color:${ZONE_COLORS[i % ZONE_COLORS.length]}"></i>${esc(z.shard || `зона ${z.index + 1}`)} · ключі ${esc(z.label)}</span>`).join("");
   drawAtlasChart(r, rows.slice(0, 15), zones);
 }
 
@@ -1434,13 +1470,15 @@ function drawAtlasChart(r, rows, zones) {
     type: "bar",
     data: {
       labels: rows.map((row) => nicheName(r.dimension, row.key)),
-      datasets: zones.map((z, i) => ({
-        label: z.shard || `зона ${z.index + 1}`,
-        data: rows.map((row) => (row.by_zone || [])[i] || 0),
-        backgroundColor: ZONE_COLORS[i % ZONE_COLORS.length],
-        borderWidth: 0,
-        barPercentage: 0.8,
-      })),
+      datasets: r.engine === "columnar"
+        ? [{ label: "ClickHouse", data: rows.map((row) => row.adventures), backgroundColor: ZONE_COLORS[0], borderWidth: 0, barPercentage: 0.8 }]
+        : zones.map((z, i) => ({
+          label: z.shard || `зона ${z.index + 1}`,
+          data: rows.map((row) => (row.by_zone || [])[i] || 0),
+          backgroundColor: ZONE_COLORS[i % ZONE_COLORS.length],
+          borderWidth: 0,
+          barPercentage: 0.8,
+        })),
     },
     options: {
       indexAxis: "y", locale: "uk-UA", animation: false, responsive: true, maintainAspectRatio: false,
@@ -2204,16 +2242,332 @@ async function setLogLevel(logger, level) {
   }
 }
 
+// ================================================================ СИСТЕМА (вузли, реплікація, відмови — етап 21)
+// Усі вузли сховищ наживо: набори реплік MongoDB (хто первинний, хто відстає), primary і
+// standby PostgreSQL, проекції (Elasticsearch, Neo4j, ClickHouse), Redis, процеси й журнал
+// подій вузлів (коли помічено відмову, хто став первинним, коли вузол повернувся). Сторінка
+// опитує /api/system кожні 2 с, лише поки вона відкрита й вкладка на екрані
+const SYSTEM_POLL_MS = 2000;
+const sys = { timer: null, busy: false, migrationsTimer: null };
+const MEMBER_STATES = {
+  PRIMARY: ["первинний", "primary"], SECONDARY: ["вторинний", "secondary"], STARTUP: ["запускається", "sync"],
+  STARTUP2: ["початкова синхронізація", "sync"], RECOVERING: ["відновлюється", "sync"], ROLLBACK: ["відкат", "sync"],
+  ARBITER: ["арбітр", "secondary"], REMOVED: ["вилучено з набору", "down"], DOWN: ["недоступний", "down"],
+  UNKNOWN: ["невідомо", "down"], "(not reachable/healthy)": ["недоступний", "down"] };
+const SYSTEM_STATUS = { ok: ["усе працює", "ok"], degraded: ["працює з обмеженнями", "warn"], down: ["не працює", "down"] };
+const PG_ROLES = { primary: ["primary · приймає запис", "primary"], standby: ["standby · репліка для читання", "secondary"] };
+const SERVICE_INFO = {
+  elasticsearch: ["Elasticsearch", "пошуковий індекс — проекція каталогу; запис чекає в черзі, якщо він недоступний"],
+  neo4j: ["Neo4j", "граф — рекомендації й зв'язки; запис чекає в черзі, якщо він недоступний"],
+  redis: ["Redis", "черга пакетів, кеш, сеанси, журнал; без нього система стоїть"],
+  clickhouse: ["ClickHouse", "стовпцеве сховище аналітики; без нього Атлас рахує на шардах"] };
+const SYNC_PHASES = { backfill: "початкове завантаження", stream: "потік змін", stopped: "потік змін не працює" };
+const DRILLS = [
+  ["shard", "R2", "Шард цілком", "зона шарда недоступна; решта зон пишеться, документи зони відкладаються й дописуються після повернення", ""],
+  ["shard-primary -Kill", "R1", "Первинний вузол шарда", "вибори ~10 с: запис у зону на мить чекає, читання триває з вторинного; підтверджені записи цілі", "потрібні репліки"],
+  ["network", "R1", "Первинний без мережі", "ізольований вузол сам стає вторинним, більшість обирає новий; після повернення він наздоганяє", "потрібні репліки"],
+  ["step-down", "R1", "Планове перемикання", "кнопка «Поступитися» нижче — те саме без зупинки контейнера", "потрібні репліки"],
+  ["config-primary", "R3", "Первинний сервера конфігурації", "маршрутизація триває з кешу mongos; зміни зон чекають на вибори", "потрібні репліки"],
+  ["mongos", "R4", "Маршрутизатор mongos", "драйвер переходить на mongos-2 — застосунок не помічає", ""],
+  ["postgres-primary", "R5", "Primary PostgreSQL", "вхід і лайки — помилка, читання — зі standby; після «Підвищити standby» запис іде на новий primary", ""],
+  ["postgres-standby", "R6", "Standby PostgreSQL", "читання переходять на primary", ""],
+  ["clickhouse", "R7", "ClickHouse", "Атлас перемикається на MapReduce шардів; потік змін надолужує з токена", ""],
+  ["elasticsearch", "R8", "Elasticsearch", "пошук недоступний, картки працюють; пакети чекають у черзі й дописуються", ""],
+  ["redis", "R10", "Redis", "черга й сеанси недоступні — система стоїть; після запуску дані черги — з AOF", ""],
+];
+
+const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString("uk-UA") : "—");
+const uptime = (s) => (s == null ? "" : s < 120 ? `${fmt(s)} с` : s < 7200 ? `${fmt(s / 60)} хв` : `${fmt1(s / 3600)} год`);
+
+VIEWS.system = {
+  title: () => "Система",
+  html: () => `<div id="sys-root">
+    <div class="forge-head"><div><h1 class="gilded">Система</h1>
+      <p class="lead">Усі вузли сховищ наживо: хто первинний, хто відстає, що впало й коли повернулося. Сторінка оновлюється
+        кожні 2 с — тримайте її відкритою під час навчальної відмови.</p></div>
+      <div class="sys-status" id="sys-status">${loading}</div></div>
+    <div id="sys-problems"></div>
+    <section class="slab section"><div class="section-head"><h2>MongoDB — каталог</h2><span class="muted small" id="sys-mongo-note"></span></div>
+      <div class="sys-nodes" id="sys-routers"></div>
+      <div class="rsets" id="sys-sets"></div>
+      <p class="error small" id="sys-action-error" role="alert"></p>
+      <p class="notice ok small" id="sys-action-done" hidden></p></section>
+    <div class="cols section">
+      <section class="slab"><h2>PostgreSQL — облікові дані</h2><div id="sys-pg"></div></section>
+      <section class="slab"><h2>Проекції й службові сховища</h2><div class="sys-nodes column" id="sys-services"></div></section>
+    </div>
+    <div class="cols section">
+      <section class="slab"><h2>Журнал подій вузлів</h2><div id="sys-events"></div></section>
+      <section class="slab"><h2>Процеси застосунку</h2><div id="sys-procs"></div><div class="dbline" id="sys-queue"></div></section>
+    </div>
+    ${can("configure") ? `<section class="slab section"><h2>Міграції</h2><div id="sys-migrations">${loading}</div></section>` : ""}
+    <section class="slab section"><h2>Як показати відмову й відновлення</h2>${drillGuideHTML()}</section></div>`,
+  after() {
+    leaveView = stopSystemPolling;
+    // обробник на корені розділу: його елемент створюється заново з кожним відкриттям
+    $("sys-root").addEventListener("click", onSystemClick);
+    loadSystem();
+    if (can("configure")) loadMigrations();
+  },
+};
+
+function stopSystemPolling() {
+  clearTimeout(sys.timer);
+  clearTimeout(sys.migrationsTimer);
+  sys.timer = sys.migrationsTimer = null;
+}
+
+async function loadSystem() {
+  clearTimeout(sys.timer);
+  if (!$("sys-status")) return;
+  if (!document.hidden) {
+    try {
+      renderSystem(await api("/api/system"));
+    } catch (error) {
+      $("sys-status").innerHTML = `<span class="sys-badge down">стан невідомий</span><span class="muted small">${esc(error.message)}</span>`;
+    }
+  }
+  if ($("sys-status")) sys.timer = setTimeout(loadSystem, SYSTEM_POLL_MS);
+}
+
+function renderSystem(s) {
+  const [text, cls] = SYSTEM_STATUS[s.status] || [s.status, "warn"];
+  $("sys-status").innerHTML = `<span class="sys-badge ${cls}">${esc(text)}</span><span class="muted small">зріз о ${esc(clock(s.taken_at))}</span>`;
+  $("sys-problems").innerHTML = s.problems.length
+    ? `<div class="notice warn"><b>Що зараз не так</b><ul class="sys-list">${s.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>`
+    : '<div class="notice ok">Проблем не помічено: вузли відповідають, кожен набір реплік має первинний вузол і кворум.</div>';
+  const set = s.settings || {};
+  $("sys-mongo-note").textContent = `${set.mongo_replicas === 3 ? "набори реплік по 3 вузли" : "по 1 вузлу в наборі — scripts\\replicas.ps1 on дасть по 3"}`
+    + ` · запис підтверджує більшість (w: ${set.write_concern || "majority"}) · читання карток — ${set.read_preference || "primaryPreferred"}`;
+  $("sys-routers").innerHTML = (s.routers || []).map((r) => `<div class="node ${r.up ? "up" : "down"}"><i></i><b>${esc(r.host)}</b>
+    <span>${r.up ? "маршрутизатор працює" : "маршрутизатор недоступний"}</span></div>`).join("");
+  $("sys-sets").innerHTML = (s.replica_sets || []).map(replicaSetHTML).join("") || '<p class="muted">Наборів реплік не видно: MongoDB не відповідає.</p>';
+  $("sys-pg").innerHTML = postgresHTML(s.relational || []);
+  $("sys-services").innerHTML = servicesHTML(s.services || {}, s.analytics || {});
+  $("sys-events").innerHTML = eventsHTML(s.events || []);
+  $("sys-procs").innerHTML = processesHTML(s.processes || []);
+  const q = s.queue || {};
+  $("sys-queue").innerHTML = `Черга: <b>${fmt(q.depth)}</b> ${plural(q.depth || 0, "пакет", "пакети", "пакетів")} чекає на запис`
+    + (q.deferred_documents ? ` · відкладено <b>${fmt(q.deferred_documents)}</b> документів недоступних зон` : "");
+}
+
+function replicaSetHTML(rs) {
+  const title = rs.role === "config" ? "сервер конфігурації" : `${rs.name}${rs.zone ? ` · ${rs.zone.replace("zone", "зона ")}` : ""}`;
+  const range = rs.role === "config" ? "метадані кластера: зони, фрагменти, шарди" : `ключі розподілу ${rs.range || "—"}`;
+  const healthy = rs.members.filter((m) => m.healthy).length;
+  const state = !rs.writable ? ["запис стоїть", "down"] : healthy < rs.members.length ? ["запис іде, вузол відсутній", "warn"] : ["запис іде", "ok"];
+  const action = can("configure") && rs.members.length > 1 && rs.primary
+    ? `<button class="ghost tiny" type="button" data-stepdown="${esc(rs.name)}"${sys.busy ? " disabled" : ""}
+        title="Первинний поступається на 30 с; решта обирає новий — показ виборів без зупинки контейнера">Поступитися</button>` : "";
+  return `<div class="rset ${state[1]}">
+    <div class="rset-head"><div><b>${esc(title)}</b><small>${esc(range)}</small></div><span class="sys-badge ${state[1]}">${state[0]}</span></div>
+    <ul class="members">${rs.members.map(memberHTML).join("")}</ul>
+    <div class="rset-foot"><span>кворум ${healthy} з ${rs.members.length}${rs.members.length > 1 ? ` (більшість — ${rs.majority})` : ""}</span>${action}</div>
+    ${rs.error ? `<p class="error small">${esc(rs.error)}</p>` : ""}</div>`;
+}
+
+function memberHTML(m) {
+  const [label, cls] = MEMBER_STATES[m.state] || [m.state, m.healthy ? "secondary" : "down"];
+  const notes = [];
+  if (m.state === "SECONDARY" && m.lag_seconds != null) notes.push(m.lag_seconds < 1 ? "не відстає" : `відстає ${fmt1(m.lag_seconds)} с`);
+  if (m.healthy && m.uptime_seconds != null) notes.push(`працює ${uptime(m.uptime_seconds)}`);
+  if (!m.healthy && m.message) notes.push(m.message);
+  return `<li class="member ${cls}"><i></i><span class="host">${esc(m.host.split(":")[0])}</span><span class="role">${esc(label)}</span>
+    <small>${esc(notes.join(" · "))}</small></li>`;
+}
+
+function postgresHTML(nodes) {
+  if (!nodes.length) return '<p class="muted">PostgreSQL не налаштовано: облікові дані — у MongoDB (ACCOUNTS_STORE=mongo).</p>';
+  const primaries = nodes.filter((n) => n.up && n.role === "primary").length;
+  const items = nodes.map((n) => {
+    const [label, cls] = n.up ? (PG_ROLES[n.role] || [n.role, "secondary"]) : ["недоступний", "down"];
+    const notes = [];
+    if (n.up && n.role === "standby") notes.push(`відставання ${bytes(n.lag_bytes)}${n.lag_seconds != null ? `, ${fmt1(n.lag_seconds)} с` : ""}`);
+    if (n.up && n.role === "primary" && n.sync_state) notes.push(`реплікація ${n.sync_state === "sync" ? "синхронна" : "асинхронна"}`);
+    if (n.timeline != null) notes.push(`лінія часу ${n.timeline}`);
+    if (n.message) notes.push(n.message);
+    return `<div class="node ${cls}"><i></i><b>${esc(n.host)}</b><span>${esc(label)}</span><small>${esc(notes.join(" · "))}</small></div>`;
+  }).join("");
+  const promote = can("configure") ? `<div class="sys-actions"><button class="${primaries ? "ghost" : "rune"} small" type="button" data-promote${primaries || sys.busy ? " disabled" : ""}
+      title="${primaries ? "Primary доступний: підвищення standby дало б два primary" : "Зробити standby новим primary"}">Підвищити standby</button></div>` : "";
+  return `<div class="sys-nodes">${items}</div>${promote}
+    <p class="muted small">Запис — на primary, списки й лічильники для гостей — зі standby. Автоматичного перемикання немає свідомо: з двома
+      вузлами без третього не відрізнити падіння primary від розриву мережі, а помилка дала б два primary. Тож якщо primary впав, рішення за
+      адміністратором; старий primary після запуску сам перемотує дані (pg_rewind) і стає standby.</p>`;
+}
+
+function servicesHTML(services, analytics) {
+  return Object.entries(SERVICE_INFO).filter(([name]) => services[name]).map(([name, [title, role]]) => {
+    const st = services[name];
+    const notes = [];
+    let cls = st.up ? "up" : "down";
+    if (name === "elasticsearch" && st.up) {
+      notes.push(`стан ${st.status}`);
+      if (st.unassigned) notes.push(`нерозподілених шардів індексу ${st.unassigned}`);
+      if (st.status === "red") cls = "down";
+    }
+    if (name === "redis" && st.up) notes.push(`AOF ${st.aof ? "увімкнено" : "вимкнено"}`, `пам'ять ${bytes(st.used_memory)}`);
+    if (name === "clickhouse") {
+      if (st.up) notes.push(`рядків ${fmt(st.rows_raw)}`);
+      let sync = SYNC_PHASES[analytics.phase] || analytics.phase || "—";
+      if (analytics.phase === "stream") sync += analytics.caught_up ? ", наздогнав" : analytics.lag_seconds != null ? `, відстає ${fmt1(analytics.lag_seconds)} с` : "";
+      if (analytics.events_per_second) sync += `, ${fmt1(analytics.events_per_second)} змін/с`;
+      notes.push(sync);
+      if (st.up && analytics.phase === "stopped") cls = "warn";
+    }
+    if (!st.up && st.error) notes.push(st.error);
+    return `<div class="node ${cls}"><i></i><b>${title}</b><span>${st.up ? "працює" : "недоступний"}</span>
+      <small>${esc(notes.join(" · "))}</small><small class="role-note">${esc(role)}</small></div>`;
+  }).join("");
+}
+
+function eventsHTML(events) {
+  if (!events.length) return '<p class="muted">Змін ще не було. Зупиніть вузол — тут з\'явиться, коли це помічено, хто став первинним і коли вузол повернувся.</p>';
+  return `<ol class="sys-feed">${events.map((e) => `<li class="${e.level === "warning" ? "warn" : ""}"><time>${esc(clock(e.at))}</time>
+    <b>${esc(e.component)}</b><span>${esc(e.change)}</span></li>`).join("")}</ol>`;
+}
+
+// Процеси, що працюють разово (міграції, завантаження CSV, службові засоби): мовчання після
+// завершення — норма, а не відмова, тож вони сірі, а не червоні
+const ONE_SHOT = new Set(["migrate", "csv", "crawler", "storage-check", "drill", "rebuild", "purge", "users", "zones", "failover",
+  "shard-bench", "long-run", "prepare"]);
+const ago = (seconds) => (seconds < 120 ? `${fmt(seconds)} с` : seconds < 7200 ? `${fmt(seconds / 60)} хв` : `${fmt1(seconds / 3600)} год`);
+
+function processesHTML(list) {
+  if (!list.length) return '<p class="muted">Процеси ще не надсилали сигналу живості.</p>';
+  const state = (p) => (p.alive ? ["up", "живий"] : ONE_SHOT.has(p.process) ? ["done", `завершився ${ago(p.seconds_ago)} тому`]
+    : ["down", `мовчить ${ago(p.seconds_ago)}`]);
+  return `<div class="procs">${list.map((p) => {
+    const [cls, text] = state(p);
+    return `<div class="proc ${cls}"><i></i><b>${esc(p.process)}</b><small>${esc(text)}${p.host ? ` · ${esc(p.host)}` : ""}</small></div>`;
+  }).join("")}</div>`;
+}
+
+function drillGuideHTML() {
+  return `<p class="muted small">Кожен сценарій — одна команда в PowerShell з теки проєкту. Скрипт у фоні двічі на секунду пише й читає пригоду в кожній
+      зоні, пише лайк і читає з репліки PostgreSQL, звертається до API; ламає вузол, повертає його й друкує звіт: скільки тривала перерва кожної
+      операції і чи не втрачено жодного підтвердженого запису. Тут, на цій сторінці, тим часом видно вибори й події.</p>
+    <div class="table-scroll"><table class="drills"><thead><tr><th>Команда</th><th>Ризик</th><th>Що відмовляє</th><th>Що побачите</th></tr></thead>
+    <tbody>${DRILLS.map(([cmd, risk, what, see, need]) => `<tr><td><code>scripts\\drill.ps1 -Scenario ${esc(cmd)}</code>${need ? `<br><span class="muted small">${esc(need)}: scripts\\replicas.ps1 on</span>` : ""}</td>
+      <td>${risk}</td><td>${esc(what)}</td><td>${esc(see)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="muted small">Реєстр ризиків і порядок відновлення для кожного — docs\\RISKS.md; звіти замірів — logs\\drills\; резервні копії —
+      <code>scripts\\backup.ps1</code>, перебудова проекцій — <code>scripts\\rebuild.ps1</code>.</p>`;
+}
+
+async function onSystemClick(event) {
+  const stepdown = event.target.closest("[data-stepdown]");
+  const promote = event.target.closest("[data-promote]");
+  const migrate = event.target.closest("[data-migrate]");
+  if (stepdown) {
+    const name = stepdown.dataset.stepdown;
+    if (!confirm(`Первинний вузол ${name} поступиться на 30 с, решта вузлів обере новий. Запис у цей набір на кілька секунд чекатиме на вибори (драйвер повторить спробу). Продовжити?`)) return;
+    await systemAction(() => api("/api/admin/replication/stepdown", jsonBody({ replica_set: name })));
+  } else if (promote) {
+    if (!confirm("Підвищити standby PostgreSQL до primary? Робіть це, лише якщо primary справді впав: старий primary після запуску повернеться як standby й відкине записи, яких standby не отримав.")) return;
+    await systemAction(() => api("/api/admin/replication/promote", jsonBody({})));
+  } else if (migrate) {
+    const plan = migrate.dataset.migrate;
+    const verifyOnly = migrate.dataset.verify === "1";
+    if (!verifyOnly && !confirm(`Запустити перенесення ${plan}? Наявні в цілі записи перезаписуються за ключем; перерване перенесення продовжиться з місця зупинки.`)) return;
+    try {
+      const result = await api("/api/admin/migrations", jsonBody({ plan, verify_only: verifyOnly }));
+      $("sys-migrate-error").textContent = result.started ? "" : result.message || "";
+      loadMigrations();
+    } catch (error) {
+      $("sys-migrate-error").textContent = `Не запущено: ${error.message}`;
+    }
+  }
+}
+
+async function systemAction(call) {
+  sys.busy = true;
+  $("sys-action-error").textContent = "";
+  try {
+    const result = await call();
+    const done = $("sys-action-done");
+    done.textContent = result.message;
+    done.hidden = false;
+    setTimeout(() => { if ($("sys-action-done")) $("sys-action-done").hidden = true; }, 15000);
+  } catch (error) {
+    $("sys-action-error").textContent = `Не виконано: ${error.message}`;
+  } finally {
+    sys.busy = false;
+    loadSystem();
+  }
+}
+
+// Міграції: версії схем трьох сховищ, місця зупинки планів перенесення й останні запуски.
+// Запуск — у фоні процесу API; поки триває, панель опитує стан кожні 2 с
+const PLAN_LABELS = { "accounts-to-postgres": "облікові дані MongoDB → PostgreSQL", "accounts-to-mongo": "облікові дані PostgreSQL → MongoDB (відкат)",
+  "adventures-to-clickhouse": "пригоди → ClickHouse (робить analytics-sync)" };
+
+async function loadMigrations() {
+  clearTimeout(sys.migrationsTimer);
+  if (!$("sys-migrations")) return;
+  try {
+    const m = await api("/api/admin/migrations");
+    if (!$("sys-migrations")) return;
+    $("sys-migrations").innerHTML = migrationsHTML(m);
+    if (m.running) sys.migrationsTimer = setTimeout(loadMigrations, SYSTEM_POLL_MS);
+  } catch (error) {
+    $("sys-migrations").innerHTML = `<p class="error">Стан міграцій недоступний: ${esc(error.message)}</p>`;
+  }
+}
+
+function migrationsHTML(m) {
+  const stores = (m.schema?.stores || []).map((s) => {
+    const last = s.applied.length ? s.applied[s.applied.length - 1] : null;
+    return `<div class="tablet"><div class="l">схема ${esc(s.store)}</div><div class="v">${last ? `v${last.version}` : "—"}</div>
+      <div class="s">${s.error ? `<span class="sys-warn">${esc(s.error)}</span>` : last ? esc(`${last.name}, ${stamp(last.applied_at)}`) : "міграцій ще немає"}</div>
+      ${s.pending.length ? `<div class="s warn">очікують: ${s.pending.map((v) => esc(`${v.version} ${v.name}`)).join(", ")}</div>` : ""}</div>`;
+  }).join("");
+  const points = m.checkpoints.map((c) => `<tr><td>${esc(PLAN_LABELS[c.plan] || c.plan)}</td><td>${esc(c.dataset)}</td>
+    <td class="num">${fmt(c.copied)}</td><td class="num">${fmt(c.skipped)}</td>
+    <td>${c.finished_at ? `завершено ${esc(stamp(c.finished_at))}` : `<span class="sys-warn">зупинено після ${esc(c.last_key)}</span>`}</td></tr>`).join("");
+  const history = m.history.slice(0, 5).map((h) => `<li>${esc(stamp(h.started_at))} · ${esc(PLAN_LABELS[h.plan] || h.plan)} —
+    ${h.ok ? '<span class="badge ok">звірка збіглася</span>' : `<span class="badge empty">${esc(h.error || "звірка не збіглася")}</span>`}
+    <span class="muted small">${(h.steps || []).map((s) => esc(`${s.dataset}: ${fmt(s.copied)} за ${fmt1(s.elapsed_ms / 1000)} с`)).join("; ")}</span></li>`).join("");
+  const last = m.last;
+  const busy = m.running ? " disabled" : "";
+  return `<div class="tablets">${stores}</div>
+    <p class="muted small">Схеми застосовує процес migrate під час кожного запуску системи; перше перенесення облікових даних у PostgreSQL — теж він.
+      Тут можна повторити перенесення або лише звірити кількості й вибірку записів у джерелі та цілі.</p>
+    <div class="sys-actions">
+      <button class="ghost small" type="button" data-migrate="accounts-to-postgres" data-verify="1"${busy}>Звірити MongoDB і PostgreSQL</button>
+      <button class="ghost small" type="button" data-migrate="accounts-to-postgres"${busy}>Перенести облікові дані в PostgreSQL</button>
+      ${m.running ? '<span class="badge gen">перенесення триває…</span>' : ""}</div>
+    <p class="error small" id="sys-migrate-error" role="alert"></p>
+    ${last ? `<div class="notice ${last.error ? "warn" : "ok"}">${last.error ? `Останній запуск: ${esc(last.error)}`
+      : `Останній запуск: ${esc(PLAN_LABELS[last.plan] || last.plan)} — ${(last.steps || []).map((s) => esc(`${s.dataset} ${fmt(s.copied)}, джерело ${fmt(s.source_count)} / ціль ${fmt(s.target_count)}`)).join("; ")}`}</div>` : ""}
+    ${points ? `<div class="table-scroll"><table><thead><tr><th>План</th><th>Набір</th><th class="num">Перенесено</th><th class="num">Пропущено</th><th>Стан</th></tr></thead><tbody>${points}</tbody></table></div>` : ""}
+    ${history ? `<h3>Останні запуски</h3><ul class="sys-list">${history}</ul>` : ""}`;
+}
+
+// Браузер тримає не більше шести з'єднань з однією адресою сервера, і вони
+// спільні для всіх вкладок. Потік стану не закінчується, тож він відкритий лише
+// у вкладці на екрані: у фоновій його закрито, а при поверненні відкрито знову.
+// Інакше шість відкритих вкладок займали б усі шість з'єднань, і пошук не дійшов
+// би до сервера: на сторінці «Шукаємо…» без кінця, хоча сервер вільний
 function connectStream() {
   const indicator = $("live");
   const label = indicator.querySelector("span");
-  const source = new EventSource("/api/stats/stream");
-  source.onmessage = (event) => onStats(JSON.parse(event.data));
-  source.addEventListener("error", (event) => {
-    indicator.classList.add("off");
-    label.textContent = event.data ? `потік стану: ${JSON.parse(event.data).detail}` : "потік стану: перепідключення…";
-    indicator.title = label.textContent;
-  });
+  let source = null;
+  const open = () => {
+    if (source) return;
+    source = new EventSource("/api/stats/stream");
+    source.onmessage = (event) => onStats(JSON.parse(event.data));
+    source.addEventListener("error", (event) => {
+      indicator.classList.add("off");
+      label.textContent = event.data ? `потік стану: ${JSON.parse(event.data).detail}` : "потік стану: перепідключення…";
+      indicator.title = label.textContent;
+    });
+  };
+  const close = () => {
+    source?.close();
+    source = null;
+  };
+  document.addEventListener("visibilitychange", () => (document.hidden ? close() : open()));
+  if (!document.hidden) open();
   setInterval(() => {
     if (!live.at || indicator.classList.contains("off")) return;
     const seconds = Math.round((Date.now() - live.at) / 1000);

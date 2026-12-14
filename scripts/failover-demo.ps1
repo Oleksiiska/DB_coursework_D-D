@@ -37,6 +37,12 @@ Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 
 $run = Get-Date -Format 'yyyyMMddHHmmss'
 $files = @('-f', 'docker-compose.cluster.yml', '-f', 'docker-compose.tools.yml')
+# З наборами реплік (scripts\replicas.ps1 on) зона стає недоступною, лише коли зупинено всі
+# три вузли шарда; один первинний — це вже вибори, а не відмова зони (scripts\drill.ps1)
+$replicated = ($env:MONGO_REPLICAS -eq '3') -or ((Test-Path -LiteralPath '.env') -and
+    (Select-String -LiteralPath '.env' -Pattern '^\s*MONGO_REPLICAS\s*=\s*3\s*$' -Quiet))
+$nodes = @("mongo-shard-$Shard")
+if ($replicated) { $nodes += @("mongo-shard-${Shard}b", "mongo-shard-${Shard}c") }
 $probe = "failover-probe-$run"
 # Вивід засобу — одразу на екран, результат функції — лише код завершення
 function Tool([string[]]$arguments) {
@@ -50,8 +56,8 @@ Tool @('status') | Out-Null
 Start-Sleep -Seconds 20
 
 Tool @('mark', '--run', $run, '--event', 'stopped') | Out-Null
-if ($Kill) { & docker compose -f docker-compose.cluster.yml kill "mongo-shard-$Shard" }
-else { & docker compose -f docker-compose.cluster.yml stop "mongo-shard-$Shard" }
+if ($Kill) { & docker compose -f docker-compose.cluster.yml kill @nodes }
+else { & docker compose -f docker-compose.cluster.yml stop @nodes }
 Write-Host "Шард $Shard зупинено. Зона $Shard недоступна; решта зон записується, документи зони $Shard відкладаються." -ForegroundColor Yellow
 $until = (Get-Date).AddSeconds($DownSeconds)
 while ((Get-Date) -lt $until) {
@@ -59,7 +65,7 @@ while ((Get-Date) -lt $until) {
     Tool @('status', '--run', $run) | Out-Null
 }
 
-& docker compose -f docker-compose.cluster.yml start "mongo-shard-$Shard"
+& docker compose -f docker-compose.cluster.yml start @nodes
 Tool @('mark', '--run', $run, '--event', 'started') | Out-Null
 Write-Host "Шард $Shard запущено; відкладені документи повертаються в чергу." -ForegroundColor Green
 & docker wait $probe | Out-Null

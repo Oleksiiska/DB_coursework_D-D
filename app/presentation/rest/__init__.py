@@ -7,9 +7,11 @@ from app.presentation.rest.controllers import (
     CardController,
     ErrorTranslator,
     LogController,
+    MigrationController,
     SearchController,
     ShardController,
     StatisticsController,
+    SystemController,
 )
 from app.presentation.rest.routes import RouteRegistry
 
@@ -22,8 +24,10 @@ __all__ = [
     "CardController",
     "ErrorTranslator",
     "LogController",
+    "MigrationController",
     "RouteRegistry",
     "SearchController",
     "ShardController",
     "StatisticsController",
+    "SystemController",
 ]

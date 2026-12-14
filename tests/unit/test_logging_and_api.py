@@ -248,3 +248,25 @@ def test_error_translator_maps_domain_errors() -> None:
     assert ErrorTranslator().to_response(ValidationError("rate", ["поза діапазоном"]))[0] == 422
     assert ErrorTranslator().to_response(EntityNotFound("monster", "m"))[0] == 404
     assert ErrorTranslator().to_response(RuntimeError("x"))[0] == 500
+
+
+def test_a_stored_document_failing_the_read_model_is_a_server_error_and_logged(caplog) -> None:
+    """Помилка моделі читання (pydantic) називається так само, як доменна ValidationError, але це не 422:
+    збережений документ не відповідає моделі — збій даних на сервері. Раніше картка пригоди з таким
+    документом показувала «422: 1 validation error for AdventureDocument…», а журнал мовчав."""
+    from pydantic import BaseModel
+    from pydantic import ValidationError as ModelValidationError
+
+    from app.presentation.rest import ErrorTranslator
+
+    class Stored(BaseModel):
+        text: str
+
+    with pytest.raises(ModelValidationError) as caught:
+        Stored.model_validate({"text": None})
+    with caplog.at_level(logging.ERROR):
+        status, body = ErrorTranslator().to_response(caught.value)
+    assert status == 500 and body["error"] == "ValidationError"
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # доменна помилка запиту з тією ж назвою лишається 422
+    assert ErrorTranslator().to_response(ValidationError("rate", ["поза діапазоном"]))[0] == 422

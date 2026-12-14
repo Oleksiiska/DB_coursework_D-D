@@ -4,6 +4,8 @@ data/raw/
 data/csv/
 logs/*
 !logs/.gitkeep
+# резервні копії сховищ (scripts/backup) — дані, а не код
+backups/
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -1,11 +1,17 @@
-// Ініціалізація шардованого кластера MongoDB (п. 4.3, таблиці 3.7 і 4.7).
+// Ініціалізація шардованого кластера MongoDB (п. 4.3, таблиці 3.7 і 4.7) і
+// реплікація шардів та сервера конфігурації (етап 21).
 //
 // Запускає одноразовий контейнер mongo-init з docker-compose.cluster.yml:
 //   mongosh --nodb --quiet /scripts/mongo-init.js
 // Повторний запуск безпечний: кожен крок пропускається, якщо вже виконаний.
 //
-// 1. Набори реплік з одного вузла для сервера конфігурації й трьох шардів
-//    (шардований кластер вимагає наборів реплік навіть з одним вузлом).
+// 1. Набори реплік сервера конфігурації й трьох шардів. Кількість вузлів у
+//    кожному — MONGO_REPLICAS: 1 (типово) або 3 (профіль replicas у Compose,
+//    scripts\start.ps1 -Replicas). Набір створюється з першого вузла, решта
+//    додаються по одному: новий вузол копіює дані первинного (initial sync) і
+//    до кінця копіювання не голосує й не рахується в більшості w: majority,
+//    тож запис під час додавання не зупиняється. Перший вузол має пріоритет 2:
+//    після відновлення він знову стає первинним (передбачувана демонстрація).
 // 2. Шарди додаються до кластера через маршрутизатор mongos.
 // 3. Кожен шард отримує свою зону — діапазон значень shard_key; поле _id
 //    у межах зон дорівнює MinKey, наприклад { shard_key: "0342", _id: MinKey }.
@@ -19,12 +25,26 @@
 // 5. Активність пригод (лічильники й відгуки користувачів, блок K)
 //    шардується тим самим ключем і з тими самими зонами: документ активності
 //    лежить на шарді своєї пригоди.
+//
+// Зменшення наборів (3 → 1 вузол) — лише явно: MONGO_REPLICAS_SHRINK=1
+// (scripts\replicas.ps1 off) знімає зайві вузли звичайною зміною конфігурації,
+// поки вони ще працюють; MONGO_REPLICAS_FORCE=1 — аварійна примусова зміна
+// конфігурації на вузлі, що лишився (вузли, яких уже немає, не голосують).
 
-const CONFIG = { id: "cfg", host: "mongo-config:27019" };
+const env = (typeof process !== "undefined" && process.env) ? process.env : {};
+const REPLICAS = Number(env.MONGO_REPLICAS || 1);
+const SHRINK = env.MONGO_REPLICAS_SHRINK === "1";
+const FORCE = env.MONGO_REPLICAS_FORCE === "1";
+if (REPLICAS !== 1 && REPLICAS !== 3) {
+  throw new Error(`MONGO_REPLICAS: 1 або 3, отримано ${env.MONGO_REPLICAS}`);
+}
+
+const CONFIG = { id: "cfg", configsvr: true,
+                 hosts: ["mongo-config:27019", "mongo-config-b:27019", "mongo-config-c:27019"] };
 const SHARDS = [
-  { id: "shard1", host: "mongo-shard-1:27018", zone: "zone1" },
-  { id: "shard2", host: "mongo-shard-2:27018", zone: "zone2" },
-  { id: "shard3", host: "mongo-shard-3:27018", zone: "zone3" },
+  { id: "shard1", hosts: ["mongo-shard-1:27018", "mongo-shard-1b:27018", "mongo-shard-1c:27018"], zone: "zone1" },
+  { id: "shard2", hosts: ["mongo-shard-2:27018", "mongo-shard-2b:27018", "mongo-shard-2c:27018"], zone: "zone2" },
+  { id: "shard3", hosts: ["mongo-shard-3:27018", "mongo-shard-3b:27018", "mongo-shard-3c:27018"], zone: "zone3" },
 ];
 const MONGOS = "mongos:27017";
 const NAMESPACE = "dnd.adventures";
@@ -71,15 +91,20 @@ function ok(result, what) {
   return result;
 }
 
+// mongosh повертає помилку команди винятком, а не документом з ok: 0
+function run(admin, command) {
+  try {
+    // результат — у змінну: mongosh дочікується команди всередині try лише так
+    const result = admin.runCommand(command);
+    return result;
+  } catch (e) {
+    return { ok: 0, codeName: e.codeName, code: e.code, errmsg: e.message };
+  }
+}
+
 function initiate(host, config) {
   const admin = connectWithRetry(host).getDB("admin");
-  // mongosh повертає помилку команди винятком, а не документом з ok: 0
-  let result;
-  try {
-    result = admin.runCommand({ replSetInitiate: config });
-  } catch (e) {
-    result = { ok: 0, codeName: e.codeName, errmsg: e.message };
-  }
+  const result = run(admin, { replSetInitiate: config });
   if (result.ok === 1) {
     print(`${config._id}: набір реплік створено`);
   } else if (result.codeName === "AlreadyInitialized" || /already initialized/i.test(result.errmsg || "")) {
@@ -87,30 +112,164 @@ function initiate(host, config) {
   } else {
     throw new Error(`${config._id}: ${JSON.stringify(result)}`);
   }
-  for (let i = 0; i < 60; i++) {
-    if (admin.runCommand({ hello: 1 }).isWritablePrimary) {
-      return;
+}
+
+// Первинний вузол набору: питаємо вузли по черзі, кого вони вважають первинним
+function findPrimary(set, timeoutSeconds) {
+  const deadline = Date.now() + timeoutSeconds * 1000;
+  while (Date.now() < deadline) {
+    for (const host of set.hosts) {
+      let hello;
+      try {
+        hello = new Mongo(`mongodb://${host}/?directConnection=true&serverSelectionTimeoutMS=1500`)
+          .getDB("admin").runCommand({ hello: 1 });
+      } catch (e) {
+        continue;
+      }
+      if (hello.isWritablePrimary) {
+        return host;
+      }
+      if (hello.primary && set.hosts.includes(hello.primary)) {
+        try {
+          const conn = new Mongo(`mongodb://${hello.primary}/?directConnection=true&serverSelectionTimeoutMS=1500`);
+          if (conn.getDB("admin").runCommand({ hello: 1 }).isWritablePrimary) {
+            return hello.primary;
+          }
+        } catch (e) { /* первинний щойно змінився — наступна спроба */ }
+      }
     }
     sleep(1000);
   }
-  throw new Error(`${config._id}: вузол не став первинним`);
+  return null;
+}
+
+function currentConfig(admin) {
+  return ok(run(admin, { replSetGetConfig: 1 }), "replSetGetConfig").config;
+}
+
+// Зміна конфігурації набору: mutate змінює свіжу конфігурацію; якщо попередня
+// зміна ще не підтверджена більшістю, спроба повторюється з новим читанням
+function reconfig(admin, mutate, what, force = false) {
+  for (let attempt = 1; attempt <= 30; attempt++) {
+    const config = currentConfig(admin);
+    mutate(config);
+    config.version += 1;
+    const result = run(admin, force ? { replSetReconfig: config, force: true } : { replSetReconfig: config });
+    if (result.ok === 1) {
+      print(`${config._id}: ${what}`);
+      return;
+    }
+    if (/CurrentConfigNotCommittedYet|ConfigurationInProgress|NewReplicaSetConfigurationIncompatible/.test(
+        `${result.codeName} ${result.errmsg}`) && attempt < 30) {
+      sleep(2000);
+      continue;
+    }
+    throw new Error(`${config._id}: ${what}: ${JSON.stringify(result)}`);
+  }
+}
+
+// Привести набір до потрібної кількості вузлів (етап 21)
+function reconcile(set) {
+  const desired = set.hosts.slice(0, REPLICAS);
+  let primary = findPrimary(set, REPLICAS === 1 && !FORCE ? 60 : 90);
+  if (primary === null) {
+    if (FORCE) {
+      // Аварійне відновлення: первинного немає, бо більшість вузлів утрачено.
+      // Примусова конфігурація на першому вузлі лишає лише вузли, що потрібні
+      // (записи, яких не встигли отримати ці вузли, буде втрачено — RPO > 0).
+      const admin = connectWithRetry(set.hosts[0], 15).getDB("admin");
+      reconfig(admin, config => { config.members = config.members.filter(m => desired.includes(m.host)); },
+               `ПРИМУСОВА конфігурація: ${desired.join(", ")}`, true);
+      primary = findPrimary(set, 60);
+    }
+    if (primary === null) {
+      throw new Error(`${set.id}: немає первинного вузла. Набір налаштовано на більше вузлів, ніж працює ` +
+        `(MONGO_REPLICAS=${REPLICAS}). Запустіть з тими самими вузлами (scripts\\start.ps1 -Replicas) або ` +
+        `аварійно зменшіть набір: scripts\\replicas.ps1 off -Force`);
+    }
+  }
+  const admin = connectWithRetry(primary, 10).getDB("admin");
+  const present = currentConfig(admin).members.map(m => m.host);
+
+  // Додати відсутні вузли — по одному
+  for (const host of desired) {
+    if (present.includes(host)) {
+      continue;
+    }
+    connectWithRetry(host, 60);
+    reconfig(admin, config => {
+      const nextId = Math.max(...config.members.map(m => m._id)) + 1;
+      config.members.push({ _id: nextId, host: host, priority: 1, votes: 1 });
+    }, `додано вузол ${host} (копіює дані первинного, до кінця копіювання не голосує)`);
+  }
+
+  // Зняти зайві вузли — лише явно і по одному
+  const extra = present.filter(host => !desired.includes(host));
+  if (extra.length && !SHRINK) {
+    print(`${set.id}: УВАГА — у наборі ${present.length} вузли, а MONGO_REPLICAS=${REPLICAS}; зайві вузли ` +
+      `не знято (scripts\\replicas.ps1 off)`);
+  }
+  if (extra.length && SHRINK) {
+    if (primary !== set.hosts[0]) {
+      // первинним має лишитися перший вузол: він залишається в наборі. Пріоритет 2
+      // і поступка поточного первинного; вибори можуть спершу дати іншого
+      // (перший вузол ще доганяє журнал або щойно сам поступився) — тоді ще раз
+      reconfig(admin, config => { config.members.forEach(m => { m.priority = m.host === set.hosts[0] ? 2 : 1; }); },
+               `пріоритет ${set.hosts[0]} — 2`);
+      const deadline = Date.now() + 180 * 1000;
+      while (primary !== set.hosts[0] && Date.now() < deadline) {
+        if (primary !== null) {
+          run(connectWithRetry(primary, 5).getDB("admin"), { replSetStepDown: 15, secondaryCatchUpPeriodSecs: 10 });
+        }
+        sleep(3000);
+        primary = findPrimary(set, 30);
+      }
+      if (primary !== set.hosts[0]) {
+        throw new Error(`${set.id}: ${set.hosts[0]} не став первинним за 3 хв — зменшення скасовано`);
+      }
+      print(`${set.id}: первинний — ${primary}`);
+    }
+    const home = connectWithRetry(primary, 10).getDB("admin");
+    for (const host of extra) {
+      reconfig(home, config => { config.members = config.members.filter(m => m.host !== host); },
+               `знято вузол ${host}`);
+    }
+  }
+
+  // Пріоритети: перший вузол — 2, решта — 1 (у наборі з одного вузла — 1)
+  const leader = connectWithRetry(findPrimary(set, 60) || primary, 10).getDB("admin");
+  const members = currentConfig(leader).members;
+  const wanted = m => (members.length > 1 && m.host === set.hosts[0]) ? 2 : 1;
+  if (members.some(m => m.priority !== wanted(m))) {
+    reconfig(leader, config => { config.members.forEach(m => { m.priority = wanted(m); }); },
+             members.length > 1 ? "пріоритети: перший вузол — 2, решта — 1" : "пріоритет єдиного вузла — 1");
+  }
+  const final = currentConfig(connectWithRetry(findPrimary(set, 60), 10).getDB("admin"));
+  print(`${set.id}: вузлів ${final.members.length} (${final.members.map(m => m.host).join(", ")}), ` +
+        `первинний ${findPrimary(set, 30)}`);
 }
 
 // 1. Набори реплік
-initiate(CONFIG.host, { _id: CONFIG.id, configsvr: true, members: [{ _id: 0, host: CONFIG.host }] });
+initiate(CONFIG.hosts[0], { _id: CONFIG.id, configsvr: true, members: [{ _id: 0, host: CONFIG.hosts[0] }] });
 for (const shard of SHARDS) {
-  initiate(shard.host, { _id: shard.id, members: [{ _id: 0, host: shard.host }] });
+  initiate(shard.hosts[0], { _id: shard.id, members: [{ _id: 0, host: shard.hosts[0] }] });
+}
+reconcile(CONFIG);
+for (const shard of SHARDS) {
+  reconcile(shard);
 }
 
 // 2. Шарди в кластері. Маршрутизатор приймає з'єднання лише після того,
 // як набір реплік сервера конфігурації став доступним, тому — з очікуванням.
+// Рядок підключення шарду — набір і перший вузол: решту вузлів маршрутизатор
+// дізнається з конфігурації набору сам і стежить за її змінами.
 const admin = connectWithRetry(MONGOS).getDB("admin");
 const config = admin.getSiblingDB("config");
 for (const shard of SHARDS) {
   if (config.shards.findOne({ _id: shard.id })) {
     print(`${shard.id}: уже в кластері`);
   } else {
-    ok(admin.runCommand({ addShard: `${shard.id}/${shard.host}`, name: shard.id }), `addShard ${shard.id}`);
+    ok(admin.runCommand({ addShard: `${shard.id}/${shard.hosts[0]}`, name: shard.id }), `addShard ${shard.id}`);
     print(`${shard.id}: додано до кластера`);
   }
 }
@@ -172,6 +331,6 @@ if (config.collections.findOne({ _id: ACTIVITY_NAMESPACE, unsplittable: { $ne: t
 
 const shardIds = [];
 for (const shard of config.shards.find().toArray()) {
-  shardIds.push(shard._id);
+  shardIds.push(`${shard._id} (${shard.host})`);
 }
-print(`кластер готовий: шарди ${shardIds.join(", ")}`);
+print(`кластер готовий: вузлів у наборі ${REPLICAS}; шарди ${shardIds.join(", ")}`);

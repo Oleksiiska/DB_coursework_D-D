@@ -98,3 +98,41 @@ def test_forge_panels_are_reachable_by_the_links_of_the_role_strip() -> None:
     shards-panel і purge-panel — і для адміністратора, і в замкненому вигляді для решти."""
     assert "#/forge?panel=shards" in APP_JS and "#/forge?panel=purge" in APP_JS
     assert 'id="shards-panel"' in APP_JS and APP_JS.count('id="purge-panel"') == 2
+
+
+def test_page_and_scripts_are_revalidated_by_the_browser() -> None:
+    """Без `Cache-Control` браузер сам вирішує, скільки годин файл «свіжий», і після
+    `scripts\\start.ps1 -Build` показує стару сторінку, хоча сервер уже новий. З `no-cache` він
+    щоразу питає сервер, а незмінений файл отримує відповіддю 304 без тіла."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    RouteRegistry().register(app, data_dir=PROJECT / "app" / "data")
+    client = TestClient(app, raise_server_exceptions=False)
+
+    data_file = next((PROJECT / "app" / "data").glob("*.json")).name
+    for path in ("/", "/static/index.html", "/static/app.js", "/static/styles.css", f"/static/data/{data_file}"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers["cache-control"] == "no-cache", path
+
+    first = client.get("/static/app.js")
+    unchanged = client.get("/static/app.js", headers={"If-None-Match": first.headers["etag"]})
+    assert unchanged.status_code == 304
+    assert unchanged.headers["cache-control"] == "no-cache"
+    assert unchanged.content == b""
+
+
+def test_stats_stream_is_open_only_in_the_visible_tab() -> None:
+    """Браузер тримає не більше шести з'єднань з адресою сервера, спільних для всіх вкладок, а потік
+    стану не закінчується. Якби кожна вкладка тримала свій, шість вкладок займали б усі з'єднання, і
+    пошук не доходив би до сервера («Шукаємо…» без кінця). Тому потік відкрито лише у вкладці на екрані."""
+    assert APP_JS.count('new EventSource("/api/stats/stream")') == 1
+    body = re.search(r"function connectStream\(\) \{.*?\n\}\n", APP_JS, re.S)
+    assert body, "функція connectStream не знайдена"
+    text = body.group(0)
+    assert 'addEventListener("visibilitychange"' in text and "document.hidden" in text
+    assert "source?.close()" in text, "у фоновій вкладці потік має закриватися"
+    assert "if (source) return;" in text, "повторна подія на екрані не має відкривати другий потік"
+

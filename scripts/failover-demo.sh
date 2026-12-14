@@ -22,6 +22,12 @@ done
 case "$shard" in 1|2|3) ;; *) echo "--shard: 1, 2 або 3" >&2; exit 2 ;; esac
 run="$(date +%Y%m%d%H%M%S)"
 files=(-f docker-compose.cluster.yml -f docker-compose.tools.yml)
+# З наборами реплік (scripts/replicas.sh on) зона недоступна, лише коли зупинено всі три
+# вузли шарда; один первинний — це вже вибори, а не відмова зони (scripts/drill.sh)
+nodes=("mongo-shard-$shard")
+if [ "${MONGO_REPLICAS:-}" = 3 ] || grep -Eq '^\s*MONGO_REPLICAS\s*=\s*3\s*$' .env 2>/dev/null; then
+  nodes+=("mongo-shard-${shard}b" "mongo-shard-${shard}c")
+fi
 tool() { docker compose "${files[@]}" run --rm tools tools.failover "$@"; }
 
 echo "Запуск $run: шард $shard, простій $down с, $rate перевірочних док/с"
@@ -30,12 +36,12 @@ docker compose "${files[@]}" run -d --name "failover-probe-$run" tools tools.fai
   --run "$run" --rate "$rate" --seconds "$((down + 60))" >/dev/null
 sleep 20
 tool mark --run "$run" --event stopped
-if [ "$kill" = 1 ]; then docker compose -f docker-compose.cluster.yml kill "mongo-shard-$shard"
-else docker compose -f docker-compose.cluster.yml stop "mongo-shard-$shard"; fi
+if [ "$kill" = 1 ]; then docker compose -f docker-compose.cluster.yml kill "${nodes[@]}"
+else docker compose -f docker-compose.cluster.yml stop "${nodes[@]}"; fi
 echo "Шард $shard зупинено: зона $shard недоступна, решта зон записується, документи зони $shard відкладаються."
 end=$((SECONDS + down))
 while [ $SECONDS -lt $end ]; do sleep 10; tool status --run "$run"; done
-docker compose -f docker-compose.cluster.yml start "mongo-shard-$shard"
+docker compose -f docker-compose.cluster.yml start "${nodes[@]}"
 tool mark --run "$run" --event started
 echo "Шард $shard запущено; відкладені документи повертаються в чергу."
 docker wait "failover-probe-$run" >/dev/null

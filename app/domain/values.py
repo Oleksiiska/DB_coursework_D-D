@@ -872,3 +872,318 @@ class ShardLayout:
 
     #: Допустима кількість шардів, що тримають дані
     VALID_COUNTS: ClassVar[tuple[int, ...]] = (1, 2, 3)
+
+
+# --------------------------------------------------------------------------
+# Міграції (етап 16): версії схем сховищ і перенесення даних між СУБД
+# --------------------------------------------------------------------------
+
+
+class StoreKind(str, Enum):
+    """Сховище, схему якого ведуть версійні міграції (етап 16)."""
+
+    MONGO = "mongo"
+    POSTGRES = "postgres"
+    CLICKHOUSE = "clickhouse"
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaVersion:
+    """Версійна міграція схеми одного сховища: застосована або очікувана.
+
+    Номер версії — порядок застосування; контрольна сума — від тексту
+    міграції: змінений після застосування файл видно одразу, а не тоді,
+    коли розійдуться два стенди.
+    """
+
+    store: StoreKind
+    version: int
+    name: str
+    checksum: str
+    applied_at: datetime | None = None
+    duration_ms: int | None = None
+
+    @property
+    def label(self) -> str:
+        return f"{self.version:04d}_{self.name}"
+
+
+class MigrationDataset(str, Enum):
+    """Набір даних, що переноситься між сховищами за один крок плану."""
+
+    USERS = "users"
+    LIKES = "likes"
+    ACTIVITY = "activity"
+    ADVENTURES = "adventures"
+
+
+class MigrationPlan(str, Enum):
+    """План перенесення даних між СУБД (етап 16).
+
+    accounts-to-postgres — користувачі, лайки й активність пригод (лічильники
+    й відгуки) з MongoDB у PostgreSQL: реляційні дані з зовнішніми ключами й
+    транзакціями переїжджають у реляційне сховище; accounts-to-mongo —
+    зворотний план (відкат перемикання). adventures-to-clickhouse — початкове
+    завантаження пригод у стовпцеве сховище аналітики, далі його веде потік
+    змін (п. 4.12).
+    """
+
+    ACCOUNTS_TO_POSTGRES = "accounts-to-postgres"
+    ACCOUNTS_TO_MONGO = "accounts-to-mongo"
+    ADVENTURES_TO_CLICKHOUSE = "adventures-to-clickhouse"
+
+    @property
+    def datasets(self) -> tuple[MigrationDataset, ...]:
+        """Набори в порядку перенесення: користувачі першими — лайки й відгуки
+        посилаються на них зовнішнім ключем."""
+        if self is MigrationPlan.ADVENTURES_TO_CLICKHOUSE:
+            return (MigrationDataset.ADVENTURES,)
+        return (MigrationDataset.USERS, MigrationDataset.LIKES, MigrationDataset.ACTIVITY)
+
+    @property
+    def source(self) -> StoreKind:
+        return StoreKind.POSTGRES if self is MigrationPlan.ACCOUNTS_TO_MONGO else StoreKind.MONGO
+
+    @property
+    def target(self) -> StoreKind:
+        if self is MigrationPlan.ACCOUNTS_TO_POSTGRES:
+            return StoreKind.POSTGRES
+        if self is MigrationPlan.ADVENTURES_TO_CLICKHOUSE:
+            return StoreKind.CLICKHOUSE
+        return StoreKind.MONGO
+
+
+@dataclass(slots=True)
+class MigrationCheckpoint:
+    """Місце зупинки перенесення одного набору даних.
+
+    Ключі переносяться за зростанням, тож перерваний запуск продовжується
+    після `last_key`; повторний запис уже перенесеного нічого не дублює —
+    ціль записує за ключем.
+    """
+
+    plan: MigrationPlan
+    dataset: MigrationDataset
+    last_key: str | None = None
+    copied: int = 0
+    skipped: int = 0
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+    finished_at: datetime | None = None
+    #: Ключі пропущених записів (не більше тисячі) — для звірки після перерви
+    skipped_keys: list[str] = field(default_factory=list)
+
+    @property
+    def finished(self) -> bool:
+        return self.finished_at is not None
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationWrite:
+    """Результат запису пакета в ціль: записано, пропущено й чому
+    (наприклад, лайк користувача, якого немає, — порушення зовнішнього ключа)."""
+
+    written: int
+    skipped: int = 0
+    reasons: tuple[str, ...] = ()
+    #: Ключі пропущених записів — звірка не вважає їх розбіжністю
+    skipped_keys: tuple[str, ...] = ()
+
+
+# --------------------------------------------------------------------------
+# Аналітичне (стовпцеве) сховище й потік змін (п. 4.12, етап 16)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyticsRow:
+    """Рядок стовпцевого сховища аналітики — проєкція пригоди на виміри й
+    показники аналітики ніш.
+
+    Групи кожного виміру й внесок пригоди обчислено заздалегідь тими самими
+    правилами, що й еталон NicheAggregator (`group_keys`, `contribution`), тож
+    запит групування стовпцевого сховища зводиться до підрахунків і сум за
+    готовими стовпцями й дає той самий результат, що й map-reduce по шардах.
+    `version` — момент зміни в документному сховищі (час кластера): з кількох
+    версій рядка лишається новіша; `deleted` — ознака видалення (надгробок).
+    """
+
+    adventure_id: str
+    origin: str = ""
+    title: str = ""
+    collected: bool = False
+    tag_keys: tuple[str, ...] = ("",)
+    system_key: str = ""
+    setting_key: str = ""
+    tier_key: str = ""
+    year_key: str = ""
+    published_year: int | None = None
+    rating: float | None = None
+    rating_bin: int | None = None
+    ratings_count: int = 0
+    reviews_count: int = 0
+    is_free: bool = True
+    price: float | None = None
+    duration_hours: float | None = None
+    created_at: datetime | None = None
+    version: int = 0
+    deleted: bool = False
+
+    def key_for(self, dimension: "CatalogDimension") -> tuple[str, ...]:
+        """Групи рядка за виміром — ті самі, що `NicheAggregator.group_keys`."""
+        if dimension is CatalogDimension.TAG:
+            return self.tag_keys
+        return ({
+            CatalogDimension.SYSTEM: self.system_key,
+            CatalogDimension.SETTING: self.setting_key,
+            CatalogDimension.TIER: self.tier_key,
+            CatalogDimension.YEAR: self.year_key,
+        }[dimension],)
+
+    def stats(self) -> "NicheStats":
+        """Внесок рядка в агрегат групи — розгортка `NicheAggregator.contribution`."""
+        bins = [0] * RATING_BINS
+        if self.rating_bin is not None:
+            bins[self.rating_bin] = 1
+        return NicheStats(
+            adventures=1,
+            collected=int(self.collected),
+            rated=int(self.rating is not None),
+            rating_sum=float(self.rating) if self.rating is not None else 0.0,
+            rating_bins=tuple(bins),
+            ratings_total=self.ratings_count,
+            reviews_total=self.reviews_count,
+            free=int(self.is_free),
+            priced=int(self.price is not None),
+            price_sum=float(self.price) if self.price is not None else 0.0,
+            timed=int(self.duration_hours is not None),
+            duration_sum=float(self.duration_hours) if self.duration_hours is not None else 0.0,
+            year_min=self.published_year,
+            year_max=self.published_year,
+        )
+
+
+def cluster_position(seconds: int, increment: int) -> int:
+    """Час кластера документного сховища (секунди й порядковий номер операції)
+    одним 64-бітним числом: порядок чисел — порядок змін, тож воно слугує
+    версією рядка стовпцевого сховища."""
+    return (int(seconds) << 32) | (int(increment) & 0xFFFFFFFF)
+
+
+def position_time(position: int) -> datetime | None:
+    """Момент часу кластера з `cluster_position`; 0 — невідомо."""
+    from datetime import timezone
+
+    return datetime.fromtimestamp(position >> 32, tz=timezone.utc) if position else None
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeBatch:
+    """Пакет змін документного сховища з потоку змін (CDC).
+
+    `upserts` — пари (сутність, версія) для нових і змінених документів,
+    `deletes` — пари (ключ, версія) видалених; `token` — непрозоре значення
+    сховища, з якого потік продовжується після цього пакета; `position` —
+    час кластера останньої зміни пакета.
+    """
+
+    upserts: tuple[tuple[Any, int], ...] = ()
+    deletes: tuple[tuple[str, int], ...] = ()
+    token: str | None = None
+    position: int = 0
+    #: Потік змін утратив позицію (журнал операцій уже перезаписано):
+    #: стовпцеве сховище треба завантажити заново
+    history_lost: bool = False
+
+    @property
+    def size(self) -> int:
+        return len(self.upserts) + len(self.deletes)
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyticsSyncState:
+    """Де зупинилося ведення стовпцевого сховища потоком змін.
+
+    `phase` — backfill (початкове завантаження ще триває) або stream (сховище
+    наздогнало документне й веде його зміни); `position` — час кластера
+    останньої застосованої зміни, з якого рахується відставання.
+    """
+
+    phase: str = "backfill"
+    token: str | None = None
+    position: int = 0
+    applied_at: datetime | None = None
+    events: int = 0
+    started_at: datetime | None = None
+
+
+# --------------------------------------------------------------------------
+# Реплікація й стан вузлів (етап 21)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaMember:
+    """Член набору реплік документного сховища, яким його бачить набір."""
+
+    host: str
+    state: str
+    healthy: bool
+    priority: float | None = None
+    votes: int | None = None
+    #: Відставання від первинного вузла, секунди (час останньої застосованої операції)
+    lag_seconds: float | None = None
+    uptime_seconds: int | None = None
+    ping_ms: int | None = None
+    sync_source: str | None = None
+    message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaSetStatus:
+    """Набір реплік: шард або сервер конфігурації.
+
+    Записує лише первинний вузол; більшість голосів потрібна і для виборів,
+    і для підтвердження запису з w: majority, тож набір із трьох вузлів
+    переживає втрату одного без зупинки запису.
+    """
+
+    name: str
+    members: tuple[ReplicaMember, ...] = ()
+    error: str | None = None
+    #: config — сервер конфігурації кластера, shard — шард
+    role: str = "shard"
+
+    @property
+    def primary(self) -> str | None:
+        return next((m.host for m in self.members if m.state == "PRIMARY"), None)
+
+    @property
+    def voting(self) -> int:
+        return sum(1 for m in self.members if (m.votes if m.votes is not None else 1) > 0)
+
+    @property
+    def majority(self) -> int:
+        return self.voting // 2 + 1
+
+    @property
+    def healthy_voting(self) -> int:
+        return sum(1 for m in self.members if m.healthy and (m.votes if m.votes is not None else 1) > 0)
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseNode:
+    """Вузол реляційного сховища з потоковою реплікацією: primary приймає запис,
+    standby застосовує журнал WAL і віддає лише читання."""
+
+    host: str
+    up: bool
+    role: str = "unknown"
+    #: Відставання standby: скільки байтів WAL ще не застосовано і скільки секунд тому
+    #: застосовано останню транзакцію (для primary — None)
+    lag_bytes: int | None = None
+    lag_seconds: float | None = None
+    #: async | sync | potential — як primary чекає на цей standby
+    sync_state: str | None = None
+    timeline: int | None = None
+    message: str | None = None

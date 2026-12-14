@@ -19,11 +19,16 @@ from app.application.commands import (
     LikeAdventureHandler,
     LoginHandler,
     LogoutHandler,
+    ManageReplicationHandler,
+    RebuildProjectionsHandler,
+    MigrateDataHandler,
+    MigrateSchemaHandler,
     MonitorStorageHandler,
     PurgeDocumentsHandler,
     RegisterUserHandler,
     ReviewAdventureHandler,
     SyncActivityHandler,
+    SyncAnalyticsHandler,
 )
 from app.application.queries import (
     AuthenticateHandler,
@@ -38,6 +43,7 @@ from app.application.queries import (
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
+    GetSystemStateHandler,
     ReconcileDocumentsHandler,
     SearchLogsHandler,
     TailLogsHandler,
@@ -75,6 +81,12 @@ HANDLERS = {
     ports.DeleteDataUseCase: DeleteDataHandler,
     ports.ConfigureShardLayoutUseCase: ConfigureShardLayoutHandler,
     ports.ReconcileDocumentsUseCase: ReconcileDocumentsHandler,
+    ports.MigrateSchemaUseCase: MigrateSchemaHandler,
+    ports.MigrateDataUseCase: MigrateDataHandler,
+    ports.SyncAnalyticsUseCase: SyncAnalyticsHandler,
+    ports.GetSystemStateUseCase: GetSystemStateHandler,
+    ports.ManageReplicationUseCase: ManageReplicationHandler,
+    ports.RebuildProjectionsUseCase: RebuildProjectionsHandler,
 }
 
 

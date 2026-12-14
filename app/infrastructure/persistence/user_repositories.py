@@ -199,10 +199,17 @@ class MongoActivityRepository:
         """Поля нового документа активності, крім тих, що змінює сама операція."""
         return {"adventure_id": adventure_id}
 
-    async def get(self, adventure_id: str, reviews_limit: int | None = None) -> AdventureActivity | None:
+    async def get(self, adventure_id: str, reviews_limit: int | None = None,
+                  fresh: bool = True) -> AdventureActivity | None:
         """Документ активності; з reviews_limit — лише останні N відгуків
-        (проєкція $slice): гаряча пригода не передає тисячі відгуків щоразу."""
+        (проєкція $slice): гаряча пригода не передає тисячі відгуків щоразу.
+        fresh=False — читання з вторинного вузла шарда, якщо він є
+        (secondaryPreferred; без реплік — з первинного)."""
         collection = ActivityDocument.get_pymongo_collection()
+        if not fresh:
+            from pymongo import ReadPreference
+
+            collection = collection.with_options(read_preference=ReadPreference.SECONDARY_PREFERRED)
         projection = None
         if reviews_limit is not None:
             # усі поля явно + зріз масиву: однаково в MongoDB і в базі тестів у пам'яті

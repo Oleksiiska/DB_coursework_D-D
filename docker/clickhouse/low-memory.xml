@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<!-- Стовпцеве сховище аналітики на одній машині з рештою кластера (етап 16):
+     межа пам'яті сервера 1 ГБ і невеликі кеші; системні таблиці-журнали
+     (метрики, трасування, запити) вимкнено — вони пишуть на диск безперервно
+     й займають пам'ять, а для курсового стенда не потрібні. -->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+        <console>true</console>
+    </logger>
+    <max_server_memory_usage>1073741824</max_server_memory_usage>
+    <mark_cache_size>134217728</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>16777216</uncompressed_cache_size>
+    <asynchronous_metric_log remove="1"/>
+    <metric_log remove="1"/>
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <part_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <session_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <error_log remove="1"/>
+    <latency_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <backup_log remove="1"/>
+    <blob_storage_log remove="1"/>
+</clickhouse>

@@ -115,6 +115,10 @@ class MongoCrudRepository(Generic[T]):
         #: Запобіжник розділів (PartitionHealth); None — без нього
         self._health = health
         self._reads = itertools.count(1)
+        #: Звідки читає аналітика (етап 21): None — первинний вузол шарда; з
+        #: наборами реплік — secondaryPreferred, тож тривалі агрегації ніш не
+        #: забирають ресурс у запису (див. Container.repository)
+        self.analytics_read_preference: Any = None
 
     async def ensure_indexes(self) -> None:
         """Вторинні індекси, оголошені в моделі ODM колекції (Settings.indexes),
@@ -663,8 +667,9 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
                  "_id": "__snapshot_probe__"}
         command = {"aggregate": self._collection, "pipeline": [{"$match": probe}, {"$limit": 1}],
                    "cursor": {}, "readConcern": {"level": "snapshot"}}
+        options = {"read_preference": self.analytics_read_preference} if self.analytics_read_preference else {}
         try:
-            reply = await self._documents.database.command(command)
+            reply = await self._documents.database.command(command, **options)
         except OperationFailure as error:
             if error.code not in self.TRANSIENT_CODES:
                 self._snapshot_unsupported = True
@@ -850,9 +855,10 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         if snapshot is not None:
             seconds, increment = (int(part) for part in snapshot.token.split("."))
             command["readConcern"] = {"level": "snapshot", "atClusterTime": Timestamp(seconds, increment)}
+        options = {"read_preference": self.analytics_read_preference} if self.analytics_read_preference else {}
         if self._natural_hint:
             try:
-                cursor = await self._documents.database.cursor_command({**command, "hint": {"$natural": 1}})
+                cursor = await self._documents.database.cursor_command({**command, "hint": {"$natural": 1}}, **options)
                 return await cursor.to_list()
             except OperationFailure as error:
                 if "hint" not in str(error).lower():
@@ -860,7 +866,7 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
                 self._natural_hint = False
                 log.warning("%s: підказку $natural відхилено (%s) — запити аналітики без неї",
                             self._collection, self._brief(error))
-        cursor = await self._documents.database.cursor_command(command)
+        cursor = await self._documents.database.cursor_command(command, **options)
         return await cursor.to_list()
 
     async def _niche_plan(self, pipeline: list[dict[str, Any]]) -> dict:

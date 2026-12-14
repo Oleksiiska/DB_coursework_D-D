@@ -19,6 +19,7 @@ from app.domain.values import (
     AdventureFilters,
     CatalogDimension,
     CatalogScope,
+    DocumentKind,
     EncounterFilters,
     LOG_LEVELS,
     MonsterFilters,
@@ -159,14 +160,20 @@ class NicheQueryDTO:
     order: str = NicheOrder.COUNT.value
     limit: int = 20
     refresh: bool = False
+    #: mapreduce — розподілений запит до шардів документного сховища (п. 4.12);
+    #: columnar — той самий запит у стовпцевому сховищі аналітики (ClickHouse)
+    engine: str = "mapreduce"
 
     MAX_LIMIT: ClassVar[int] = 100
+    ENGINES: ClassVar[tuple[str, ...]] = ("mapreduce", "columnar")
 
     def validate(self) -> None:
         reasons: list[str] = []
         for name, values in (("dimension", CatalogDimension), ("scope", CatalogScope), ("order", NicheOrder)):
             if getattr(self, name) not in {v.value for v in values}:
                 reasons.append(f"{name}: невідоме значення {getattr(self, name)!r}")
+        if self.engine not in self.ENGINES:
+            reasons.append(f"engine: {' або '.join(self.ENGINES)}, отримано {self.engine!r}")
         if not 1 <= self.limit <= self.MAX_LIMIT:
             reasons.append(f"limit: від 1 до {self.MAX_LIMIT}")
         if reasons:
@@ -520,6 +527,19 @@ class MergedRunDTO:
 
 
 @dataclass(slots=True)
+class ColumnarRunDTO:
+    """Той самий запит аналітики ніш у стовпцевому сховищі: час запиту,
+    скільки рядків у сховищі, наскільки воно відстає від документного (потік змін)."""
+
+    elapsed_ms: int = 0
+    rows: int | None = None
+    phase: str | None = None
+    synced_at: datetime | None = None
+    lag_seconds: float | None = None
+    error: str | None = None
+
+
+@dataclass(slots=True)
 class NicheRowDTO:
     """Рядок звіту аналітики ніш: показники групи після зведення зон."""
 
@@ -588,6 +608,8 @@ class NicheRunDTO:
     #: Повний час збору: від розсилання зонам до останньої відповіді й зведення
     gather_ms: int = 0
     merged: MergedRunDTO = field(default_factory=MergedRunDTO)
+    engine: str = "mapreduce"
+    columnar: ColumnarRunDTO | None = None
 
     @property
     def complete(self) -> bool:
@@ -620,6 +642,8 @@ class NicheReportDTO:
     gather_ms: int = 0
     merged: MergedRunDTO = field(default_factory=MergedRunDTO)
     rows: list[NicheRowDTO] = field(default_factory=list)
+    engine: str = "mapreduce"
+    columnar: ColumnarRunDTO | None = None
 
 
 @dataclass(slots=True)
@@ -1163,3 +1187,314 @@ class ReconcileReportDTO:
     @property
     def lost(self) -> int:
         return len(set(self.missing_documents) | set(self.missing_index) | set(self.missing_graph))
+
+
+# --------------------------------------------------------------------------
+# Міграції (етап 16)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SchemaVersionDTO:
+    version: int
+    name: str
+    checksum: str
+    applied_at: datetime | None = None
+    duration_ms: int | None = None
+
+    @classmethod
+    def from_value(cls, value: Any) -> "SchemaVersionDTO":
+        return cls(version=value.version, name=value.name, checksum=value.checksum, applied_at=value.applied_at,
+                   duration_ms=value.duration_ms)
+
+
+@dataclass(slots=True)
+class SchemaStoreDTO:
+    """Версії схеми одного сховища: застосовані, очікувані й застосовані щойно."""
+
+    store: str
+    applied: list[SchemaVersionDTO] = field(default_factory=list)
+    pending: list[SchemaVersionDTO] = field(default_factory=list)
+    applied_now: list[SchemaVersionDTO] = field(default_factory=list)
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class SchemaStatusDTO:
+    stores: list[SchemaStoreDTO] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(store.error is None and not store.pending for store in self.stores)
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationRequestDTO:
+    """Запуск плану перенесення даних (етап 16).
+
+    `restart` — почати з нуля (очистити набори в цілі й місця зупинки);
+    інакше перерваний запуск продовжується з останнього перенесеного ключа.
+    `verify` — після перенесення звірити кількості й випадкову вибірку
+    `sample_size` записів поле за полем; `rate` — обмеження документів за
+    секунду (0 — без обмеження), щоб перенесення не забирало сховище в живої
+    системи; `version` — версія рядків стовпцевого сховища (час кластера,
+    з якого далі веде потік змін).
+    """
+
+    plan: str
+    restart: bool = False
+    verify: bool = True
+    batch_size: int = 1000
+    sample_size: int = 200
+    rate: int = 0
+    version: int | None = None
+    #: False — лише звірка вже перенесеного, без перенесення
+    copy: bool = True
+
+    MAX_BATCH: ClassVar[int] = 10000
+    MAX_SAMPLE: ClassVar[int] = 5000
+
+    def validate(self) -> None:
+        from app.domain.values import MigrationPlan
+
+        reasons: list[str] = []
+        if self.plan not in {p.value for p in MigrationPlan}:
+            reasons.append(f"plan: один із {', '.join(p.value for p in MigrationPlan)}")
+        if not 1 <= self.batch_size <= self.MAX_BATCH:
+            reasons.append(f"batch_size: від 1 до {self.MAX_BATCH}")
+        if not 0 <= self.sample_size <= self.MAX_SAMPLE:
+            reasons.append(f"sample_size: від 0 до {self.MAX_SAMPLE}")
+        if self.rate < 0:
+            reasons.append("rate: невід'ємне")
+        if reasons:
+            raise ValidationError("migration", reasons)
+
+
+@dataclass(slots=True)
+class MigrationStepDTO:
+    """Перенесення одного набору даних і його звірка."""
+
+    dataset: str
+    copied: int = 0
+    skipped: int = 0
+    batches: int = 0
+    resumed_from: str | None = None
+    elapsed_ms: int = 0
+    source_count: int | None = None
+    target_count: int | None = None
+    sampled: int = 0
+    mismatched: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    #: Пропущено за весь план (з попередніми запусками) і ключі пропущених у цьому запуску
+    skipped_total: int = 0
+    skipped_keys: list[str] = field(default_factory=list)
+
+    @property
+    def verified(self) -> bool | None:
+        """Ціль містить усе з джерела, крім свідомо пропущеного (наприклад,
+        лайків користувачів, яких немає), і вибірка однакова; None — звірки не було."""
+        if self.source_count is None or self.target_count is None:
+            return None
+        return self.source_count == self.target_count + self.skipped_total and not self.mismatched
+
+
+@dataclass(slots=True)
+class MigrationReportDTO:
+    plan: str
+    source: str
+    target: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    steps: list[MigrationStepDTO] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and all(step.verified is not False for step in self.steps)
+
+
+@dataclass(slots=True)
+class MigrationStatusDTO:
+    """Стан міграцій: версії схем сховищ, місця зупинки планів, останні запуски."""
+
+    schema: SchemaStatusDTO | None = None
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# Стовпцеве сховище аналітики: потік змін (п. 4.12)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyticsSyncRequestDTO:
+    """`max_batches` — скільки пакетів змін обробити (None — без кінця, процес
+    analytics-sync); `rebuild` — завантажити сховище заново."""
+
+    max_batches: int | None = None
+    rebuild: bool = False
+
+
+@dataclass(slots=True)
+class AnalyticsSyncReportDTO:
+    phase: str = "stream"
+    batches: int = 0
+    events: int = 0
+    backfilled: int = 0
+    position_at: datetime | None = None
+    history_lost: bool = False
+
+
+# --------------------------------------------------------------------------
+# Перебудова проекцій з першоджерела (етап 21, відновлення)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RebuildRequestDTO:
+    """Що перебудувати з документного сховища: види документів (порожньо —
+    усі, що мають проекції) і цілі — пошуковий індекс, граф або обидва."""
+
+    kinds: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=lambda: ["index", "graph"])
+    batch_size: int = 500
+
+    TARGETS = ("index", "graph")
+
+    def validate(self) -> None:
+        reasons = [f"невідома ціль {t!r} (index, graph)" for t in self.targets if t not in self.TARGETS]
+        if not self.targets:
+            reasons.append("вкажіть хоча б одну ціль: index або graph")
+        known = {kind.value for kind in DocumentKind}
+        reasons += [f"невідомий вид {k!r}" for k in self.kinds if k not in known]
+        if not 1 <= self.batch_size <= 5000:
+            reasons.append("розмір пакета — від 1 до 5000")
+        if reasons:
+            raise ValidationError("rebuild", reasons)
+
+
+@dataclass(slots=True)
+class RebuildStepDTO:
+    kind: str
+    documents: int = 0
+    indexed: int = 0
+    graph_items: int = 0
+    elapsed_ms: int = 0
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class RebuildReportDTO:
+    targets: list[str] = field(default_factory=list)
+    steps: list[RebuildStepDTO] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(step.error is None for step in self.steps)
+
+
+# --------------------------------------------------------------------------
+# Стан системи й реплікація (етап 21)
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ReplicaMemberDTO:
+    host: str
+    state: str
+    healthy: bool
+    priority: float | None = None
+    votes: int | None = None
+    lag_seconds: float | None = None
+    uptime_seconds: int | None = None
+    ping_ms: int | None = None
+    sync_source: str | None = None
+    message: str | None = None
+
+    @classmethod
+    def from_value(cls, member: Any) -> "ReplicaMemberDTO":
+        return cls(host=member.host, state=member.state, healthy=member.healthy, priority=member.priority,
+                   votes=member.votes, lag_seconds=member.lag_seconds, uptime_seconds=member.uptime_seconds,
+                   ping_ms=member.ping_ms, sync_source=member.sync_source, message=member.message)
+
+
+@dataclass(slots=True)
+class ReplicaSetDTO:
+    """Набір реплік: сервер конфігурації (role=config) або шард (role=shard).
+
+    `writable` — є первинний вузол; `quorum` — працює більшість голосів, тож
+    запис з w: majority підтверджується й нові вибори можливі."""
+
+    name: str
+    role: str
+    members: list[ReplicaMemberDTO] = field(default_factory=list)
+    primary: str | None = None
+    zone: str | None = None
+    range: str | None = None
+    writable: bool = False
+    quorum: bool = False
+    majority: int = 1
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class DatabaseNodeDTO:
+    host: str
+    up: bool
+    role: str = "unknown"
+    lag_bytes: int | None = None
+    lag_seconds: float | None = None
+    sync_state: str | None = None
+    timeline: int | None = None
+    message: str | None = None
+
+    @classmethod
+    def from_value(cls, node: Any) -> "DatabaseNodeDTO":
+        return cls(host=node.host, up=node.up, role=node.role, lag_bytes=node.lag_bytes,
+                   lag_seconds=node.lag_seconds, sync_state=node.sync_state, timeline=node.timeline,
+                   message=node.message)
+
+
+@dataclass(slots=True)
+class SystemEventDTO:
+    """Зміна стану вузла, помічена фоновою перевіркою: коли, що і як змінилось."""
+
+    at: datetime
+    component: str
+    change: str
+    level: str = "info"
+
+
+@dataclass(slots=True)
+class SystemStateDTO:
+    """Зведений стан системи для сторінки «Система» й засобу навчальних відмов.
+
+    `status` — ok (усе працює), degraded (частина вузлів недоступна, але
+    запис і читання тривають: репліка, відкладений запис, деградація
+    функції) або down (недоступне те, без чого система не працює).
+    """
+
+    taken_at: datetime
+    status: str = "ok"
+    routers: list[dict[str, Any]] = field(default_factory=list)
+    replica_sets: list[ReplicaSetDTO] = field(default_factory=list)
+    relational: list[DatabaseNodeDTO] = field(default_factory=list)
+    services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    analytics: dict[str, Any] = field(default_factory=dict)
+    processes: list[dict[str, Any]] = field(default_factory=list)
+    queue: dict[str, Any] = field(default_factory=dict)
+    settings: dict[str, Any] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
+    events: list[SystemEventDTO] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ReplicationActionDTO:
+    """Результат дії адміністратора над реплікацією."""
+
+    action: str
+    target: str
+    previous: str | None = None
+    message: str = ""
+

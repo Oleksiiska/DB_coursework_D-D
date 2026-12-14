@@ -2,10 +2,12 @@
 # Зупинка системи.
 #   ./scripts/stop.sh            — контейнери видаляються, дані лишаються в томах
 #   ./scripts/stop.sh --pause    — лише зупинити контейнери (docker compose stop)
-#   ./scripts/stop.sh --wipe     — видалити й дані сховищ (наступний запуск з нуля)
+#   ./scripts/stop.sh --wipe     — видалити й дані сховищ (наступний запуск з нуля;
+#                                  резервна копія перед цим — ./scripts/backup.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dc() { docker compose -f docker-compose.cluster.yml "$@"; }
+# --profile replicas: додаткові вузли наборів реплік зупиняються разом з усім
+dc() { docker compose -f docker-compose.cluster.yml --profile replicas "$@"; }
 case "${1:-}" in
   "")
     dc down -t 60

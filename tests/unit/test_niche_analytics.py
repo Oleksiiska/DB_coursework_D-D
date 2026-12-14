@@ -237,7 +237,7 @@ async def test_every_zone_is_mapped_once_at_one_snapshot_and_reduced() -> None:
     assert all(sum(row.by_zone) == row.adventures for row in report.rows)
     assert report.merged.matches is True and report.merged.merger_part == ["$mergeCursors", "$group"]
     assert report.snapshot == "1732464000.1" and not report.cache_hit
-    assert cache.ttl["analytics:niches:v1:tag:all"] == GetNicheAnalyticsHandler.CACHE_TTL_SECONDS == 300
+    assert cache.ttl["analytics:niches:v2:mapreduce:tag:all"] == GetNicheAnalyticsHandler.CACHE_TTL_SECONDS == 300
 
 
 async def test_cached_run_serves_any_order_and_limit() -> None:

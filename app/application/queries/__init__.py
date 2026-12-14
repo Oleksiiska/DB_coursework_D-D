@@ -14,6 +14,7 @@ from app.application.queries.niche_analytics import GetNicheAnalyticsHandler
 from app.application.queries.play_statistics import GetPlayStatisticsHandler
 from app.application.queries.reconcile import ReconcileDocumentsHandler
 from app.application.queries.recommendations import GetRecommendationsHandler
+from app.application.queries.system_state import GetSystemStateHandler
 from app.application.queries.search import (
     CachedSearchHandler,
     SearchAdventuresHandler,
@@ -34,6 +35,7 @@ __all__ = [
     "GetNicheAnalyticsHandler",
     "GetPlayStatisticsHandler",
     "GetRecommendationsHandler",
+    "GetSystemStateHandler",
     "ReconcileDocumentsHandler",
     "SearchAdventuresHandler",
     "SearchEncountersHandler",

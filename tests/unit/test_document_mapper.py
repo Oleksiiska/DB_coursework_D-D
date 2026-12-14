@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import json
 from datetime import date, datetime, timezone
 
 import pytest
 
+from app.application.commands.documents import build_entity
 from app.domain.entities import (
     Ability,
     AdventureActivity,
@@ -169,6 +171,34 @@ def test_null_in_a_field_with_a_default_reads_as_the_default() -> None:
     document.update(tags=None, author_ids=None, reviews=None)
     restored = OdmDocumentMapper(AdventureDocument).to_entity(document)
     assert restored.tags == [] and restored.author_ids == [] and restored.reviews == []
+
+
+def test_a_comment_without_text_is_stored_as_an_empty_string() -> None:
+    """Коментар лише із зображенням чи емодзі має порожній текст, а коментар без імені — порожнє ім'я автора.
+    `coerce` перетворює порожній рядок на None, але в `Review` ці поля — обов'язкові рядки: модель запису
+    пропускала готовий екземпляр без перевірки, а модель читання відхиляла збережений документ (422 «reviews.0.text
+    Input should be a valid string»). Пригода записувалася, але її картку не можна було відкрити."""
+    comments = [{"review_id": "1", "author_name": "Bob", "text": ""},
+                {"review_id": "2", "author_name": "   ", "text": "Гарний модуль"}]
+    entity = build_entity(DocumentKind.ADVENTURE, {
+        "adventure_id": "a-1", "title": "T", "origin": "crawler", "reviews": json.dumps(comments)})  # у CSV — рядок JSON
+    assert [(r.author_name, r.text) for r in entity.reviews] == [("Bob", ""), ("", "Гарний модуль")]
+    document, restored = round_trip(entity)
+    assert [r["text"] for r in document["reviews"]] == ["", "Гарний модуль"]
+    assert restored.reviews == entity.reviews
+
+
+def test_a_stored_comment_with_null_text_reads_as_an_empty_one() -> None:
+    """Документи, записані до виправлення, мають null у тексті чи імені коментаря (або без цих ключів):
+    пригода читається, а не віддає 422."""
+    document, _ = round_trip(samples()[0])
+    document["reviews"][0].update(text=None, author_name=None)
+    del document["reviews"][0]["review_id"]
+    restored = OdmDocumentMapper(AdventureDocument).to_entity(document)
+    first = restored.reviews[0]
+    assert (first.review_id, first.author_name, first.text) == ("", "", "")
+    document["reviews"][0].pop("text")
+    assert OdmDocumentMapper(AdventureDocument).to_entity(document).reviews[0].text == ""
 
 
 def test_unknown_fields_are_ignored_on_read() -> None:

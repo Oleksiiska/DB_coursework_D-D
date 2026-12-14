@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 10.12.2026 · побудовано з вихідного коду
+станом на 14.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
@@ -22,6 +22,7 @@ class CardController <<контролер>> #F1E0C0
 class LogController <<контролер>> #F1E0C0
 class SearchController <<контролер>> #F1E0C0
 class StatisticsController <<контролер>> #F1E0C0
+class SystemController <<контролер>> #F1E0C0
 class LogStream <<контролер>> #F1E0C0
 class StatsStream <<контролер>> #F1E0C0
 class LikeAdventureHandler <<обробник>> #E2D8F3
@@ -37,6 +38,7 @@ interface GetMonsterCardUseCase <<вхідний порт>> #E2D8F3
 interface GetNicheAnalyticsUseCase <<вхідний порт>> #E2D8F3
 interface GetPlayStatisticsUseCase <<вхідний порт>> #E2D8F3
 interface GetRecommendationsUseCase <<вхідний порт>> #E2D8F3
+interface GetSystemStateUseCase <<вхідний порт>> #E2D8F3
 interface ReconcileDocumentsUseCase <<вхідний порт>> #E2D8F3
 interface SearchLogsUseCase <<вхідний порт>> #E2D8F3
 interface SearchUseCase <<вхідний порт>> #E2D8F3
@@ -53,6 +55,7 @@ class GetMonsterCardHandler <<обробник>> #E2D8F3
 class GetNicheAnalyticsHandler <<обробник>> #E2D8F3
 class GetPlayStatisticsHandler <<обробник>> #E2D8F3
 class GetRecommendationsHandler <<обробник>> #E2D8F3
+class GetSystemStateHandler <<обробник>> #E2D8F3
 class ReconcileDocumentsHandler <<обробник>> #E2D8F3
 class SearchAdventuresHandler <<обробник>> #E2D8F3
 class SearchEncountersHandler <<обробник>> #E2D8F3
@@ -62,8 +65,10 @@ class TailLogsHandler <<обробник>> #E2D8F3
 interface ActivityBuffer <<вихідний порт>> #D2EADF
 interface ActivityRepository <<вихідний порт>> #D2EADF
 interface AdventureRepository <<вихідний порт>> #D2EADF
+interface AnalyticsStore <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CharacterRepository <<вихідний порт>> #D2EADF
+interface ClusterInspector <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
 interface EncounterRepository <<вихідний порт>> #D2EADF
@@ -92,6 +97,7 @@ GetMonsterCardUseCase <|.. GetMonsterCardHandler
 GetNicheAnalyticsUseCase <|.. GetNicheAnalyticsHandler
 GetPlayStatisticsUseCase <|.. GetPlayStatisticsHandler
 GetRecommendationsUseCase <|.. GetRecommendationsHandler
+GetSystemStateUseCase <|.. GetSystemStateHandler
 ReconcileDocumentsUseCase <|.. ReconcileDocumentsHandler
 SearchLogsUseCase <|.. SearchLogsHandler
 TailLogsUseCase <|.. TailLogsHandler
@@ -133,6 +139,7 @@ GetMonsterCardHandler --> CacheStore
 GetMonsterCardHandler --> GraphRepository
 GetMonsterCardHandler --> MonsterRepository
 GetNicheAnalyticsHandler --> AdventureRepository
+GetNicheAnalyticsHandler --> "0..1" AnalyticsStore
 GetNicheAnalyticsHandler --> CacheStore
 GetNicheAnalyticsHandler --> NicheAggregator
 GetNicheAnalyticsHandler --> ShardKeyService
@@ -143,6 +150,12 @@ GetPlayStatisticsHandler --> MonsterRepository
 GetRecommendationsHandler --> AdventureRepository
 GetRecommendationsHandler --> CacheStore
 GetRecommendationsHandler --> GraphRepository
+GetSystemStateHandler --> CacheStore
+GetSystemStateHandler --> ClusterInspector
+GetSystemStateHandler --> "0..1" DeferredQueue
+GetSystemStateHandler --> "0..1" EventPublisher
+GetSystemStateHandler --> "0..1" LogJournal
+GetSystemStateHandler --> ShardKeyService
 LikeAdventureHandler --> ActivityBuffer
 LikeAdventureHandler --> ActivityRepository
 LikeAdventureHandler --> AdventureRepository
@@ -164,6 +177,7 @@ SearchController --> "3" SearchUseCase : adventures\nmonsters\nencounters
 SearchLogsHandler --> LogJournal
 StatisticsController --> GetPlayStatisticsUseCase
 StatsStream --> GetLiveStatsUseCase
+SystemController --> GetSystemStateUseCase
 TailLogsHandler --> LogJournal
 legend right
 <back:#F1E0C0>      </back>  presentation — подання

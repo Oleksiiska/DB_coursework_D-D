@@ -15,12 +15,20 @@ def _service() -> dict:
     return compose["services"]["tests"]
 
 
-def test_tests_service_uses_internal_addresses_of_all_four_stores() -> None:
+def test_tests_service_uses_internal_addresses_of_all_stores() -> None:
     env = _service()["environment"]
-    assert env["MONGO_URI"] == "mongodb://mongos:27017"
+    assert env["MONGO_URI"] == "mongodb://mongos:27017,mongos-2:27017"
     assert env["SEARCH_URL"] == "http://elasticsearch:9200"
     assert env["GRAPH_URI"] == "bolt://neo4j:7687"
     assert env["CACHE_URL"].startswith("redis://redis:6379")
+    assert "@postgres:5432,postgres-replica:5432/" in env["POSTGRES_URL"]
+    assert env["CLICKHOUSE_URL"] == "http://clickhouse:8123"
+
+
+def test_tests_do_not_touch_the_relational_or_columnar_databases_of_the_system() -> None:
+    env = _service()["environment"]
+    assert env["POSTGRES_URL"].endswith("/dnd_test")
+    assert env["CLICKHOUSE_DATABASE"] == "analytics_test"
 
 
 def test_tests_do_not_touch_the_database_or_redis_of_the_system() -> None:

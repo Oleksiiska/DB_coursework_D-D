@@ -182,6 +182,54 @@ async def test_pause_between_refreshes_grows_with_their_duration() -> None:
     assert ingest._next_refresh_at == ingest._last_refresh + ingest.DERIVED_REFRESH_SECONDS
 
 
+async def test_derived_counts_are_limited_in_parallel() -> None:
+    """Підрахунки за тегами й світами йдуть до сховища обмеженою кількістю
+    одночасних запитів: п'ятсот разом займали пул з'єднань, і запис пакетів
+    чекав за ними в черзі."""
+    ingest, parts = handler()
+    adventures = parts["repositories"][DocumentKind.ADVENTURE]
+    original = adventures.count
+    running = peak = calls = 0
+
+    async def counted(spec=None):
+        nonlocal running, peak, calls
+        running += 1
+        calls += 1
+        peak = max(peak, running)
+        try:
+            await asyncio.sleep(0.01)
+            return await original(spec)
+        finally:
+            running -= 1
+
+    adventures.count = counted
+    tags = [f"tag-{number}" for number in range(3 * ingest.DERIVED_COUNT_CONCURRENCY)]
+    await ingest.handle([{**CRAWLED, "tags": json.dumps(tags)}], "csv")
+    await ingest.settle_derived(timeout=5)
+    assert calls >= len(tags)
+    assert 1 < peak <= ingest.DERIVED_COUNT_CONCURRENCY
+
+
+async def test_a_pass_takes_a_limited_portion_of_the_queue() -> None:
+    """Прохід перераховує не більше `DERIVED_REFRESH_LIMIT` об'єктів кожного виду;
+    решта лишається в черзі для наступних проходів і не губиться."""
+    ingest, _ = handler()
+    ingest.DERIVED_REFRESH_SECONDS = 0.01
+    ingest.DERIVED_REFRESH_LIMIT = 2
+    sizes: list[int] = []
+    original = ingest._refresh_derived
+
+    async def spy(batch):
+        sizes.append(len(batch[DocumentKind.TAG]))
+        await original(batch)
+
+    ingest._refresh_derived = spy
+    tags = [f"tag-{number}" for number in range(5)]
+    await ingest.handle([{**CRAWLED, "tags": json.dumps(tags)}], "csv")
+    await ingest.settle_derived(timeout=5)
+    assert max(sizes) <= 2 and len(sizes) >= 3 and sum(sizes) == len(tags)
+
+
 async def test_failed_refresh_returns_objects_to_the_queue() -> None:
     ingest, parts = handler()
     adventures = parts["repositories"][DocumentKind.ADVENTURE]

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Запуск повної системи й відкриття веб-інтерфейсу.
-#   ./scripts/start.sh [--build] [--no-crawler] [--no-browser]
-# --build — перезібрати образ після оновлення коду; --no-crawler — без краулера itch.io.
+#   ./scripts/start.sh [--build] [--no-crawler] [--no-browser] [--replicas]
+# --build — перезібрати образ після оновлення коду; --no-crawler — без краулера itch.io;
+# --replicas — набори реплік MongoDB по 3 вузли (етап 21; збережено в .env, повернення
+# до одного вузла — ./scripts/replicas.sh off; ~3 ГБ пам'яті понад звичайне).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # на Linux процеси контейнерів пишуть журнали від імені поточного користувача
@@ -13,6 +15,12 @@ for a in "$@"; do
     --build) args+=(--build) ;;
     --no-crawler) args+=(--scale crawler=0) ;;
     --no-browser) browser=0 ;;
+    --replicas)
+      touch .env
+      grep -v -E '^[[:space:]]*(MONGO_REPLICAS|COMPOSE_PROFILES)[[:space:]]*=' .env > .env.tmp || true
+      printf 'MONGO_REPLICAS=3\nCOMPOSE_PROFILES=replicas\n' >> .env.tmp && mv .env.tmp .env
+      export MONGO_REPLICAS=3 COMPOSE_PROFILES=replicas
+      echo "Набори реплік по 3 вузли (збережено в .env)" ;;
     *) echo "невідомий параметр: $a" >&2; exit 2 ;;
   esac
 done
@@ -27,8 +35,8 @@ fi
 url="http://127.0.0.1:${port:-8000}"
 echo "Очікування API на $url ..."
 for _ in $(seq 100); do
-  if curl -fs "$url/api/rate" >/dev/null 2>&1; then
-    echo "Систему запущено: $url"
+  if curl -fs "$url/api/health/live" >/dev/null 2>&1; then
+    echo "Систему запущено: $url (вузли й відмови — $url/#/system)"
     if [ "$browser" = 1 ]; then
       if command -v xdg-open >/dev/null; then xdg-open "$url" >/dev/null 2>&1 || true
       elif command -v open >/dev/null; then open "$url" || true; fi

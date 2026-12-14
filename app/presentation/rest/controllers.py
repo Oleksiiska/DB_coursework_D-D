@@ -16,6 +16,7 @@ from app.application.dto import (
     CredentialsDTO,
     LogLevelSettingDTO,
     LogQueryDTO,
+    MigrationRequestDTO,
     NicheQueryDTO,
     PlayStatisticsQueryDTO,
     PrincipalDTO,
@@ -29,6 +30,9 @@ from app.application.dto import (
 )
 from app.application.ports import (
     AuthenticateUseCase,
+    GetSystemStateUseCase,
+    ManageReplicationUseCase,
+    MigrateDataUseCase,
     ConfigureLogLevelUseCase,
     ConfigureRateUseCase,
     ConfigureShardLayoutUseCase,
@@ -158,6 +162,7 @@ class AnalyticsController:
             order=str(params.get("order") or "count"),
             limit=int(params.get("limit") or 20),
             refresh=bool(params.get("refresh")),
+            engine=str(params.get("engine") or "mapreduce"),
         )
         return dto_to_dict(await self._niche_analytics.handle(query))
 
@@ -307,6 +312,69 @@ class ShardController:
         return dto_to_dict(await self._configure_shards.handle(int(payload["shards"]), actor))
 
 
+class SystemController:
+    """`GET /api/system`, `/api/health` — стан вузлів і процесів (етап 21);
+    `POST /api/admin/replication/…` — перевибори й підвищення standby."""
+
+    def __init__(self, system_state: GetSystemStateUseCase, replication: ManageReplicationUseCase) -> None:
+        self._system_state = system_state
+        self._replication = replication
+
+    async def state(self) -> dict[str, Any]:
+        return dto_to_dict(await self._system_state.handle())
+
+    async def health(self) -> tuple[int, dict[str, Any]]:
+        """Зведення для перевірок і засобу навчальних відмов: 200 — система
+        працює (зокрема з деградацією), 503 — недоступне те, без чого вона не працює."""
+        state = await self._system_state.handle()
+        body = {"status": state.status, "taken_at": state.taken_at.isoformat(), "problems": state.problems}
+        return (503 if state.status == "down" else 200), body
+
+    async def step_down(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._replication.step_down(str(payload["replica_set"]), actor))
+
+    async def promote(self, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._replication.promote(actor))
+
+
+class MigrationController:
+    """`GET/POST /api/admin/migrations` — версії схем і перенесення даних між
+    СУБД (етап 16, адміністратор). Перенесення триває у фоні процесу API, його
+    хід видно в стані (місця зупинки оновлюються після кожного пакета)."""
+
+    def __init__(self, migrate: MigrateDataUseCase) -> None:
+        self._migrate = migrate
+        self._running: Any = None
+        self._last: dict[str, Any] | None = None
+
+    async def status(self) -> dict[str, Any]:
+        status = dto_to_dict(await self._migrate.status())
+        status["running"] = self._running is not None and not self._running.done()
+        status["last"] = self._last
+        return status
+
+    async def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        import asyncio
+
+        request = MigrationRequestDTO(
+            plan=str(payload.get("plan") or ""), restart=bool(payload.get("restart")),
+            verify=True, copy=not bool(payload.get("verify_only")),
+            sample_size=int(payload.get("sample_size") or 200))
+        request.validate()
+        if self._running is not None and not self._running.done():
+            return {"started": False, "plan": request.plan, "message": "перенесення вже триває — дочекайтеся завершення"}
+
+        async def run() -> None:
+            try:
+                self._last = dto_to_dict(await self._migrate.handle(request))
+            except Exception as error:  # noqa: BLE001 — результат показує стан
+                self._last = {"plan": request.plan, "error": f"{type(error).__name__}: {error}"}
+
+        self._last = None
+        self._running = asyncio.create_task(run())
+        return {"started": True, "plan": request.plan}
+
+
 def log_query(params: dict[str, Any]) -> LogQueryDTO:
     """Параметри запиту журналу → LogQueryDTO; рівень і межу перевіряє сценарій."""
     return LogQueryDTO(
@@ -339,13 +407,20 @@ class ErrorTranslator:
         "ConnectionError": 503,
     }
 
+    #: Класи помилок цих бібліотек за назвою можуть збігатися з доменними (ValidationError моделі pydantic)
+    #: і не відображаються: це помилка даних на боці сервера, а не запиту
+    FOREIGN_MODULES: tuple[str, ...] = ("pydantic",)
+
     def to_response(self, error: Exception) -> tuple[int, dict[str, Any]]:
         """Код за найближчим відомим класом помилки в ієрархії; невідома
         помилка — 500 і запис рівня ERROR (таблиця 4.17). Недоступне
         сховище чи його розділ — 503 і попередження: це стан середовища,
-        а не помилка коду (п. 4.4)."""
+        а не помилка коду (п. 4.4). Клас збігається за назвою лише з
+        власних модулів і стандартної бібліотеки: збережений документ, що
+        не проходить модель читання (ValidationError pydantic), — невідома
+        помилка, а не 422, і потрапляє в журнал."""
         for cls in type(error).__mro__:
-            if cls.__name__ in self.MAPPING:
+            if cls.__name__ in self.MAPPING and not cls.__module__.startswith(self.FOREIGN_MODULES):
                 status = self.MAPPING[cls.__name__]
                 break
         else:

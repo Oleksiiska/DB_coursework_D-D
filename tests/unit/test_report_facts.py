@@ -218,7 +218,11 @@ def test_config_is_mounted_read_only_into_every_app_container() -> None:
     for name in ("api", "csv-loader", "generator", "crawler", "ingest-worker", "storage-check"):
         assert "./config:/app/config:ro" in compose["services"][name]["volumes"], name
     assert compose["services"]["api"]["ports"] == ["127.0.0.1:${API_PORT:-8000}:8000"]
-    assert all("profiles" not in service for service in compose["services"].values())
+    # профіль має лише реплікація (етап 21): другий і третій вузол кожного набору реплік
+    profiled = {name: service["profiles"] for name, service in compose["services"].items() if "profiles" in service}
+    assert set(profiled) == {f"mongo-config-{x}" for x in "bc"} | {f"mongo-shard-{n}{x}" for n in (1, 2, 3)
+                                                                    for x in "bc"}
+    assert all(profiles == ["replicas"] for profiles in profiled.values())
     single = yaml.safe_load((PROJECT / "docker-compose.yml").read_text(encoding="utf-8"))
     assert "./config:/app/config:ro" in single["services"]["storage-check"]["volumes"]
 
@@ -298,7 +302,9 @@ def test_niche_analytics_of_section_4_12() -> None:
 
     assert QUERY_GROUP_COVERAGE[11] == (GetNicheAnalyticsUseCase,) and max(QUERY_GROUP_COVERAGE) == 11
     assert GetNicheAnalyticsHandler.CACHE_TTL_SECONDS == 300
-    assert GetNicheAnalyticsHandler.CACHE_PREFIX == "analytics:niches:v1"
+    assert GetNicheAnalyticsHandler.CACHE_PREFIX == "analytics:niches:v2"
+    # той самий запит у стовпцевому сховищі (етап 16): кеш лише на 15 с — сховище веде потік змін
+    assert GetNicheAnalyticsHandler.COLUMNAR_CACHE_TTL_SECONDS == 15
     assert (RATING_BINS, NicheAggregator.MIN_RATED) == (10, 5)
     assert PLAY_TIERS == ((1, 4), (5, 10), (11, 16), (17, 20))
     assert [d.value for d in CatalogDimension] == ["tag", "system", "setting", "tier", "year"]

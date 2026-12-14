@@ -1,10 +1,10 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Коміт і відправлення на GitHub змін блоків K, G, F, E (10.12.2026):
-    користувачі й ролі, лайки, відгуки й завантаження; ODM/OGM, Redis OM і
-    Elasticsearch DSL; демонстрація відмови шарда; інструменти замірів і
-    керування шардами з вебу; виправлення завантаження великих наборів даних.
+    Коміт і відправлення на GitHub змін 10–14.12.2026: міграція облікових даних
+    у PostgreSQL і аналітики в ClickHouse (етап 16), реплікація, аналіз ризиків
+    і відновлення, навчальні відмови, сторінка «Система» (етап 21), а також
+    виправлення збережених коментарів без тексту, кешу сторінки й потоку SSE.
 .DESCRIPTION
     1. Перевіряє git, автора комітів і зв'язок з GitHub (git fetch).
     2. Додає всі зміни робочої копії, крім самого скрипта, прибирає з
@@ -107,66 +107,65 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Stages K, G, F, E and ingest fix: users, ORM, failover, shard zones
+Stages 16 and 21: PostgreSQL and ClickHouse, replication, risk analysis
 
-K - users and activity:
-- users collection with a unique login, scrypt password hashes, sessions
-  in Redis (Redis OM, only the token's SHA-256 stored), HttpOnly
-  SameSite=Strict cookie or Bearer token, login throttling, all sessions
-  closed when a role or password changes
-- two roles: user (like, review, download) and admin (also review
-  moderation, partial data deletion, generation rate, journal, shard
-  layout); checked in use cases (401 for guests, 403 without the
-  permission); tools/users and scripts/users create the first admin
-- likes (one per user, unique _id), user reviews (one per user, atomic
-  conditional upsert, optimistic edit), downloads (direct $inc or
-  buffered in Redis and flushed every 2 s); adventure_activity sharded
-  with the same zones as adventures
-- popularity synced to the search index every 2 s; search sorted by
-  likes and downloads; re-ingest of an adventure keeps its activity
-- admin UI: delete an adventure, purge by conditions with a plan first;
-  purge cascades to likes and activity
-- web: Register / Sign in in the header, a role strip, a "what can I do"
-  dialog with the rights of the role; Forge panels are locked with an
-  explanation for guests and players
+Stage 16 - migration to other DBMS:
+- PostgreSQL 17 for users, likes, reviews and activity counters
+  (ACCOUNTS_STORE=postgres): SQLAlchemy 2.0 ORM over asyncpg, unique
+  login, foreign keys with cascades, transactional review changes;
+  writes go to the primary, lists and counters to the standby
+- versioned schema migrations for MongoDB, PostgreSQL and ClickHouse
+  (migrations/*, checksums, a runner lock, one transaction per
+  PostgreSQL migration); one-shot migrate process before the app starts
+- data migration between stores (tools/migrate, scripts/migrate):
+  batches by key, checkpoint after every batch (resume after a crash,
+  idempotent repeat), verification by counts and a field-by-field
+  sample, rows rejected by a foreign key reported with the reason;
+  accounts-to-postgres and the rollback plan accounts-to-mongo
+- ClickHouse 25.8 column store for niche analytics fed by MongoDB change
+  streams (analytics-sync): T0 backfill, versioned rows in
+  ReplacingMergeTree(_version, _deleted), deletes as tombstones, resume
+  token after every batch, full reload when the oplog moved on; Atlas
+  can switch between MapReduce on shards and ClickHouse
 
-G - object mapping:
-- Beanie ODM models for every MongoDB collection (documents identical to
-  the previous mapper, no migration), neomodel OGM nodes and traversals,
-  Redis OM sessions, Elasticsearch DSL index schemas
+Stage 21 - replication, risks and recovery:
+- MongoDB replica sets of 3 members for the config server and every
+  shard (compose profile replicas, scripts/replicas on|off, members added
+  one at a time, shrink with a step-down of the home member), a second
+  mongos, w: majority writes and primaryPreferred reads
+- PostgreSQL primary + standby with streaming replication: manual
+  promote (refused while the primary is up), the old primary rewinds
+  with pg_rewind and returns as a standby, a guard stops a stale primary
+  after a simultaneous restart (no split brain); node logs in logs/
+- System page (#/system, GET /api/system, /api/health): every node,
+  primary, lag, quorum, problems with the way out, an event log of
+  failures and recoveries, step-down and promote buttons for the admin,
+  schema and data migration panel
+- drills with measurements (tools/drill, scripts/drill): probes write
+  and read every zone, PostgreSQL and the API twice a second, the script
+  breaks a node (stop, kill or network disconnect) and repairs it; the
+  report gives outage, detection and recovery times and checks that no
+  acknowledged write was lost
+- backups of the primary stores (scripts/backup: mongodump through
+  mongos with the balancer stopped, pg_dump from the standby; restore
+  adds missing documents) and rebuilding of projections from MongoDB
+  (tools/rebuild, scripts/rebuild)
+- docs/RISKS.md: register of 20 risks with probability, impact, RTO,
+  RPO and the recovery procedure for each, measured numbers, demo order
+- PostgreSQL or ClickHouse down at start-up no longer blocks the system:
+  the API applies their migrations as soon as they answer
 
-F - shard failover demo:
-- tools/failover and scripts/failover-demo: probe documents through the
-  real publish path, stop or kill a shard, wait for the queue and the
-  deferred parts, reconcile every key in MongoDB, Elasticsearch and Neo4j
+Fixes:
+- stored comments without text or author were saved with null and
+  reading the adventure failed with 422; such values are read as empty
+  strings, and a stored document failing the read model is a 500
+- page and static files served with Cache-Control: no-cache; the stats
+  stream (SSE) is open only in the visible tab
 
-E - performance tooling and shard zones:
-- tools/long_run and scripts/long-run: long write run with per-store batch
-  time, queue depth and storage size; report with the slowdown minute,
-  the culprit store, pause and resume, 100 GB projection and an SVG chart
-- tools/zones and scripts/zones: 1, 2 or 3 shards serve the data without
-  rebuilding the cluster; Locust S5 activity scenario with a hot
-  document; memory and index refresh settings in compose
-- web: Forge panel "Shards: where the data lives" and GET/POST
-  /api/admin/shards (admin only): 1, 2 or 3 shards, progress of the
-  chunk moves; stopping a container stays a docker command
+Also: 455 unit tests and new integration tests (PostgreSQL, ClickHouse,
+migration from MongoDB), regenerated docs/diagrams (PlantUML)
 
-Ingest fix - nothing loaded once the catalogue passed ~2 million
-documents: derived counters of authors, tags and settings were
-recomputed inside every batch (about 33 s of a 34-67 s batch). They are
-now refreshed by a background task, at most every 30 s and with a pause
-proportional to the last pass, so on huge catalogues they can lag by
-minutes.
-
-Tests: integration tests run inside the compose network
-(docker-compose.tools.yml, scripts/integration-tests.*) on their own
-databases and Redis db 15; the distribution test is isolated.
-
-Also: 409 unit tests, new integration tests (users and activity, ORM,
-shard layout), regenerated docs/diagrams/*.puml (PNG/SVG to be rendered
-with plantuml.jar)
-
-Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29
 '@
     $messageFile = [System.IO.Path]::GetTempFileName()

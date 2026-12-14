@@ -13,7 +13,8 @@ class GetAdventureActivityHandler:
     """Реалізує порт `GetAdventureActivityUseCase`.
 
     Активність не кешується: вона читається окремим точковим запитом за
-    ключем і shard_key (один шард), тож користувач одразу бачить свою дію, а
+    ключем, тож користувач одразу бачить свою дію (читання з первинного
+    вузла; гість — з репліки, якщо вона є), а
     картка пригоди (кеш 10 хв) від активності не залежить і не скидається.
     Масив відгуків читається частково — останні REVIEWS_LIMIT, а власний
     відгук того, хто дивиться, — окремою проєкцією: гаряча пригода з тисячами
@@ -29,7 +30,9 @@ class GetAdventureActivityHandler:
         self._buffer = buffer
 
     async def handle(self, adventure_id: str, actor: PrincipalDTO | None) -> ActivityDTO:
-        activity = await self._activity.get(adventure_id, reviews_limit=self.REVIEWS_LIMIT)
+        # гість власних змін не має — його читання може йти з репліки (етап 21);
+        # той, хто увійшов, читає з первинного вузла й одразу бачить свою дію
+        activity = await self._activity.get(adventure_id, reviews_limit=self.REVIEWS_LIMIT, fresh=actor is not None)
         activity = activity or AdventureActivity(adventure_id=adventure_id)
         pending = 0
         if self._buffer is not None:

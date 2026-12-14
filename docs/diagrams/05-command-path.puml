@@ -11,21 +11,25 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 10.12.2026 · побудовано з вихідного коду
+станом на 14.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
+class AnalyticsSyncWorker <<процес>> #FCE9B8
 class CrawlerWorker <<процес>> #FCE9B8
 class CsvLoader <<процес>> #FCE9B8
 class GeneratorWorker <<процес>> #FCE9B8
 class IngestWorker <<процес>> #FCE9B8
+class MigrateWorker <<процес>> #FCE9B8
 class StorageCheck <<процес>> #FCE9B8
 class ActivityController <<контролер>> #F1E0C0
 class AdminController <<контролер>> #F1E0C0
 class AdminDataController <<контролер>> #F1E0C0
 class AuthController <<контролер>> #F1E0C0
 class LogController <<контролер>> #F1E0C0
+class MigrationController <<контролер>> #F1E0C0
 class ShardController <<контролер>> #F1E0C0
+class SystemController <<контролер>> #F1E0C0
 class ConfigureLogLevelHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
 class ConfigureShardLayoutHandler <<обробник>> #E2D8F3
@@ -35,11 +39,16 @@ class IngestDocumentHandler <<обробник>> #E2D8F3
 class LikeAdventureHandler <<обробник>> #E2D8F3
 class LoginHandler <<обробник>> #E2D8F3
 class LogoutHandler <<обробник>> #E2D8F3
+class ManageReplicationHandler <<обробник>> #E2D8F3
+class MigrateDataHandler <<обробник>> #E2D8F3
+class MigrateSchemaHandler <<обробник>> #E2D8F3
 class MonitorStorageHandler <<обробник>> #E2D8F3
 class PurgeDocumentsHandler <<обробник>> #E2D8F3
+class RebuildProjectionsHandler <<обробник>> #E2D8F3
 class RegisterUserHandler <<обробник>> #E2D8F3
 class ReviewAdventureHandler <<обробник>> #E2D8F3
 class SyncActivityHandler <<обробник>> #E2D8F3
+class SyncAnalyticsHandler <<обробник>> #E2D8F3
 interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureShardLayoutUseCase <<вхідний порт>> #E2D8F3
@@ -49,16 +58,23 @@ interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
 interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3
 interface LoginUseCase <<вхідний порт>> #E2D8F3
 interface LogoutUseCase <<вхідний порт>> #E2D8F3
+interface ManageReplicationUseCase <<вхідний порт>> #E2D8F3
+interface MigrateDataUseCase <<вхідний порт>> #E2D8F3
+interface MigrateSchemaUseCase <<вхідний порт>> #E2D8F3
 interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
 interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
+interface RebuildProjectionsUseCase <<вхідний порт>> #E2D8F3
 interface RegisterUserUseCase <<вхідний порт>> #E2D8F3
 interface ReviewAdventureUseCase <<вхідний порт>> #E2D8F3
 interface SyncActivityUseCase <<вхідний порт>> #E2D8F3
+interface SyncAnalyticsUseCase <<вхідний порт>> #E2D8F3
 interface ActivityBuffer <<вихідний порт>> #D2EADF
 interface ActivityRepository <<вихідний порт>> #D2EADF
 interface AdventureRepository <<вихідний порт>> #D2EADF
+interface AnalyticsStore <<вихідний порт>> #D2EADF
 interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
+interface ChangeFeed <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
@@ -72,8 +88,13 @@ interface IndexEraser <<вихідний порт>> #D2EADF
 interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
+interface MigrationLedger <<вихідний порт>> #D2EADF
+interface MigrationSource <<вихідний порт>> #D2EADF
+interface MigrationTarget <<вихідний порт>> #D2EADF
 interface PasswordHasher <<вихідний порт>> #D2EADF
 interface PopularityIndex <<вихідний порт>> #D2EADF
+interface ReplicationControl <<вихідний порт>> #D2EADF
+interface SchemaMigrator <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
 interface ShardLayoutControl <<вихідний порт>> #D2EADF
@@ -82,6 +103,7 @@ interface StorageInspector <<вихідний порт>> #D2EADF
 interface UserRepository <<вихідний порт>> #D2EADF
 class DocumentValidator <<служба>> #D2EADF
 class EnvironmentClassifier <<служба>> #D2EADF
+class NicheAggregator <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
 ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
@@ -93,16 +115,22 @@ IngestDocumentUseCase <|.. IngestDocumentHandler
 LikeAdventureUseCase <|.. LikeAdventureHandler
 LoginUseCase <|.. LoginHandler
 LogoutUseCase <|.. LogoutHandler
+ManageReplicationUseCase <|.. ManageReplicationHandler
+MigrateDataUseCase <|.. MigrateDataHandler
+MigrateSchemaUseCase <|.. MigrateSchemaHandler
 MonitorStorageUseCase <|.. MonitorStorageHandler
 PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
+RebuildProjectionsUseCase <|.. RebuildProjectionsHandler
 RegisterUserUseCase <|.. RegisterUserHandler
 ReviewAdventureUseCase <|.. ReviewAdventureHandler
 SyncActivityUseCase <|.. SyncActivityHandler
+SyncAnalyticsUseCase <|.. SyncAnalyticsHandler
 ActivityController --> DownloadAdventureUseCase
 ActivityController --> LikeAdventureUseCase
 ActivityController --> ReviewAdventureUseCase
 AdminController --> ConfigureRateUseCase
 AdminDataController --> DeleteDataUseCase
+AnalyticsSyncWorker --> SyncAnalyticsUseCase
 AuthController --> LoginUseCase
 AuthController --> LogoutUseCase
 AuthController --> RegisterUserUseCase
@@ -150,6 +178,19 @@ LoginHandler --> PasswordHasher
 LoginHandler --> SessionStore
 LoginHandler --> UserRepository
 LogoutHandler --> SessionStore
+ManageReplicationHandler --> ReplicationControl
+MigrateDataHandler --> "0..1" MetricsSink
+MigrateDataHandler --> "0..1" MigrateSchemaHandler
+MigrateDataHandler --> MigrationLedger
+MigrateDataHandler --> "*" MigrationSource : реєстр
+MigrateDataHandler --> "*" MigrationTarget : реєстр
+MigrateDataHandler --> NicheAggregator
+MigrateSchemaHandler --> "*" SchemaMigrator
+MigrateWorker --> MigrateDataUseCase
+MigrateWorker --> MigrateSchemaUseCase
+MigrateWorker --> "0..1" MigrationSource
+MigrateWorker --> "0..1" MigrationTarget
+MigrationController --> MigrateDataUseCase
 MonitorStorageHandler --> CacheStore
 MonitorStorageHandler --> StorageInspector
 PurgeDocumentsHandler --> "0..1" ActivityRepository
@@ -160,6 +201,10 @@ PurgeDocumentsHandler --> GraphEraser
 PurgeDocumentsHandler --> "*" IndexEraser : реєстр
 PurgeDocumentsHandler --> "0..1" LikeRepository
 PurgeDocumentsHandler --> ShardKeyService
+RebuildProjectionsHandler --> "*" CrudRepository : реєстр
+RebuildProjectionsHandler --> "*" DocumentEraser : реєстр
+RebuildProjectionsHandler --> GraphRepository
+RebuildProjectionsHandler --> "*" SearchIndex : реєстр
 RegisterUserHandler --> "0..1" MetricsSink
 RegisterUserHandler --> PasswordHasher
 RegisterUserHandler --> UserRepository
@@ -175,6 +220,13 @@ SyncActivityHandler --> ActivityRepository
 SyncActivityHandler --> LikeRepository
 SyncActivityHandler --> MetricsSink
 SyncActivityHandler --> PopularityIndex
+SyncAnalyticsHandler --> AnalyticsStore
+SyncAnalyticsHandler --> CacheStore
+SyncAnalyticsHandler --> ChangeFeed
+SyncAnalyticsHandler --> MetricsSink
+SyncAnalyticsHandler --> MigrateDataUseCase
+SyncAnalyticsHandler --> NicheAggregator
+SystemController --> ManageReplicationUseCase
 legend right
 <back:#FCE9B8>      </back>  процеси
 <back:#F1E0C0>      </back>  presentation — подання

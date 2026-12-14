@@ -27,11 +27,16 @@ from app.application.commands import (
     LikeAdventureHandler,
     LoginHandler,
     LogoutHandler,
+    ManageReplicationHandler,
+    MigrateDataHandler,
+    RebuildProjectionsHandler,
+    MigrateSchemaHandler,
     MonitorStorageHandler,
     PurgeDocumentsHandler,
     RegisterUserHandler,
     ReviewAdventureHandler,
     SyncActivityHandler,
+    SyncAnalyticsHandler,
 )
 from app.application.commands.documents import assign_natural_id, build_entity
 from app.application.queries import (
@@ -46,6 +51,7 @@ from app.application.queries import (
     GetNicheAnalyticsHandler,
     GetPlayStatisticsHandler,
     GetRecommendationsHandler,
+    GetSystemStateHandler,
     ReconcileDocumentsHandler,
     SearchAdventuresHandler,
     SearchEncountersHandler,
@@ -57,7 +63,9 @@ from app.domain.ports import (
     ActivityBuffer,
     ActivityRepository,
     AdventureRepository,
+    AnalyticsStore,
     CacheStore,
+    ClusterInspector,
     CharacterRepository,
     CrudRepository,
     DataQualityLog,
@@ -72,6 +80,7 @@ from app.domain.ports import (
     MetricsSink,
     MonsterRepository,
     PasswordHasher,
+    ReplicationControl,
     SearchIndex,
     SessionStore,
     ShardLayoutControl,
@@ -87,14 +96,31 @@ from app.domain.services import (
     ShardKeyService,
     VocabularyNormalizer,
 )
-from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, zone_partition
+from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, StoreKind, zone_partition
 from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
 from app.infrastructure.messaging import QueueAdapter
 from app.infrastructure.observability import FileDataQualityLog, LoggingConfigurator, RedisLogJournal
 from app.infrastructure.persistence import (
+    ClickHouseAnalyticsStore,
+    ClickHouseHttp,
+    ClickHouseSchemaMigrator,
+    ClusterInspectorAdapter,
+    MongoAccountsTarget,
     MongoActivityRepository,
+    MongoChangeFeed,
     MongoLikeRepository,
+    MongoMigrationSource,
+    MongoSchemaMigrator,
     MongoUserRepository,
+    PostgresAccountsSource,
+    PostgresAccountsTarget,
+    PostgresActivityRepository,
+    PostgresEngines,
+    PostgresLikeRepository,
+    PostgresSchemaMigrator,
+    PostgresUserRepository,
+    RedisMigrationLedger,
+    ReplicationControlAdapter,
     RedisActivityBuffer,
     GraphAdapter,
     PartitionHealth,
@@ -129,6 +155,9 @@ from app.infrastructure.sources.generator_source import (
 #: Каталог пакета app/: списки вручну лежать поруч із кодом і потрапляють
 #: в образ разом із ним, тож шлях до них не залежить від робочого каталогу
 APP_DIR = Path(__file__).resolve().parents[2]
+#: Каталог версійних міграцій схем (етап 16): поруч із пакетом app/ — у
+#: репозиторії й у образі (/app/migrations)
+MIGRATIONS_DIR = APP_DIR.parent / "migrations"
 
 log = logging.getLogger("launcher")
 
@@ -189,6 +218,33 @@ class Settings:
     #: Інтервал оновлення пошукових індексів (refresh_interval, етап E):
     #: порожньо — значення рушія (1 с); під довгим інтенсивним записом — 5s–30s
     search_refresh_interval: str = ""
+    #: Де живуть користувачі, лайки й активність пригод (етап 16): mongo —
+    #: документне сховище (як до міграції), postgres — реляційне
+    accounts_store: str = "mongo"
+    #: Реляційне сховище: адреса libpq, кілька вузлів через кому —
+    #: postgresql://dnd:dnd@postgres:5432,postgres-replica:5432/dnd
+    postgres_url: str = ""
+    #: Перша міграція користувачів з документного сховища в реляційне під час
+    #: процесу migrate, якщо реляційне ще порожнє (1 — так, 0 — ні)
+    accounts_auto_migrate: int = 1
+    #: Стовпцеве сховище аналітики (HTTP-інтерфейс ClickHouse)
+    clickhouse_url: str = ""
+    clickhouse_database: str = "analytics"
+    clickhouse_user: str = "default"
+    clickhouse_password: str = ""
+    #: Каталог версійних міграцій схем
+    migrations_dir: str = str(MIGRATIONS_DIR)
+    #: Вузлів у кожному наборі реплік документного сховища (1 або 3, профіль
+    #: replicas) — для сторінки «Система»
+    mongo_replicas: int = 1
+    #: Звідки читає аналітика (ніші, статистика гри): secondaryPreferred —
+    #: вторинні вузли шардів, якщо вони є; primary — лише первинні
+    mongo_analytics_read: str = "secondaryPreferred"
+    #: Звідки читають картки й пошук (етап 21): primaryPreferred — з первинного
+    #: вузла шарда, а під час виборів нового первинного — з вторинного (можливо,
+    #: на частку секунди застаріле), тож читання не зупиняється на ~10 с виборів.
+    #: Без реплік не змінює нічого: інших вузлів немає.
+    mongo_read_preference: str = "primaryPreferred"
 
     #: Назви індексів за видом документа
     index_names: dict[DocumentKind, str] = field(
@@ -252,6 +308,11 @@ class Adapters:
     hasher: PasswordHasher
     #: Розміщення даних за шардами (етап E)
     shard_layout: ShardLayoutControl
+    #: Стан вузлів і керування ролями реплік (етап 21)
+    cluster: ClusterInspector | None = None
+    replication: ReplicationControl | None = None
+    #: Стовпцеве сховище аналітики (етап 16); None — не налаштоване
+    analytics: AnalyticsStore | None = None
     sources: dict[str, DocumentSource] = field(default_factory=dict)
 
 
@@ -289,6 +350,11 @@ class UseCases:
     sync_activity: SyncActivityHandler
     delete_data: DeleteDataHandler
     configure_shards: ConfigureShardLayoutHandler
+    #: Стан системи, реплікація й міграції (етапи 16, 21)
+    system_state: GetSystemStateHandler
+    replication: ManageReplicationHandler
+    migrate_schema: MigrateSchemaHandler
+    migrate_data: MigrateDataHandler
 
 
 class Container:
@@ -376,6 +442,9 @@ class Container:
         self._health: PartitionHealth | None = None
         self._process = "app"
         self._background: set[Any] = set()
+        self._postgres: PostgresEngines | None = None
+        self._clickhouse: ClickHouseHttp | None = None
+        self._cluster: ClusterInspectorAdapter | None = None
 
     @property
     def settings(self) -> Settings:
@@ -408,8 +477,11 @@ class Container:
             serverSelectionTimeoutMS=self._settings.mongo_timeout_ms,
             # Запис підтверджується лише після запису в журнал на диску
             # (п. 4.4): у кластері це значення за замовчуванням, а на одному
-            # вузлі без явного w запис підтверджувався б ще з пам'яті
+            # вузлі без явного w запис підтверджувався б ще з пам'яті. З
+            # наборами реплік — більшістю вузлів: підтверджений запис
+            # переживає втрату первинного вузла (етап 21)
             w="majority",
+            readPreference=self._settings.mongo_read_preference or "primary",
         )
         await self._documents.admin.command("ping")
         # Моделі ODM знають свої колекції з цього моменту; індекси створює ensure_storage
@@ -448,6 +520,37 @@ class Container:
             self._search = AsyncElasticsearch(self._settings.search_url, request_timeout=30, retry_on_timeout=True)
         return self._search
 
+    @property
+    def accounts_in_postgres(self) -> bool:
+        store = (self._settings.accounts_store or "mongo").strip().lower()
+        if store not in ("mongo", "postgres"):
+            raise ValueError(f"ACCOUNTS_STORE: mongo або postgres, отримано {store!r}")
+        if store == "postgres" and not self._settings.postgres_url:
+            raise ValueError("ACCOUNTS_STORE=postgres потребує POSTGRES_URL")
+        return store == "postgres"
+
+    def postgres_engines(self) -> PostgresEngines:
+        """Пули з'єднань реляційного сховища: запис — primary, читання — standby."""
+        if not self._settings.postgres_url:
+            raise RuntimeError("реляційне сховище не налаштоване: задайте POSTGRES_URL")
+        if self._postgres is None:
+            self._postgres = PostgresEngines(self._settings.postgres_url)
+        return self._postgres
+
+    def clickhouse_client(self) -> ClickHouseHttp | None:
+        """HTTP-клієнт стовпцевого сховища; None — CLICKHOUSE_URL не задано."""
+        if not self._settings.clickhouse_url:
+            return None
+        if self._clickhouse is None:
+            self._clickhouse = ClickHouseHttp(
+                self._settings.clickhouse_url, self._settings.clickhouse_database,
+                user=self._settings.clickhouse_user, password=self._settings.clickhouse_password)
+        return self._clickhouse
+
+    def analytics_store(self) -> ClickHouseAnalyticsStore | None:
+        client = self.clickhouse_client()
+        return ClickHouseAnalyticsStore(client) if client is not None else None
+
     def graph_driver(self) -> Any:
         """Асинхронний драйвер графового сховища; автентифікацію в локальному
         стенді вимкнено (таблиця 4.8)."""
@@ -459,23 +562,44 @@ class Container:
 
     # --- адаптери ---
 
-    def repository(self, kind: DocumentKind) -> CrudRepository:
-        """Репозиторій виду документа: спеціалізований або узагальнений."""
+    def repository(self, kind: DocumentKind, guarded: bool = True) -> CrudRepository:
+        """Репозиторій виду документа: спеціалізований або узагальнений.
+
+        guarded=False — окремий екземпляр без запобіжника розділів: кожне
+        звернення справді йде до сховища (заміри навчальних відмов, tools/drill),
+        а не відхиляється до часу наступної перевірки розділу."""
         if self._documents is None:
             raise RuntimeError("документне сховище не під'єднано: спершу connect_documents()")
-        if kind not in self._repositories:
+        if kind not in self._repositories or not guarded:
             model = self.DOCUMENT_MODELS[kind]
             repository_class = self.REPOSITORY_CLASSES.get(kind, self.GENERIC_REPOSITORY)
             keys = self.shard_keys()
             sharded = kind in self.SHARDED_KINDS
-            self._repositories[kind] = repository_class(
+            repository = repository_class(
                 self._documents, model.Settings.name, OdmDocumentMapper(model),
                 database=self._settings.mongo_database,
                 shard_key_of=keys.key_value if sharded else None,
                 partition_of=(lambda entity_id: zone_partition(keys.shard_for(entity_id))) if sharded else None,
-                health=self.partition_health(),
+                health=self.partition_health() if guarded else None,
             )
+            repository.analytics_read_preference = self.analytics_read_preference()
+            if not guarded:
+                return repository
+            self._repositories[kind] = repository
         return self._repositories[kind]
+
+    def analytics_read_preference(self) -> Any:
+        """Перевага читання для аналітики (етап 21): secondaryPreferred —
+        вторинні вузли шардів, якщо є; без реплік — первинний, як і раніше."""
+        from pymongo import ReadPreference
+
+        mode = (self._settings.mongo_analytics_read or "primary").strip()
+        preferences = {"primary": None, "primaryPreferred": ReadPreference.PRIMARY_PREFERRED,
+                       "secondary": ReadPreference.SECONDARY, "secondaryPreferred": ReadPreference.SECONDARY_PREFERRED,
+                       "nearest": ReadPreference.NEAREST}
+        if mode not in preferences:
+            raise ValueError(f"MONGO_ANALYTICS_READ: одне з {', '.join(preferences)}, отримано {mode!r}")
+        return preferences[mode]
 
     def partition_health(self) -> PartitionHealth:
         """Запобіжник розділів документного сховища — один на процес (п. 4.4);
@@ -534,11 +658,30 @@ class Container:
             for kind, name in self._settings.index_names.items()
         }
 
-    def activity_repository(self) -> MongoActivityRepository:
-        """Активність пригод — у зоні своєї пригоди: той самий ключ розподілу."""
+    def activity_repository(self) -> ActivityRepository:
+        """Активність пригод: у документному сховищі — у зоні своєї пригоди (той
+        самий ключ розподілу), у реляційному — таблиці adventure_activity і
+        user_reviews (ACCOUNTS_STORE=postgres, етап 16)."""
         keys = self.shard_keys()
+        if self.accounts_in_postgres:
+            return PostgresActivityRepository(self.postgres_engines(), shard_key_of=keys.key_value)
         return MongoActivityRepository(shard_key_of=keys.key_value,
                                        partition_of=lambda adventure_id: zone_partition(keys.shard_for(adventure_id)))
+
+    def account_repositories(self) -> tuple[UserRepository, LikeRepository]:
+        if self.accounts_in_postgres:
+            engines = self.postgres_engines()
+            return PostgresUserRepository(engines), PostgresLikeRepository(engines)
+        return MongoUserRepository(), MongoLikeRepository()
+
+    def cluster_inspector(self) -> ClusterInspectorAdapter:
+        """Стан вузлів усіх сховищ — один на процес (тримає прямі з'єднання з вузлами)."""
+        if self._cluster is None:
+            self._cluster = ClusterInspectorAdapter(
+                self._documents, self._settings.mongo_uri, search=self.search_client(), graph=self.graph_driver(),
+                redis=self.redis(self._settings.cache_url), clickhouse=self.clickhouse_client(),
+                postgres_url=self._settings.postgres_url or None)
+        return self._cluster
 
     @property
     def buffered_counters(self) -> bool:
@@ -564,6 +707,8 @@ class Container:
             await self.connect_documents()
         repositories = {kind: self.repository(kind) for kind in DocumentKind}
         queue = self.queue()
+        users, likes = self.account_repositories()
+        cluster = self.cluster_inspector()
         return Adapters(
             adventures=repositories[DocumentKind.ADVENTURE],
             monsters=repositories[DocumentKind.MONSTER],
@@ -581,13 +726,16 @@ class Container:
             health=self.partition_health(),
             journal=self.journal(),
             inspector=self.storage_inspector(),
-            users=MongoUserRepository(),
-            likes=MongoLikeRepository(),
+            users=users,
+            likes=likes,
             activity=self.activity_repository(),
             activity_buffer=RedisActivityBuffer(self.redis(self._settings.cache_url)),
             sessions=RedisSessionStore(self.redis_text()),
             hasher=ScryptPasswordHasher(),
             shard_layout=MongoShardLayout(self._documents, self._settings.mongo_database),
+            cluster=cluster,
+            replication=ReplicationControlAdapter(cluster),
+            analytics=self.analytics_store(),
         )
 
     async def ensure_storage(self, adapters: Adapters) -> None:
@@ -619,7 +767,7 @@ class Container:
             play_statistics=GetPlayStatisticsHandler(
                 adapters.monsters, adapters.characters, adapters.encounters, adapters.cache),
             niche_analytics=GetNicheAnalyticsHandler(
-                adapters.adventures, s["shard_keys"], s["niche_aggregator"], adapters.cache),
+                adapters.adventures, s["shard_keys"], s["niche_aggregator"], adapters.cache, adapters.analytics),
             live_stats=GetLiveStatsHandler(
                 adapters.metrics, adapters.cache, adapters.publisher, adapters.adventures,
                 queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate,
@@ -656,7 +804,72 @@ class Container:
                                               buffered=buffered),
             delete_data=DeleteDataHandler(self.purge_handler(adapters)),
             configure_shards=ConfigureShardLayoutHandler(adapters.shard_layout),
+            system_state=self.system_state_handler(adapters),
+            replication=ManageReplicationHandler(adapters.replication or ReplicationControlAdapter(
+                self.cluster_inspector())),
+            migrate_schema=self.migrate_schema_handler(),
+            migrate_data=self.migrate_data_handler(adapters),
         )
+
+    # --- стан системи, міграції, стовпцеве сховище (етапи 16, 21) ---
+
+    def system_state_handler(self, adapters: Adapters) -> GetSystemStateHandler:
+        return GetSystemStateHandler(
+            adapters.cluster or self.cluster_inspector(), adapters.cache, adapters.journal, adapters.publisher,
+            adapters.deferred, self._services["shard_keys"],
+            settings={
+                "mongo_replicas": self._settings.mongo_replicas,
+                "write_concern": "majority",
+                "analytics_read": self._settings.mongo_analytics_read,
+                "read_preference": self._settings.mongo_read_preference,
+                "accounts_store": "postgres" if self.accounts_in_postgres else "mongo",
+                "clickhouse": bool(self._settings.clickhouse_url),
+            })
+
+    def schema_migrators(self) -> list[Any]:
+        """Мігратори схем налаштованих сховищ — документне, реляційне, стовпцеве."""
+        directory = Path(self._settings.migrations_dir)
+        migrators: list[Any] = [MongoSchemaMigrator(self.documents_database(), directory / "mongo")]
+        if self._settings.postgres_url:
+            migrators.append(PostgresSchemaMigrator(self._settings.postgres_url, directory / "postgres"))
+        client = self.clickhouse_client()
+        if client is not None:
+            migrators.append(ClickHouseSchemaMigrator(client, directory / "clickhouse"))
+        return migrators
+
+    def migrate_schema_handler(self) -> MigrateSchemaHandler:
+        return MigrateSchemaHandler(self.schema_migrators())
+
+    def migrate_data_handler(self, adapters: Adapters | None = None) -> MigrateDataHandler:
+        """Перенесення даних між СУБД: джерела й цілі всіх налаштованих сховищ."""
+        database = self.documents_database()
+        sources: dict[StoreKind, Any] = {StoreKind.MONGO: MongoMigrationSource(database)}
+        targets: dict[StoreKind, Any] = {StoreKind.MONGO: MongoAccountsTarget(database, self.shard_keys().key_value)}
+        if self._settings.postgres_url:
+            engines = self.postgres_engines()
+            users, likes = PostgresUserRepository(engines), PostgresLikeRepository(engines)
+            activity = PostgresActivityRepository(engines, shard_key_of=self.shard_keys().key_value)
+            targets[StoreKind.POSTGRES] = PostgresAccountsTarget(users, likes, activity)
+            sources[StoreKind.POSTGRES] = PostgresAccountsSource(users, likes, activity, engines)
+        analytics = adapters.analytics if adapters is not None else self.analytics_store()
+        if analytics is not None:
+            targets[StoreKind.CLICKHOUSE] = analytics
+        return MigrateDataHandler(sources, targets, RedisMigrationLedger(self.redis(self._settings.cache_url)),
+                                  self._services["niche_aggregator"],
+                                  metrics=adapters.metrics if adapters is not None else self.metrics(),
+                                  schema=self.migrate_schema_handler())
+
+    def change_feed(self) -> MongoChangeFeed:
+        return MongoChangeFeed(self.documents_database(), AdventureDocument.Settings.name,
+                               OdmDocumentMapper(AdventureDocument))
+
+    def sync_analytics_handler(self) -> SyncAnalyticsHandler:
+        """Процес analytics-sync: потік змін пригод у стовпцеве сховище."""
+        store = self.analytics_store()
+        if store is None:
+            raise RuntimeError("стовпцеве сховище не налаштоване: задайте CLICKHOUSE_URL")
+        return SyncAnalyticsHandler(self.change_feed(), store, self.migrate_data_handler(), self._services["niche_aggregator"],
+                                    self.metrics(), self.cache())
 
     def ingest_handler(self, adapters: Adapters) -> IngestDocumentHandler:
         s = self._services
@@ -690,6 +903,12 @@ class Container:
             activity=adapters.activity,
             likes=adapters.likes,
         )
+
+    def rebuild_handler(self, adapters: Adapters) -> RebuildProjectionsHandler:
+        """Перебудова пошукового індексу й графа з документного сховища
+        (tools/rebuild, відновлення після втрати томів — етап 21)."""
+        return RebuildProjectionsHandler(adapters.repositories, adapters.repositories, adapters.indexes,
+                                         adapters.graph)
 
     def reconcile_handler(self, adapters: Adapters) -> ReconcileDocumentsHandler:
         """Звірка сховищ за ключами (tools/failover): репозиторії, індекси й граф."""
@@ -834,3 +1053,12 @@ class Container:
         if self._graph is not None:
             await self._graph.close()
             self._graph = None
+        if self._cluster is not None:
+            await self._cluster.close()
+            self._cluster = None
+        if self._postgres is not None:
+            await self._postgres.dispose()
+            self._postgres = None
+        if self._clickhouse is not None:
+            await self._clickhouse.close()
+            self._clickhouse = None

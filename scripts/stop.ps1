@@ -5,8 +5,9 @@
 .PARAMETER Pause
     Лише зупинити контейнери (docker compose stop): найшвидший повторний старт.
 .PARAMETER Wipe
-    Видалити й дані сховищ (томи MongoDB, Elasticsearch, Neo4j, Redis):
-    наступний запуск почнеться з порожніх сховищ.
+    Видалити й дані сховищ (томи MongoDB з репліками, PostgreSQL, ClickHouse,
+    Elasticsearch, Neo4j, Redis): наступний запуск почнеться з порожніх сховищ.
+    Резервна копія перед цим — scripts\backup.ps1.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 #>
@@ -16,8 +17,10 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 
+# --profile replicas: додаткові вузли наборів реплік зупиняються разом з усім, навіть
+# якщо профіль уже прибрано з .env
 function Invoke-Compose {
-    & docker compose -f docker-compose.cluster.yml @args
+    & docker compose -f docker-compose.cluster.yml --profile replicas @args
     if ($LASTEXITCODE -ne 0) { throw "docker compose $($args -join ' ') завершився з кодом $LASTEXITCODE" }
 }
 
