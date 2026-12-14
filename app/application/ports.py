@@ -433,6 +433,9 @@ QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
     9: (SearchUseCase,),
     10: (GetLiveStatsUseCase,),
     11: (GetNicheAnalyticsUseCase,),
+    # дії користувачів (етап K): вхід, активність пригоди, лайк, відгук, завантаження
+    12: (RegisterUserUseCase, LoginUseCase, AuthenticateUseCase, GetAdventureActivityUseCase,
+         LikeAdventureUseCase, ReviewAdventureUseCase, DownloadAdventureUseCase),
 }
 
 

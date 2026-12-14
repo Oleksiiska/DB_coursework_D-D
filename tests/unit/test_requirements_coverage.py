@@ -49,7 +49,7 @@ from app.application.queries import (
     TailLogsHandler,
 )
 
-QUERY_GROUPS = range(1, 12)
+QUERY_GROUPS = range(1, 13)
 
 HANDLERS = {
     ports.SearchUseCase: CachedSearchHandler,

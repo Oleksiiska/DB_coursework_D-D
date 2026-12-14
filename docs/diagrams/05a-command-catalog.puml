@@ -1,0 +1,126 @@
+@startuml 05a-command-catalog
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+left to right direction
+class CrawlerWorker <<процес>> #FCE9B8
+class CsvLoader <<процес>> #FCE9B8
+class GeneratorWorker <<процес>> #FCE9B8
+class IngestWorker <<процес>> #FCE9B8
+class StorageCheck <<процес>> #FCE9B8
+class AdminController <<контролер>> #F1E0C0
+class AdminDataController <<контролер>> #F1E0C0
+class ShardController <<контролер>> #F1E0C0
+class ConfigureRateHandler <<обробник>> #E2D8F3
+class ConfigureShardLayoutHandler <<обробник>> #E2D8F3
+class DeleteDataHandler <<обробник>> #E2D8F3
+class IngestDocumentHandler <<обробник>> #E2D8F3
+class MonitorStorageHandler <<обробник>> #E2D8F3
+class PurgeDocumentsHandler <<обробник>> #E2D8F3
+class RebuildProjectionsHandler <<обробник>> #E2D8F3
+interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
+interface ConfigureShardLayoutUseCase <<вхідний порт>> #E2D8F3
+interface DeleteDataUseCase <<вхідний порт>> #E2D8F3
+interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
+interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
+interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
+interface RebuildProjectionsUseCase <<вхідний порт>> #E2D8F3
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface CacheEraser <<вихідний порт>> #D2EADF
+interface CacheStore <<вихідний порт>> #D2EADF
+interface CrudRepository <<вихідний порт>> #D2EADF
+interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DocumentEraser <<вихідний порт>> #D2EADF
+interface DocumentSource <<вихідний порт>> #D2EADF
+interface EventConsumer <<вихідний порт>> #D2EADF
+interface EventPublisher <<вихідний порт>> #D2EADF
+interface GraphEraser <<вихідний порт>> #D2EADF
+interface GraphRepository <<вихідний порт>> #D2EADF
+interface IndexEraser <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
+interface MetricsSink <<вихідний порт>> #D2EADF
+interface SearchIndex <<вихідний порт>> #D2EADF
+interface ShardLayoutControl <<вихідний порт>> #D2EADF
+interface StorageHealth <<вихідний порт>> #D2EADF
+interface StorageInspector <<вихідний порт>> #D2EADF
+class DocumentValidator <<служба>> #D2EADF
+class EnvironmentClassifier <<служба>> #D2EADF
+class ShardKeyService <<служба>> #D2EADF
+class VocabularyNormalizer <<служба>> #D2EADF
+ConfigureRateUseCase <|.. ConfigureRateHandler
+ConfigureShardLayoutUseCase <|.. ConfigureShardLayoutHandler
+DeleteDataUseCase <|.. DeleteDataHandler
+IngestDocumentUseCase <|.. IngestDocumentHandler
+MonitorStorageUseCase <|.. MonitorStorageHandler
+PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
+RebuildProjectionsUseCase <|.. RebuildProjectionsHandler
+AdminController --> ConfigureRateUseCase
+AdminDataController --> DeleteDataUseCase
+ConfigureRateHandler --> CacheStore
+ConfigureShardLayoutHandler --> ShardLayoutControl
+CrawlerWorker --> DocumentSource
+CrawlerWorker --> EventPublisher
+CrawlerWorker --> MetricsSink
+CsvLoader --> "*" DocumentSource : реєстр
+CsvLoader --> EventPublisher
+CsvLoader --> MetricsSink
+DeleteDataHandler --> PurgeDocumentsUseCase
+GeneratorWorker --> CacheStore
+GeneratorWorker --> DocumentSource
+GeneratorWorker --> EventPublisher
+GeneratorWorker --> MetricsSink
+IngestDocumentHandler --> "0..1" ActivityBuffer
+IngestDocumentHandler --> "*" CrudRepository : реєстр
+IngestDocumentHandler --> DataQualityLog
+IngestDocumentHandler --> DocumentValidator
+IngestDocumentHandler --> EnvironmentClassifier
+IngestDocumentHandler --> GraphRepository
+IngestDocumentHandler --> MetricsSink
+IngestDocumentHandler --> "*" SearchIndex : реєстр
+IngestDocumentHandler --> ShardKeyService
+IngestDocumentHandler --> VocabularyNormalizer
+IngestWorker --> "0..1" DeferredQueue
+IngestWorker --> EventConsumer
+IngestWorker --> "0..1" EventPublisher
+IngestWorker --> IngestDocumentUseCase
+IngestWorker --> "0..1" StorageHealth
+MonitorStorageHandler --> CacheStore
+MonitorStorageHandler --> StorageInspector
+PurgeDocumentsHandler --> "0..1" ActivityRepository
+PurgeDocumentsHandler --> CacheEraser
+PurgeDocumentsHandler --> "*" DocumentEraser : реєстр
+PurgeDocumentsHandler --> EventPublisher
+PurgeDocumentsHandler --> GraphEraser
+PurgeDocumentsHandler --> "*" IndexEraser : реєстр
+PurgeDocumentsHandler --> "0..1" LikeRepository
+PurgeDocumentsHandler --> ShardKeyService
+RebuildProjectionsHandler --> "*" CrudRepository : реєстр
+RebuildProjectionsHandler --> "*" DocumentEraser : реєстр
+RebuildProjectionsHandler --> GraphRepository
+RebuildProjectionsHandler --> "*" SearchIndex : реєстр
+ShardController --> ConfigureShardLayoutUseCase
+StorageCheck --> CrudRepository : [Adventure]
+StorageCheck --> ShardKeyService
+legend right
+<back:#FCE9B8>      </back>  процеси
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+endlegend
+@enduml

@@ -300,7 +300,7 @@ def test_niche_analytics_of_section_4_12() -> None:
     from app.domain.services import NicheAggregator
     from app.domain.values import PLAY_TIERS, RATING_BINS, CatalogDimension
 
-    assert QUERY_GROUP_COVERAGE[11] == (GetNicheAnalyticsUseCase,) and max(QUERY_GROUP_COVERAGE) == 11
+    assert QUERY_GROUP_COVERAGE[11] == (GetNicheAnalyticsUseCase,) and max(QUERY_GROUP_COVERAGE) == 12
     assert GetNicheAnalyticsHandler.CACHE_TTL_SECONDS == 300
     assert GetNicheAnalyticsHandler.CACHE_PREFIX == "analytics:niches:v2"
     # той самий запит у стовпцевому сховищі (етап 16): кеш лише на 15 с — сховище веде потік змін

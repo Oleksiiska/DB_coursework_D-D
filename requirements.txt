@@ -29,7 +29,7 @@ beanie==2.2.0
 neomodel==5.5.3
 redis-om==1.2.0
 # Реляційне сховище користувачів, лайків і відгуків (етап 16): асинхронний
-# драйвер протоколу PostgreSQL і ORM SQLAlchemy 2.0 (етап 17) поверх нього;
+# драйвер протоколу PostgreSQL і ORM SQLAlchemy 2.1 (етап 17) поверх нього;
 # greenlet потрібен асинхронному режиму SQLAlchemy
 asyncpg==0.32.0
 SQLAlchemy==2.1.10

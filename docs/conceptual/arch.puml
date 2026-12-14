@@ -1,10 +1,10 @@
 ' ============================================================
 '  Архітектура застосунку: Layered + Hexagonal + CQRS
-'  Концептуальні схеми розділу 3 (станом на 24.09.2026):
-'  рисунки 3.1–3.4, 3.11, 3.12; рисунок 3.2 — станом на 24.11.2026
-'  (вхідний порт аналітики ніш, група запитів 11);
-'  фінальна схема взаємодії елементів (п. 3.11) — станом на 10.10.2026.
-'  Схеми модулів і класів (рисунки 3.5–3.10) будуються з коду:
+'  Концептуальні схеми розділу 3 (станом на 14.12.2026):
+'  рисунки 3.1–3.4, послідовності 3.16 і 3.17 та фінальна схема взаємодії
+'  елементів 3.18 (п. 3.11) — з урахуванням PostgreSQL, ClickHouse, реплікації,
+'  міграцій і потоку змін (етапи 16–21).
+'  Схеми модулів і класів будуються з коду:
 '    python tools/arch_diagrams.py --out docs/diagrams --plantuml plantuml.jar
 '  Рендеринг: java -jar plantuml.jar -tpng -charset UTF-8 arch.puml
 ' ============================================================
@@ -24,14 +24,14 @@ skinparam ranksep 45
 package "1. Presentation — подання" #F8F4EC {
   component "Статичний фронтенд" as C3
   component "REST-контролери" as C1
-  component "SSE-потік статистики" as C2
+  component "SSE-потоки статистики\nй журналу" as C2
 }
 
 package "2. Application — сценарії" #F2EEF6 {
   component "Вхідні порти" as C8a
   component "Команди (Command)" as C4
   component "Запити (Query)" as C5
-  component "Об'єкти передачі даних" as C6
+  component "Права ролей,\nоб'єкти передачі даних" as C6
 }
 
 package "3. Domain — предметна область" as DOM #EDF4F2 {
@@ -41,9 +41,9 @@ package "3. Domain — предметна область" as DOM #EDF4F2 {
 }
 
 package "4. Infrastructure — інфраструктура" #F4F4F4 {
-  component "Адаптери сховищ" as C10
-  component "Адаптери джерел" as C11
-  component "Черга повідомлень,\nжурнал якості даних" as C12
+  component "Адаптери сховищ\n<size:10>MongoDB, PostgreSQL, ClickHouse,</size>\n<size:10>Elasticsearch, Neo4j, Redis</size>" as C10
+  component "Адаптери джерел,\nчерга повідомлень" as C11
+  component "Сеанси й паролі,\nжурнал, стан кластера" as C12
 }
 
 C3 -right-> C1 : HTTP
@@ -79,53 +79,65 @@ skinparam shadowing false
 skinparam dpi 150
 skinparam componentStyle rectangle
 skinparam defaultFontSize 12
-skinparam nodesep 18
+skinparam nodesep 14
 skinparam ranksep 40
 left to right direction
 
 package "Ведучі адаптери (driving)" #F8F4EC {
-  component "REST-контролери\n<size:10>Search, Card, Statistics,</size>\n<size:10>Analytics, Admin</size>" as D1
-  component "Потік статистики\n<size:10>StatsStream</size>" as D2
-  component "Процес запису\n<size:10>IngestWorker</size>" as D3
+  component "REST-контролери — 12\n<size:10>Search, Card, Statistics, Analytics,</size>\n<size:10>Auth, Activity, Log, Admin, AdminData,</size>\n<size:10>Shard, Migration, System</size>" as D1
+  component "SSE-потоки\n<size:10>StatsStream, LogStream</size>" as D2
+  component "Процеси\n<size:10>IngestWorker, MigrateWorker,</size>\n<size:10>AnalyticsSyncWorker</size>" as D3
+  component "Консольні засоби\n<size:10>purge, failover,</size>\n<size:10>migrate, rebuild</size>" as D4
 }
 
-package "Вхідні порти — 11" #FFF8E7 {
-  component "SearchUseCase\n<size:10>шаблон і три нащадки:</size>\n<size:10>пригоди, монстри, зустрічі</size>" as P1
-  component "GetAdventureCard\nGetMonsterCard\nGetCharacterCard\nGetAuthorCard\nGetRecommendations\nGetPlayStatistics\nGetLiveStats\nGetNicheAnalytics" as P2
-  component "IngestDocument\nConfigureRate" as P3
+package "Вхідні порти — 35" #FFF8E7 {
+  component "Пошук і читання — 8\n<size:10>SearchUseCase (шаблон, 3 нащадки),</size>\n<size:10>4 картки, рекомендації,</size>\n<size:10>статистика гри, аналітика ніш</size>" as P1
+  component "Запис і керування даними — 8\n<size:10>IngestDocument, ConfigureRate,</size>\n<size:10>ConfigureShardLayout, PurgeDocuments,</size>\n<size:10>DeleteData, RebuildProjections,</size>\n<size:10>ReconcileDocuments, MonitorStorage</size>" as P2
+  component "Користувачі й активність — 9\n<size:10>RegisterUser, Login, Logout, Authenticate,</size>\n<size:10>GetAdventureActivity, LikeAdventure,</size>\n<size:10>ReviewAdventure, DownloadAdventure,</size>\n<size:10>SyncActivity</size>" as P3
+  component "Журнал і стан — 7\n<size:10>SearchLogs, TailLogs, GetLogLevels,</size>\n<size:10>ConfigureLogLevel, GetLiveStats,</size>\n<size:10>GetSystemState, ManageReplication</size>" as P4
+  component "Міграції — 3\n<size:10>MigrateSchema, MigrateData,</size>\n<size:10>SyncAnalytics</size>" as P5
 }
 
 package "ЯДРО" #EDF4F2 {
-  component "Сценарії використання\n<size:10>13 обробників</size>" as CORE
+  component "Сценарії використання\n<size:10>38 обробників</size>" as CORE
   component "Сутності\nта значення" as ENT
-  component "Доменні служби\n<size:10>нормалізація, валідація,</size>\n<size:10>ключ розподілу, класифікація</size>" as SRV
+  component "Доменні служби\n<size:10>нормалізація, валідація, ключ</size>\n<size:10>розподілу, класифікація, ніші</size>" as SRV
 }
 
-package "Вихідні порти — 13" #FFF8E7 {
-  component "CrudRepository\n<size:10>Adventure, Monster, Character,</size>\n<size:10>Encounter — спеціалізації</size>" as Q1
-  component "SearchIndex\nGraphRepository" as Q2
-  component "CacheStore\nMetricsSink" as Q3
-  component "DocumentSource\nEventPublisher\nEventConsumer" as Q4
-  component "DataQualityLog" as Q5
+package "Вихідні порти — 39" #FFF8E7 {
+  component "Каталог — 5\n<size:10>CrudRepository і 4 спеціалізації</size>" as Q1
+  component "Пошук, граф, видалення — 9\n<size:10>SearchIndex, GraphRepository,</size>\n<size:10>PopularityIndex, Index/GraphPresence,</size>\n<size:10>4 Eraser</size>" as Q2
+  component "Черга, кеш, метрики — 7\n<size:10>DocumentSource, EventPublisher,</size>\n<size:10>EventConsumer, DeferredQueue,</size>\n<size:10>CacheStore, MetricsSink, ActivityBuffer</size>" as Q3
+  component "Облікові записи — 5\n<size:10>User/Like/ActivityRepository,</size>\n<size:10>PasswordHasher, SessionStore</size>" as Q4
+  component "Спостереження й кластер — 7\n<size:10>DataQualityLog, LogJournal,</size>\n<size:10>StorageInspector, StorageHealth,</size>\n<size:10>ClusterInspector, ReplicationControl,</size>\n<size:10>ShardLayoutControl</size>" as Q5
+  component "Міграції й аналітика — 6\n<size:10>SchemaMigrator, MigrationSource,</size>\n<size:10>MigrationTarget, MigrationLedger,</size>\n<size:10>ChangeFeed, AnalyticsStore</size>" as Q6
 }
 
 package "Ведені адаптери (driven)" #F2EEF6 {
-  component "Mongo*Repository\n<size:10>узагальнений + 4 спеціалізовані</size>" as A1
-  component "SearchIndexAdapter\nGraphAdapter" as A2
-  component "RedisCacheAdapter\nRedisMetricsAdapter" as A3
-  component "CsvSource\nGeneratorSource\nCrawlerSource\nQueueAdapter" as A4
-  component "FileDataQualityLog" as A5
+  component "MongoDB\n<size:10>Mongo*Repository, MongoShardLayout,</size>\n<size:10>MongoChangeFeed, MongoMigrationSource</size>" as A1
+  component "Elasticsearch · Neo4j\n<size:10>SearchIndexAdapter, GraphAdapter</size>" as A2
+  component "Redis\n<size:10>QueueAdapter, RedisCacheAdapter,</size>\n<size:10>RedisSessionStore, RedisLogJournal …</size>" as A3
+  component "PostgreSQL\n<size:10>Postgres*Repository,</size>\n<size:10>PostgresAccountsSource/Target</size>" as A4
+  component "ClickHouse\n<size:10>ClickHouseAnalyticsStore,</size>\n<size:10>ClickHouseSchemaMigrator</size>" as A5
+  component "Джерела, спостереження\n<size:10>CsvSource, GeneratorSource, CrawlerSource,</size>\n<size:10>ScryptPasswordHasher, ClusterInspectorAdapter,</size>\n<size:10>PartitionHealth, FileDataQualityLog</size>" as A6
 }
 
 D1 --> P1
 D1 --> P2
 D1 --> P3
-D2 --> P2
-D3 --> P3
+D1 --> P4
+D1 --> P5
+D2 --> P4
+D3 --> P2
+D3 --> P5
+D4 --> P2
+D4 --> P5
 
 P1 --> CORE
 P2 --> CORE
 P3 --> CORE
+P4 --> CORE
+P5 --> CORE
 CORE --> ENT
 CORE --> SRV
 
@@ -134,12 +146,16 @@ CORE --> Q2
 CORE --> Q3
 CORE --> Q4
 CORE --> Q5
+CORE --> Q6
 
 Q1 <|.. A1
 Q2 <|.. A2
 Q3 <|.. A3
 Q4 <|.. A4
-Q5 <|.. A5
+Q4 <|.. A3
+Q5 <|.. A6
+Q6 <|.. A5
+Q6 <|.. A4
 
 note bottom of CORE
   Ядро не імпортує жодного
@@ -159,12 +175,15 @@ skinparam shadowing false
 skinparam dpi 150
 skinparam componentStyle rectangle
 skinparam defaultFontSize 12
+skinparam nodesep 22
+skinparam ranksep 40
 
 package "ШЛЯХ КОМАНД (write)" #F8F4EC {
   component "IngestDocument\nHandler" as W1
   component "Валідація\nта трансформації" as W2
-  component "Обчислення\nключа розподілу" as W3
-  component "Пакетний запис" as W4
+  component "Ключ розподілу,\nверсія документа" as W3
+  component "Пакетний запис\nза зонами" as W4
+  component "Like/Review\nAdventureHandler" as W5
 }
 
 package "ШЛЯХ ЗАПИТІВ (read)" #F2EEF6 {
@@ -172,12 +191,15 @@ package "ШЛЯХ ЗАПИТІВ (read)" #F2EEF6 {
   component "Нормалізація\nзапиту" as R2
   component "Читання картки\nза ключем" as R3
   component "Обхід графа" as R4
+  component "Аналітика ніш" as R5
 }
 
-database "Документне\nсховище" as DB1
+database "Документне\nсховище\n<size:10>MongoDB</size>" as DB1
 database "Пошуковий\nіндекс" as DB2
 database "Граф" as DB3
 database "Кеш" as DB4
+database "Облікові дані\n<size:10>PostgreSQL</size>" as DB5
+database "Стовпцеве\nсховище\n<size:10>ClickHouse</size>" as DB6
 
 W1 --> W2
 W2 --> W3
@@ -185,18 +207,26 @@ W3 --> W4
 W4 --> DB1
 W4 --> DB2
 W4 --> DB3
+W5 --> DB5 : транзакція
+
+DB1 ..> DB6 : потік змін
 
 R1 --> R2
 R2 --> DB4 : спершу кеш
 R2 --> DB2 : промах
 R3 --> DB1
+R3 --> DB5 : лічильники
 R4 --> DB3
+R5 --> DB1 : map-reduce
+R5 --> DB6 : або стовпці
 R1 ..> DB4 : запис результату
 
 note bottom
   Моделі різні: команда працює
   з повним документом, запит —
-  зі зрізом під конкретну видачу
+  зі зрізом під конкретну видачу;
+  стовпцеве сховище — проекція
+  документного, наповнюється потоком змін
 end note
 
 @enduml
@@ -216,36 +246,36 @@ skinparam ranksep 40
 left to right direction
 
 node "Браузер" as BR {
-  component "Панель\nмоніторингу" as UI
+  component "Веб-інтерфейс" as UI
 }
 
 node "Docker-хост · docker compose · мережа backend" as HOST {
   package "Контейнери з образу застосунку" as IMG #F8F4EC {
+    node "migrate" <<одноразовий>> as C_MIG {
+      component "MigrateWorker\n<size:10>схеми трьох СУБД</size>" as MIG
+    }
     node "api" <<контейнер>> as C_API {
       component "REST + SSE" as API
     }
-    node "csv-loader" <<контейнер>> as C_CSV {
-      component "CsvLoader" as CSV
+    node "csv-loader · crawler" <<контейнери>> as C_CSV {
+      component "CsvLoader\nCrawlerWorker" as CSV
     }
     node "generator ×N" <<контейнер>> as C_GEN {
       component "GeneratorWorker" as GEN
     }
-    node "crawler" <<контейнер>> as C_CRW {
-      component "CrawlerWorker\n<size:10>бонусна частина</size>" as CRW
-    }
     node "ingest-worker ×N" <<контейнер>> as C_ING {
       component "IngestWorker" as ING
     }
-    node "storage-check" <<контейнер>> as C_CHK {
-      component "StorageCheck" as CHK
+    node "analytics-sync" <<контейнер>> as C_SYNC {
+      component "AnalyticsSyncWorker" as SYNC
     }
   }
   package "Контейнери сховищ з офіційних образів" as STORES #EDF4F2 {
     node "redis" <<контейнер>> as C_RED {
       queue "черга" as MQ
-      database "кеш і\nлічильники" as RD
+      database "кеш, сеанси,\nлічильники, журнал" as RD
     }
-    node "mongos, config,\nshard ×3" <<контейнери>> as C_MONGO {
+    node "mongos ×2, config,\nshard ×3" <<контейнери>> as C_MONGO {
       database "документне\nсховище" as DB
     }
     node "elasticsearch" <<контейнер>> as C_ES {
@@ -254,17 +284,25 @@ node "Docker-хост · docker compose · мережа backend" as HOST {
     node "neo4j" <<контейнер>> as C_NEO {
       database "граф" as GR
     }
+    node "postgres +\npostgres-replica" <<контейнери>> as C_PG {
+      database "облікові\nдані" as PG
+    }
+    node "clickhouse" <<контейнер>> as C_CH {
+      database "стовпцеве\nсховище" as CH
+    }
   }
 }
 
 folder "logs/\nна комп'ютері" as LOGS
 
 UI --> API : HTTP, SSE
+MIG --> DB : схеми
+MIG --> PG
+MIG --> CH
 CSV --> MQ : EventPublisher
 GEN --> MQ
-CRW --> MQ
 GEN --> RD : цільова\nшвидкість
-API --> RD : швидкість,\nстатистика
+API --> RD : швидкість, сеанси,\nстатистика
 ING <-- MQ : EventConsumer
 ING --> DB
 ING --> ES
@@ -272,15 +310,17 @@ ING --> GR
 API ..> DB : читання
 API ..> ES
 API ..> GR
-CHK --> DB : запис\nі читання
+API --> PG : лайки,\nвідгуки
+API ..> CH : аналітика
+SYNC <-- DB : потік змін
+SYNC --> CH
 IMG ..> LOGS : журнали —\nзмонтований каталог
-
 
 @enduml
 
 
 ' ------------------------------------------------------------
-'  Рисунок 3.11. Обробка пошукового запиту
+'  Рисунок 3.16. Обробка пошукового запиту
 ' ------------------------------------------------------------
 @startuml arch-06-sequence-read
 skinparam backgroundColor white
@@ -312,9 +352,14 @@ else промах
   H -> S : search(text, spec, page, sort)
   S --> H : SearchHits: ідентифікатори, фрагменти,\nкількості за тегами
   H -> D : get_many(ids)
-  D --> H : сутності в порядку видачі
-  H -> H : _to_card() для кожної сутності
-  H -> K : set(key, result, ttl)
+  alt усі зони доступні
+    D --> H : сутності в порядку видачі
+    H -> H : _to_card() для кожної сутності
+    H -> K : set(key, result, ttl)
+  else зона недоступна
+    D --> H : PartialRead: прочитане\nй недоступні ключі
+    H -> H : неповна видача\n<size:10>«не показано N», без кешу</size>
+  end
 end
 H -> M : record_query(SearchLogEntry)
 H --> C : SearchResultDTO\n<size:10>картки, кількості за тегами</size>
@@ -324,7 +369,7 @@ C --> U : JSON
 
 
 ' ------------------------------------------------------------
-'  Рисунок 3.12. Запис документа від джерела до сховищ
+'  Рисунок 3.17. Запис документа від джерела до сховищ
 ' ------------------------------------------------------------
 @startuml arch-07-sequence-write
 skinparam backgroundColor white
@@ -343,7 +388,8 @@ participant "DataQualityLog" as QL
 participant "MetricsSink" as M
 
 SRC -> SRC : пакет із stream()\n<size:10>DocumentSource</size>
-SRC -> Q : publish(topic, batch)\n<size:10>EventPublisher</size>
+SRC -> SRC : версія = час публікації, мкс
+SRC -> Q : publish(topic, batch)\n<size:10>EventPublisher; пауза, якщо</size>\n<size:10>черга понад 50 пакетів</size>
 W -> Q : consume(topic)\n<size:10>EventConsumer</size>
 Q --> W : QueuedBatch\n<size:10>batch_id і документи</size>
 W -> H : handle(documents, source)
@@ -360,11 +406,16 @@ loop для кожного документа
     H -> QL : rejected(doc, reasons)
   end
 end
-note over H, ST : пакетний паралельний запис у три сховища
-H -> ST : CrudRepository.add_many(валідні)
-H -> ST : SearchIndex.index_many(валідні)\n<size:10>лише пригоди, монстри, зустрічі</size>
-H -> ST : GraphRepository\n.merge_nodes_and_edges(валідні)
-H -> M : inc(saved), inc(rejected)
+note over H, ST : паралельний запис у три сховища; старіша версія не затирає новішої
+H -> ST : CrudRepository.add_many(валідні)\n<size:10>частини за зонами паралельно</size>
+H -> ST : SearchIndex.index_many(валідні)\n<size:10>external_gte, лише пригоди, монстри, зустрічі</size>
+H -> ST : GraphRepository.merge_nodes_and_edges\n<size:10>одна транзакція, сталий порядок блокувань</size>
+alt зона недоступна
+  ST --> H : PartialWrite: ключі зони
+  H --> W : IngestReport.deferred
+  W -> Q : частина — у чергу відкладених
+end
+H -> M : лічильники й тривалість етапів
 H --> W : IngestReport
 W -> Q : acknowledge(topic, batch_id)
 
@@ -372,7 +423,7 @@ W -> Q : acknowledge(topic, batch_id)
 
 
 ' ------------------------------------------------------------
-'  Фінальна схема взаємодії елементів (п. 3.11): процеси, сховища,
+'  Рисунок 3.18. Фінальна схема взаємодії елементів (п. 3.11): процеси, сховища,
 '  черга повідомлень та інтерфейс; топологія docker-compose.cluster.yml
 ' ------------------------------------------------------------
 @startuml arch-08-final
@@ -391,7 +442,7 @@ skinparam node {
   BorderColor #595959
 }
 
-header станом на 10.10.2026 · топологія docker-compose.cluster.yml
+header станом на 14.12.2026 · топологія docker-compose.cluster.yml
 
 package "Джерела даних поза застосунком" as SRC #F2F2F2 {
   component "Скрипти підготовки\n<size:10>SRD · FIREBALL · itch.io</size>" as PREP
@@ -400,43 +451,42 @@ package "Джерела даних поза застосунком" as SRC #F2F2
 }
 
 node "Браузер" as BR {
-  component "Статичний фронтенд\n<size:10>пошук · картки · статистика гри ·</size>\n<size:10>панель моніторингу · швидкість</size>" as UI
+  component "Веб-інтерфейс\n<size:10>пошук · картки · атлас · кузня ·</size>\n<size:10>журнал · система · вхід</size>" as UI
 }
 
 node "Docker-хост · мережа backend" as HOST {
-  node "csv-loader" <<контейнер>> as C_CSV #F8F4EC {
-    component "CsvLoader\n<size:10>+ світи з app/data</size>" as CSV
+  node "migrate\n<size:10>одноразово, до старту</size>" <<контейнер>> as C_MIG #F8F4EC {
+    component "MigrateWorker\n<size:10>версії схем</size>" as MIG
+  }
+  node "csv-loader · crawler" <<контейнери>> as C_CSV #F8F4EC {
+    component "CsvLoader\nCrawlerWorker" as CSV
   }
   node "generator ×N" <<контейнер>> as C_GEN #F8F4EC {
     component "GeneratorWorker" as GEN
-  }
-  node "crawler" <<контейнер>> as C_CRW #F8F4EC {
-    component "CrawlerWorker" as CRW
   }
   node "api :8000" <<контейнер>> as C_API #F8F4EC {
     component "REST + SSE" as API
   }
 
   node "redis :6379" <<контейнер>> as C_RED #EDF4F2 {
-    queue "черга documents" as MQ
-    database "цільова\nшвидкість" as RATE
-    database "кеш ·\nлічильники" as CACHE
+    queue "черга documents\n+ відкладені" as MQ
+    database "кеш · сеанси ·\nлічильники · журнал" as CACHE
   }
 
-  node "storage-check" <<контейнер>> as C_CHK #F8F4EC {
-    component "StorageCheck" as CHK
-  }
   node "ingest-worker ×N" <<контейнер>> as C_ING #F8F4EC {
-    component "IngestWorker\n<size:10>перевірка · перетворення ·</size>\n<size:10>словники · shard_key</size>" as ING
+    component "IngestWorker\n<size:10>перевірка · перетворення ·</size>\n<size:10>словники · shard_key · версія</size>" as ING
+  }
+  node "analytics-sync" <<контейнер>> as C_SYNC #F8F4EC {
+    component "AnalyticsSyncWorker\n<size:10>потік змін, токен відновлення</size>" as SYNC
   }
 
-  package "MongoDB · шардований кластер" as MONGO #EDF4F2 {
+  package "MongoDB · шардований кластер (+ профіль replicas: по 3 вузли в наборі)" as MONGO #EDF4F2 {
     node "mongo-init\n<size:10>одноразово</size>" as INIT
-    node "mongos :27017" as MONGOS
-    node "mongo-config\n<size:10>метадані</size>" as CFG
-    database "shard1\n<size:10>до «0342»</size>" as SH1
-    database "shard2\n<size:10>«0342»–«0683»</size>" as SH2
-    database "shard3\n<size:10>від «0683»</size>" as SH3
+    node "mongos :27017\nmongos-2" as MONGOS
+    node "mongo-config ×1|3\n<size:10>набір cfg</size>" as CFG
+    database "shard1 ×1|3\n<size:10>до «0342»</size>" as SH1
+    database "shard2 ×1|3\n<size:10>«0342»–«0683»</size>" as SH2
+    database "shard3 ×1|3\n<size:10>від «0683»</size>" as SH3
   }
   node "elasticsearch :9200" <<контейнер>> as C_ES #EDF4F2 {
     database "adventures_idx\nmonsters_idx\nencounters_idx" as ES
@@ -444,12 +494,19 @@ node "Docker-хост · мережа backend" as HOST {
   node "neo4j :7687" <<контейнер>> as C_NEO #EDF4F2 {
     database "вузли й ребра" as GR
   }
+  package "PostgreSQL 17 · потокова реплікація" as PGC #EDF4F2 {
+    database "postgres\n<size:10>primary: запис</size>" as PG1
+    database "postgres-replica\n<size:10>standby: читання</size>" as PG2
+  }
+  node "clickhouse :8123" <<контейнер>> as C_CH #EDF4F2 {
+    database "adventures\n<size:10>ReplacingMergeTree</size>" as CH
+  }
 }
 
 folder "logs/\n<size:10>на комп'ютері</size>" as LOGS
 
 ' ---- розміщення рядків
-C_CRW -[hidden]down- C_RED
+C_GEN -[hidden]down- C_RED
 C_RED -[hidden]down- C_ING
 C_ING -[hidden]down- C_ES
 INIT -[hidden]right- MONGOS
@@ -459,37 +516,43 @@ MONGOS -[hidden]right- CFG
 PREP -[#C55A11]down-> CSVDIR
 CSVDIR -[#C55A11]down-> CSV : лише\nчитання
 CSVDIR -[#C55A11]down-> GEN : корпус
-ITCH -[#C55A11]down-> CRW : HTTPS,\n1,5–3 с
+ITCH -[#C55A11]down-> CSV : HTTPS,\n1,5–3 с
 CSV -[#C55A11]down-> MQ
 GEN -[#C55A11]down-> MQ : пакети
-CRW -[#C55A11]down-> MQ
 MQ -[#C55A11]down-> ING : читання й\nпідтвердження
-ING -[#C55A11]down-> MONGOS : пакетний запис
+ING -[#C55A11]down-> MONGOS : запис за зонами,\nw: majority
 ING -[#C55A11]down-> ES : індексація
 ING -[#C55A11]down-> GR : MERGE
 ING -[#C55A11]up-> CACHE : лічильники
+API -[#C55A11]down-> PG1 : лайки, відгуки,\nкористувачі
+MONGOS -[#C55A11]down-> SYNC : потік змін
+SYNC -[#C55A11]down-> CH : рядки з версією
 
 ' ---- шлях запитів
 UI -[#2F5597]down-> API : HTTP /api/*, SSE
-API -[#2F5597]down-> CACHE : кеш, стан
+API -[#2F5597]down-> CACHE : кеш, сеанси
 API -[#2F5597]down-> ES : пошук
-API -[#2F5597]down-> MONGOS : картки,\nстатистика гри
+API -[#2F5597]down-> MONGOS : картки,\nmap-reduce
 API -[#2F5597]down-> GR : рекомендації
+API -[#2F5597]down-> PG2 : списки
+API -[#2F5597]down-> CH : аналітика\n(стовпці)
 
 ' ---- керування й службові
-API .[#7F7F7F]down.> RATE : POST\n/api/rate
-RATE .[#7F7F7F]up.> GEN : перед\nпакетом
+MIG .[#7F7F7F]down.> MONGOS : схеми
+MIG .[#7F7F7F]down.> PG1
+MIG .[#7F7F7F]down.> CH
 MONGOS .[#7F7F7F]down.> SH1
 MONGOS .[#7F7F7F]down.> SH2 : за зонами\nshard_key
 MONGOS .[#7F7F7F]down.> SH3
 MONGOS .[#7F7F7F]right.> CFG
 INIT .[#7F7F7F]right.> MONGOS : налаштування
-CHK .[#7F7F7F]down.> MONGOS : запис і\nчитання
+PG1 .[#7F7F7F]right.> PG2 : WAL
 HOST .[#7F7F7F].> LOGS : журнали
 
 legend right
   <color:#C55A11>——></color> шлях команд (запис)
   <color:#2F5597>——></color> шлях запитів (читання)
   <color:#7F7F7F>- - -></color> керування, службові зв'язки
+  ×1|3 — вузлів у наборі без і з профілем replicas
 endlegend
 @enduml

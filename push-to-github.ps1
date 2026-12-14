@@ -1,10 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Коміт і відправлення на GitHub змін 10–14.12.2026: міграція облікових даних
-    у PostgreSQL і аналітики в ClickHouse (етап 16), реплікація, аналіз ризиків
-    і відновлення, навчальні відмови, сторінка «Система» (етап 21), а також
-    виправлення збережених коментарів без тексту, кешу сторінки й потоку SSE.
+    Коміт і відправлення на GitHub змін 15.12.2026: діаграма класів
+    застосунку, схеми портів і шляхів для друку, зрізи «лайк», «міграції»,
+    «стан системи», оновлені концептуальні схеми для звіту v9.
 .DESCRIPTION
     1. Перевіряє git, автора комітів і зв'язок з GitHub (git fetch).
     2. Додає всі зміни робочої копії, крім самого скрипта, прибирає з
@@ -107,63 +106,24 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Stages 16 and 21: PostgreSQL and ClickHouse, replication, risk analysis
+Report v9: class diagrams and refreshed schemes
 
-Stage 16 - migration to other DBMS:
-- PostgreSQL 17 for users, likes, reviews and activity counters
-  (ACCOUNTS_STORE=postgres): SQLAlchemy 2.0 ORM over asyncpg, unique
-  login, foreign keys with cascades, transactional review changes;
-  writes go to the primary, lists and counters to the standby
-- versioned schema migrations for MongoDB, PostgreSQL and ClickHouse
-  (migrations/*, checksums, a runner lock, one transaction per
-  PostgreSQL migration); one-shot migrate process before the app starts
-- data migration between stores (tools/migrate, scripts/migrate):
-  batches by key, checkpoint after every batch (resume after a crash,
-  idempotent repeat), verification by counts and a field-by-field
-  sample, rows rejected by a foreign key reported with the reason;
-  accounts-to-postgres and the rollback plan accounts-to-mongo
-- ClickHouse 25.8 column store for niche analytics fed by MongoDB change
-  streams (analytics-sync): T0 backfill, versioned rows in
-  ReplacingMergeTree(_version, _deleted), deletes as tombstones, resume
-  token after every batch, full reload when the oplog moved on; Atlas
-  can switch between MapReduce on shards and ClickHouse
-
-Stage 21 - replication, risks and recovery:
-- MongoDB replica sets of 3 members for the config server and every
-  shard (compose profile replicas, scripts/replicas on|off, members added
-  one at a time, shrink with a step-down of the home member), a second
-  mongos, w: majority writes and primaryPreferred reads
-- PostgreSQL primary + standby with streaming replication: manual
-  promote (refused while the primary is up), the old primary rewinds
-  with pg_rewind and returns as a standby, a guard stops a stale primary
-  after a simultaneous restart (no split brain); node logs in logs/
-- System page (#/system, GET /api/system, /api/health): every node,
-  primary, lag, quorum, problems with the way out, an event log of
-  failures and recoveries, step-down and promote buttons for the admin,
-  schema and data migration panel
-- drills with measurements (tools/drill, scripts/drill): probes write
-  and read every zone, PostgreSQL and the API twice a second, the script
-  breaks a node (stop, kill or network disconnect) and repairs it; the
-  report gives outage, detection and recovery times and checks that no
-  acknowledged write was lost
-- backups of the primary stores (scripts/backup: mongodump through
-  mongos with the balancer stopped, pg_dump from the standby; restore
-  adds missing documents) and rebuilding of projections from MongoDB
-  (tools/rebuild, scripts/rebuild)
-- docs/RISKS.md: register of 20 risks with probability, impact, RTO,
-  RPO and the recovery procedure for each, measured numbers, demo order
-- PostgreSQL or ClickHouse down at start-up no longer blocks the system:
-  the API applies their migrations as soon as they answer
-
-Fixes:
-- stored comments without text or author were saved with null and
-  reading the adventure failed with 422; such values are read as empty
-  strings, and a stored document failing the read model is a 500
-- page and static files served with Cache-Control: no-cache; the stats
-  stream (SSE) is open only in the visible tab
-
-Also: 455 unit tests and new integration tests (PostgreSQL, ClickHouse,
-migration from MongoDB), regenerated docs/diagrams (PlantUML)
+- tools/arch_diagrams.py: application class diagram (07-class-overview);
+  print-size views of ports and of the query and command paths, split
+  into catalog and platform (03a/03b, 04a/04b, 05a/05b); vertical slices
+  for a like, for migrations with the change feed and for system state
+  with replication (08, 09, 10); key references now resolve Like -> User
+  and AdventureActivity -> Adventure; docs/diagrams regenerated
+  (16 views, 101 modules, 381 classes)
+- docs/conceptual: domain model with users and activity and the
+  PostgreSQL ER schema (domain.puml); replication topology, change stream
+  to ClickHouse and manual standby promotion (replication.puml);
+  architecture schemes and the niche map-reduce sequence updated for
+  PostgreSQL, ClickHouse and replicas
+- query group 12 (user actions) mapped to its input ports in
+  QUERY_GROUP_COVERAGE; coverage tests extended
+- README: which scheme is which figure of the report; SQLAlchemy 2.1 in
+  comments
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29

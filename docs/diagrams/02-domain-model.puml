@@ -34,7 +34,7 @@ class Setting <<сутність>>
 class StatBlock <<вкладене>>
 class Tag <<сутність>>
 class User <<сутність>>
-class UserReview <<вкладене>>
+class UserReview <<асоціативний клас>>
 enum DocumentKind <<перелік>>
 enum HpStatus <<перелік>>
 class LevelRange <<значення>>
@@ -76,13 +76,16 @@ Adventure --> "*" Author : author_ids
 Adventure --> "*" Monster : monster_ids
 Adventure --> "0..1" Setting : setting_id
 Adventure --> "*" Tag : tags
+AdventureActivity --> "1" Adventure : adventure_id
 Author --> "*" Author : co_author_ids
 Encounter --> "*" PlayerCharacter : player_character_ids
 Like --> "1" Adventure : adventure_id
+Like --> "1" User : user_id
 MonsterParticipation --> "1" Encounter : encounter_id
 MonsterParticipation --> "0..1" Monster : monster_id
 PlayerCharacter --> "*" Encounter : encounter_ids
 Setting --> "*" Setting : related_setting_ids
+UserReview --> "1" User : user_id
 legend right
   ◆──  композиція (вкладений об'єкт)
   ──>  посилання за ключем (підпис — назва поля) або тип-перелік

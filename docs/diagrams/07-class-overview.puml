@@ -1,0 +1,150 @@
+@startuml 07-class-overview
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+left to right direction
+class AnalyticsSyncWorker <<процес>> #FCE9B8
+class IngestWorker <<процес>> #FCE9B8
+class ActivityController <<контролер>> #F1E0C0
+class SearchController <<контролер>> #F1E0C0
+class SystemController <<контролер>> #F1E0C0
+class IngestDocumentHandler <<обробник>> #E2D8F3
+class LikeAdventureHandler <<обробник>> #E2D8F3
+class SyncAnalyticsHandler <<обробник>> #E2D8F3
+interface GetSystemStateUseCase <<вхідний порт>> #E2D8F3 {
+  +handle(): SystemStateDTO
+}
+interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3 {
+  +handle(batch, source_name): IngestReport
+}
+interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3 {
+  +like(adventure_id, actor): ActivityDTO
+  +unlike(adventure_id, actor): ActivityDTO
+}
+interface SearchUseCase <<вхідний порт>> #E2D8F3 {
+  +handle(query): SearchResultDTO
+}
+interface SyncAnalyticsUseCase <<вхідний порт>> #E2D8F3 {
+  +handle(request): AnalyticsSyncReportDTO
+}
+abstract class CachedSearchHandler <<обробник>> #E2D8F3
+class GetSystemStateHandler <<обробник>> #E2D8F3
+class SearchAdventuresHandler <<обробник>> #E2D8F3
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AdventureRepository <<вихідний порт>> #D2EADF
+interface AnalyticsStore <<вихідний порт>> #D2EADF {
+  +write_rows(rows): int
+  +size(): int
+  +niche(dimension, scope): MergedAggregate
+  +load_state(): AnalyticsSyncState | None
+  +save_state(state)
+  +truncate()
+}
+interface CacheStore <<вихідний порт>> #D2EADF
+interface ChangeFeed <<вихідний порт>> #D2EADF {
+  +position(): int | None
+  +changes(token, start_at, batch_size, max_wait_ms): AsyncIterator[ChangeBatch]
+}
+interface ClusterInspector <<вихідний порт>> #D2EADF
+interface CrudRepository <<вихідний порт>> #D2EADF
+interface EventConsumer <<вихідний порт>> #D2EADF {
+  +consume(topic, batch_size): AsyncIterator[QueuedBatch]
+  +acknowledge(topic, batch_id)
+}
+interface GraphRepository <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF {
+  +add(like): bool
+  +remove(user_id, adventure_id): bool
+  +liked(user_id, adventure_ids): set[str]
+  +count_for(adventure_ids): dict[str, int]
+  +delete_for(adventure_ids): int
+  +delete_all(): int
+}
+interface SearchIndex <<вихідний порт>> #D2EADF {
+  +search(text, spec, page, sort): SearchHits
+  +index_many(documents): int
+  +delete(document_id): bool
+}
+class DocumentValidator <<служба>> #D2EADF
+class QueryNormalizer <<служба>> #D2EADF
+class ShardKeyService <<служба>> #D2EADF
+class QueueAdapter <<адаптер>> #E1E1E1
+class ClickHouseAnalyticsStore <<адаптер>> #E1E1E1
+class ClusterInspectorAdapter <<адаптер>> #E1E1E1
+class GraphAdapter <<адаптер>> #E1E1E1
+class MongoAdventureRepository <<адаптер>> #E1E1E1
+class MongoChangeFeed <<адаптер>> #E1E1E1
+class MongoCrudRepository <<адаптер>> #E1E1E1
+class PostgresActivityRepository <<адаптер>> #E1E1E1
+class PostgresLikeRepository <<адаптер>> #E1E1E1
+class RedisCacheAdapter <<адаптер>> #E1E1E1
+class SearchIndexAdapter <<адаптер>> #E1E1E1
+SearchUseCase <|.. CachedSearchHandler
+AnalyticsStore <|.. ClickHouseAnalyticsStore
+ClusterInspector <|.. ClusterInspectorAdapter
+GetSystemStateUseCase <|.. GetSystemStateHandler
+GraphRepository <|.. GraphAdapter
+IngestDocumentUseCase <|.. IngestDocumentHandler
+LikeAdventureUseCase <|.. LikeAdventureHandler
+AdventureRepository <|.. MongoAdventureRepository
+ChangeFeed <|.. MongoChangeFeed
+CrudRepository <|.. MongoCrudRepository
+ActivityRepository <|.. PostgresActivityRepository
+LikeRepository <|.. PostgresLikeRepository
+EventConsumer <|.. QueueAdapter
+CacheStore <|.. RedisCacheAdapter
+SearchIndex <|.. SearchIndexAdapter
+SyncAnalyticsUseCase <|.. SyncAnalyticsHandler
+CrudRepository <|-- AdventureRepository
+MongoCrudRepository <|-- MongoAdventureRepository
+CachedSearchHandler <|-- SearchAdventuresHandler
+ActivityController --> LikeAdventureUseCase
+AnalyticsSyncWorker --> SyncAnalyticsUseCase
+CachedSearchHandler --> CacheStore
+CachedSearchHandler --> CrudRepository
+CachedSearchHandler --> QueryNormalizer
+CachedSearchHandler --> SearchIndex
+GetSystemStateHandler --> CacheStore
+GetSystemStateHandler --> ClusterInspector
+GetSystemStateHandler --> ShardKeyService
+IngestDocumentHandler --> "*" CrudRepository : реєстр
+IngestDocumentHandler --> DocumentValidator
+IngestDocumentHandler --> GraphRepository
+IngestDocumentHandler --> "*" SearchIndex : реєстр
+IngestDocumentHandler --> ShardKeyService
+IngestWorker --> EventConsumer
+IngestWorker --> IngestDocumentUseCase
+LikeAdventureHandler --> ActivityRepository
+LikeAdventureHandler --> AdventureRepository
+LikeAdventureHandler --> LikeRepository
+SearchController --> "3" SearchUseCase : adventures\nmonsters\nencounters
+SyncAnalyticsHandler --> AnalyticsStore
+SyncAnalyticsHandler --> CacheStore
+SyncAnalyticsHandler --> ChangeFeed
+SystemController --> GetSystemStateUseCase
+legend right
+<back:#FCE9B8>      </back>  процеси
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+<back:#E1E1E1>      </back>  infrastructure — адаптери
+‥‥▷  реалізація порту
+──▷  успадкування
+──>  залежність (конструктор)
+‥‥>  використання
+endlegend
+@enduml

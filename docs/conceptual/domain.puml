@@ -1,0 +1,362 @@
+' ============================================================
+'  Модель предметної області (розділ 1 звіту), станом на 14.12.2026:
+'    dom-1-overview   — рисунок 1.1, оглядова схема з потужностями;
+'    dom-2-catalog    — рисунок 1.2, каталог модулів: атрибути;
+'    dom-3-practice   — рисунок 1.3, довідник і практика гри: атрибути;
+'    dom-4-accounts   — рисунок 1.4, користувачі й активність: атрибути;
+'    er-postgres      — фізична схема облікових даних у PostgreSQL (п. 4.15).
+'  Рендеринг: java -jar plantuml.jar -tpng -charset UTF-8 domain.puml
+' ============================================================
+
+@startuml dom-1-overview
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 13
+skinparam classAttributeIconSize 0
+skinparam packageStyle folder
+skinparam nodesep 40
+skinparam ranksep 55
+hide circle
+hide empty members
+title Модель предметної області — оглядова схема
+
+package "Каталог модулів" #F6F2EC {
+  class "Автор" as Author
+  class "Пригода" as Adventure
+  class "Тег" as Tag
+  class "Ігровий світ" as Setting
+  note "Відгуки itch.io — вкладений\nмасив документа" as N1
+}
+package "Довідник" #EDF4F2 {
+  class "Монстр" as Monster
+  note "Єдиний міст.\nПригода і Зустріч\nпосилаються на тих\nсамих монстрів" as N2
+}
+package "Практика гри" #EFEFF5 {
+  class "Персонаж гравця" as PC
+  class "Зустріч" as Enc
+  class "Участь монстра" as Part <<асоціація>>
+  note "Закляття — вкладений\nмасив назв" as N3
+}
+package "Користувачі й активність" #FBF3E4 {
+  class "Користувач" as User
+  class "Лайк" as Like
+  class "Активність пригоди" as Act
+  class "Відгук користувача" as UR
+}
+package "Службові" #FFFFFF {
+  class "Пошуковий запит" as Q
+}
+
+Author "1..*" -- "0..*" Adventure : написав
+Author "0..*" -- "0..*" Author : співавтор
+Adventure "0..1" -- "0..1" Adventure : продовження
+Adventure "0..*" -- "0..1" Setting : у світі
+Setting "0..*" -- "0..*" Setting : споріднений
+Adventure "0..*" -- "0..*" Tag : позначена
+Adventure "0..*" -- "0..*" Monster : містить
+PC "1..*" -- "1..*" Enc : брав участь
+Enc "0..*" -- "0..*" Monster : проти
+(Enc, Monster) .. Part
+User "1" -- "0..*" Like : ставить
+Like "0..*" -- "1" Adventure : на
+Adventure "1" -- "0..1" Act : лічильники
+Act "1" *-- "0..*" UR : містить
+User "1" -- "0..*" UR : пише
+N1 .. Adventure
+N2 .. Monster
+N3 .. PC
+@enduml
+
+
+@startuml dom-2-catalog
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 13
+skinparam classAttributeIconSize 0
+hide circle
+hide empty methods
+title Каталог модулів — атрибути сутностей
+
+class "Автор" as Author {
+  ім'я або псевдонім
+  біографія
+  платформа
+  посилання на профіль
+  --
+  кількість пригод
+  середня оцінка робіт
+  рік першої публікації
+}
+class "Пригода" as Adventure {
+  .. Тексти ..
+  назва
+  зав'язка
+  синопсис
+  повний текст
+  назви локацій
+  .. Ігрові параметри ..
+  ігрова система, редакція
+  мова видання
+  рівень персонажів: min, max
+  кількість гравців: min, max
+  тривалість, кількість сесій
+  складність ведення
+  необхідні книги правил
+  .. Видання ..
+  рік публікації
+  кількість сторінок
+  видавництво, жанр
+  ціна
+  обкладинка, посилання
+  статус
+  .. Оцінки ..
+  середня оцінка
+  кількість оцінок
+  **reviews** : вкладений масив
+  --
+  ознака безкоштовності
+  кількість відгуків
+}
+class "Відгук" as Review <<вкладений>> {
+  ім'я автора
+  посилання на профіль
+  текст відгуку
+  дата написання
+}
+class "Тег" as Tag {
+  назва
+  опис
+  категорія
+  варіанти написання
+  --
+  кількість пригод
+}
+class "Ігровий світ" as Setting {
+  назва
+  опис світу
+  жанр, тональність
+  --
+  кількість пригод
+}
+
+Author "1..*" -- "0..*" Adventure : написав
+Author "0..*" -- "0..*" Author : співавтор
+Adventure "0..1" -- "0..1" Adventure : продовження
+Adventure *-- "0..*" Review : композиція
+Adventure "0..*" -- "0..*" Tag : позначена
+Adventure "0..*" -- "0..1" Setting : у світі
+Setting "0..*" -- "0..*" Setting : споріднений
+@enduml
+
+
+@startuml dom-3-practice
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 13
+skinparam classAttributeIconSize 0
+hide circle
+hide empty methods
+title Довідник і практика гри — атрибути сутностей
+
+class "Персонаж гравця" as PC {
+  ім'я
+  раса
+  клас, рівень
+  ознака мультикласу
+  повний перелік класів
+  здоров'я: поточне, максимальне
+  статус здоров'я
+  **spells** : масив назв заклять
+  **combat_payload** : атаки, здібності, ефекти
+  --
+  закляття, зіставлені зі SRD
+}
+class "Зустріч" as Enc {
+  ідентифікатор
+  час початку, час завершення
+  кількість раундів
+  кількість учасників
+  наратив ведучого
+  перелік ігрових команд
+  ведучий (знеособлений)
+  ігрова група (знеособлена)
+  --
+  тривалість
+  кількість повідомлень
+  ознака покинутої сесії
+}
+class "Участь монстра" as Part <<асоціація>> {
+  мітка екземпляра в бою
+  здоров'я екземпляра
+  статус здоров'я
+  назва істоти без зіставлення
+}
+class "Монстр" as Monster {
+  .. Атомарні поля ..
+  назва
+  тип істоти, підтип
+  розмір
+  рівень небезпеки
+  досвід за перемогу
+  світогляд
+  художній опис
+  зображення
+  .. Корисне навантаження ..
+  **statblock** : характеристики, здібності, дії
+  --
+  середовище проживання
+  текст здібностей
+  популярність у реальних іграх
+}
+note right of Enc
+  Зустріч не прив'язана до
+  опублікованого модуля —
+  такі дані не фіксуються
+end note
+note right of Part
+  66 922 записи, з них 33 122
+  зіставлено з монстрами SRD.
+  Природний перекіс: Wolf — 2 236,
+  Skeleton — 2 145, медіана — 52 появи
+end note
+
+PC "1..*" -- "1..*" Enc : брав участь
+Enc "0..*" -- "0..*" Monster : проти
+(Enc, Monster) .. Part
+@enduml
+
+
+@startuml dom-4-accounts
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 13
+skinparam classAttributeIconSize 0
+skinparam nodesep 50
+hide circle
+hide empty methods
+title Користувачі й активність — атрибути сутностей
+
+class "Користувач" as User {
+  логін (унікальний)
+  хеш пароля
+  роль: user | admin
+  дата реєстрації
+  ознака активності
+}
+class "Лайк" as Like {
+  користувач
+  пригода
+  дата
+}
+class "Активність пригоди" as Act {
+  кількість лайків
+  кількість завантажень
+  кількість відгуків
+  сума оцінок
+  дата зміни
+  --
+  середня оцінка = сума / кількість
+}
+class "Відгук користувача" as UR <<асоціація>> {
+  оцінка 1–5
+  текст до 2000 символів
+  дата написання
+  дата зміни
+}
+class "Пригода" as Adventure
+
+User "1" -- "0..*" Like : ставить
+Like "0..*" -- "1" Adventure : на
+Adventure "1" -- "0..1" Act : лічильники
+Act "1" *-- "0..*" UR : містить
+User "1" -- "0..*" UR : пише
+note bottom of Like
+  Один лайк на пару
+  «користувач — пригода»
+end note
+note bottom of UR
+  Один відгук на пару
+  «користувач — пригода»
+end note
+note right of Act
+  Окремо від документа пригоди:
+  повторна доставка пригоди
+  з черги не затирає лічильників
+end note
+@enduml
+
+
+@startuml er-postgres
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+hide circle
+hide methods
+title PostgreSQL: облікові дані (міграція 0001_accounts.sql)
+
+entity "users" as users {
+  * user_id : text <<PK>>
+  --
+  * login : text <<UNIQUE users_login_unique>>
+  * password_hash : text
+  * role : text = 'user' <<CHECK user | admin>>
+  created_at : timestamptz
+  * is_active : boolean = true
+}
+entity "likes" as likes {
+  * user_id : text <<PK, FK → users ON DELETE CASCADE>>
+  * adventure_id : text <<PK>>
+  --
+  created_at : timestamptz
+  ..
+  likes_adventure (adventure_id)
+  likes_user_created (user_id, created_at DESC)
+}
+entity "adventure_activity" as act {
+  * adventure_id : text <<PK>>
+  --
+  shard_key : text
+  * likes_count : integer = 0
+  * downloads_count : bigint = 0
+  * reviews_count : integer = 0
+  * rating_sum : integer = 0
+  updated_at : timestamptz
+}
+entity "user_reviews" as ur {
+  * adventure_id : text <<PK, FK → adventure_activity ON DELETE CASCADE>>
+  * user_id : text <<PK, FK → users ON DELETE CASCADE>>
+  --
+  * login : text
+  * rating : smallint <<CHECK 1..5>>
+  * text : text = ''
+  created_at : timestamptz
+  edited_at : timestamptz
+  ..
+  user_reviews_recent (adventure_id, created_at DESC)
+}
+entity "schema_migrations" as sm {
+  * version : integer <<PK>>
+  --
+  * name : text
+  * checksum : text
+  * applied_at : timestamptz = now()
+  * duration_ms : integer = 0
+}
+
+users ||--o{ likes
+users ||--o{ ur
+act ||--o{ ur
+note bottom of act
+  adventure_id — ключ пригоди в MongoDB:
+  зовнішнього ключа між СУБД немає,
+  каскад видалення пригоди виконує
+  сценарій видалення
+end note
+@enduml

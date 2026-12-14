@@ -1,0 +1,168 @@
+' ============================================================
+'  Реплікація, потік змін і перемикання (етапи 16 і 21), станом на 14.12.2026:
+'    repl-1-topology  — вузли наборів реплік, запис і читання (рисунок 4.9);
+'    repl-2-cdc       — потік змін MongoDB → ClickHouse (рисунок 4.8);
+'    repl-3-pg-failover — підвищення standby PostgreSQL і повернення
+'                         старого primary (рисунок 7.1).
+'  Рендеринг: java -jar plantuml.jar -tpng -charset UTF-8 replication.puml
+' ============================================================
+
+@startuml repl-1-topology
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam ArrowFontSize 10
+skinparam componentStyle rectangle
+skinparam nodesep 16
+skinparam ranksep 40
+header станом на 14.12.2026 · docker-compose.cluster.yml, профіль replicas
+
+node "api, ingest-worker,\nanalytics-sync" as APP #F8F4EC
+
+package "MongoDB: w: majority, readPreference primaryPreferred" as M #EDF4F2 {
+  node "mongos" as R1
+  node "mongos-2" as R2
+  package "cfg — сервер конфігурації" as CFG #FFFFFF {
+    database "mongo-config\n<size:10>priority 2</size>" as C1
+    database "mongo-config-b" as C2
+    database "mongo-config-c" as C3
+  }
+  package "shard1 · зона 1" as S1 #FFFFFF {
+    database "mongo-shard-1\n<size:10>priority 2</size>" as S1A
+    database "mongo-shard-1b" as S1B
+    database "mongo-shard-1c" as S1C
+  }
+  package "shard2 · зона 2" as S2 #FFFFFF {
+    database "mongo-shard-2\n<size:10>priority 2</size>" as S2A
+    database "mongo-shard-2b" as S2B
+    database "mongo-shard-2c" as S2C
+  }
+  package "shard3 · зона 3" as S3 #FFFFFF {
+    database "mongo-shard-3\n<size:10>priority 2</size>" as S3A
+    database "mongo-shard-3b" as S3B
+    database "mongo-shard-3c" as S3C
+  }
+}
+
+package "PostgreSQL: потокова реплікація\nасинхронна (PG_SYNC_STANDBY — синхронна)" as P #EDF4F2 {
+  database "postgres\n<size:10>primary: запис</size>\n<size:10>target_session_attrs=read-write</size>" as PG1
+  database "postgres-replica\n<size:10>standby: читання списків</size>\n<size:10>target_session_attrs=prefer-standby</size>" as PG2
+}
+
+S2B -[hidden]down- PG1
+S2C -[hidden]down- PG2
+APP -[#C55A11]-> R1 : запис і читання
+APP -[#C55A11]-> R2 : той самий URI
+R1 -[#C55A11]-> S1A : запис\nпервинному
+R1 -[#C55A11]-> S2A
+R1 -[#C55A11]-> S3A
+R1 .[#7F7F7F].> C1 : метадані
+S1A .[#2F5597].> S1B : oplog
+S1A .[#2F5597].> S1C
+S2A .[#2F5597].> S2B
+S2A .[#2F5597].> S2C
+S3A .[#2F5597].> S3B
+S3A .[#2F5597].> S3C
+C1 .[#2F5597].> C2
+C1 .[#2F5597].> C3
+APP -[#C55A11]-> PG1 : вхід, лайки,\nвідгуки
+APP -[#2F5597]-> PG2 : списки,\nлічильники
+PG1 .[#2F5597].> PG2 : WAL\n(wal_keep_size 256MB)
+
+legend right
+  <color:#C55A11>——></color> запис (і читання з первинного)
+  <color:#2F5597>- - -></color> реплікація журналу / читання з репліки
+  Без профілю replicas кожен набір — один вузол;
+  b/c-вузли додає й прибирає scripts/replicas on|off
+endlegend
+@enduml
+
+
+@startuml repl-2-cdc
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam maxMessageSize 260
+hide footbox
+
+participant "AnalyticsSyncWorker" as W
+participant "SyncAnalyticsHandler" as H
+participant "MigrateDataHandler\n<size:10>план adventures-to-clickhouse</size>" as MG
+participant "ChangeFeed\n<size:10>MongoChangeFeed</size>" as F
+database "MongoDB\n<size:10>через mongos</size>" as DB
+participant "AnalyticsStore\n<size:10>ClickHouseAnalyticsStore</size>" as CH
+
+W -> H : handle(request) — у циклі
+H -> CH : load_state()
+alt стану немає (перший запуск)
+  H -> F : position()
+  F -> DB : час кластера T0
+  H -> MG : handle(adventures-to-clickhouse)
+  MG -> DB : пакети за зростанням ключа
+  MG -> CH : write_rows(рядки з версією T0)
+  note right of MG : місце зупинки — після кожного пакета;\nперерване завантаження продовжується
+  H -> CH : save_state(фаза stream, позиція T0)
+end
+loop поки процес працює
+  H -> F : changes(token, start_at, 2000, 1000 мс)
+  F -> DB : watch() з токена або від T0
+  DB --> F : зміни після позиції
+  F --> H : ChangeBatch
+  H -> H : рядок пригоди = проекція на виміри;\nверсія = час кластера зміни;\nвидалення — надгробок (_deleted = 1)
+  H -> CH : write_rows(рядки)
+  H -> CH : save_state(токен, позиція, лічильники)
+  H -> H : фаза й відставання — у кеш (30 с)
+end
+note over CH
+  ReplacingMergeTree(_version, _deleted): з рядків однієї пригоди
+  лишається рядок найбільшої версії, тож повторна доставка
+  й перетин завантаження з потоком безпечні; запит — SELECT … FINAL
+end note
+alt токен застарів (журнал операцій перезаписано)
+  F --> H : помилка відновлення
+  H -> CH : truncate(), стан — заново
+end
+@enduml
+
+
+@startuml repl-3-pg-failover
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam maxMessageSize 250
+hide footbox
+
+actor "Адміністратор" as A
+participant "Сторінка «Система»\n<size:10>або pg-failover promote</size>" as UI
+participant "ManageReplicationHandler" as H
+participant "ReplicationControl\n<size:10>ReplicationControlAdapter</size>" as RC
+database "postgres\n<size:10>(був primary)</size>" as P1
+database "postgres-replica\n<size:10>(standby)</size>" as P2
+participant "Застосунок\n<size:10>пул запису read-write</size>" as APP
+
+P1 -[#red]>x P1 : відмова
+APP -> P1 : запис лайка
+P1 --> APP : помилка → 503
+A -> UI : «Підвищити standby»
+UI -> H : promote(actor)
+H -> RC : promote_standby()
+RC -> P1 : перевірка доступності
+alt primary доступний
+  RC --> H : Conflict — відмова (було б два primary)
+else primary недоступний
+  RC -> P2 : SELECT pg_promote(true, 30)
+  P2 --> RC : нова лінія часу, приймає запис
+  RC --> H : standby підвищено
+end
+APP -> P2 : наступне з'єднання пулу\n(адреса з обома вузлами, read-write)
+P2 --> APP : запис працює
+== Повернення старого вузла ==
+P1 -> P1 : ha-entrypoint: дані primary —\nперші 15 с лише читання
+P1 -> P2 : хто primary і на якій лінії часу?
+P2 --> P1 : primary, лінія часу новіша
+P1 -> P1 : зупинка → pg_rewind →\nstandby.signal
+P1 -> P2 : потокова реплікація як standby
+@enduml

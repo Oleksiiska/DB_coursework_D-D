@@ -1,0 +1,111 @@
+@startuml 04b-query-platform
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+left to right direction
+class ActivityController <<контролер>> #F1E0C0
+class AuthController <<контролер>> #F1E0C0
+class LogController <<контролер>> #F1E0C0
+class SystemController <<контролер>> #F1E0C0
+class LogStream <<контролер>> #F1E0C0
+class StatsStream <<контролер>> #F1E0C0
+class LikeAdventureHandler <<обробник>> #E2D8F3
+class ReviewAdventureHandler <<обробник>> #E2D8F3
+interface AuthenticateUseCase <<вхідний порт>> #E2D8F3
+interface GetAdventureActivityUseCase <<вхідний порт>> #E2D8F3
+interface GetLiveStatsUseCase <<вхідний порт>> #E2D8F3
+interface GetLogLevelsUseCase <<вхідний порт>> #E2D8F3
+interface GetSystemStateUseCase <<вхідний порт>> #E2D8F3
+interface ReconcileDocumentsUseCase <<вхідний порт>> #E2D8F3
+interface SearchLogsUseCase <<вхідний порт>> #E2D8F3
+interface TailLogsUseCase <<вхідний порт>> #E2D8F3
+class AuthenticateHandler <<обробник>> #E2D8F3
+class GetAdventureActivityHandler <<обробник>> #E2D8F3
+class GetLiveStatsHandler <<обробник>> #E2D8F3
+class GetLogLevelsHandler <<обробник>> #E2D8F3
+class GetSystemStateHandler <<обробник>> #E2D8F3
+class ReconcileDocumentsHandler <<обробник>> #E2D8F3
+class SearchLogsHandler <<обробник>> #E2D8F3
+class TailLogsHandler <<обробник>> #E2D8F3
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AdventureRepository <<вихідний порт>> #D2EADF
+interface CacheStore <<вихідний порт>> #D2EADF
+interface ClusterInspector <<вихідний порт>> #D2EADF
+interface CrudRepository <<вихідний порт>> #D2EADF
+interface DeferredQueue <<вихідний порт>> #D2EADF
+interface EventPublisher <<вихідний порт>> #D2EADF
+interface GraphPresence <<вихідний порт>> #D2EADF
+interface IndexPresence <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
+interface LogJournal <<вихідний порт>> #D2EADF
+interface MetricsSink <<вихідний порт>> #D2EADF
+interface SessionStore <<вихідний порт>> #D2EADF
+class ShardKeyService <<служба>> #D2EADF
+AuthenticateUseCase <|.. AuthenticateHandler
+GetAdventureActivityUseCase <|.. GetAdventureActivityHandler
+GetLiveStatsUseCase <|.. GetLiveStatsHandler
+GetLogLevelsUseCase <|.. GetLogLevelsHandler
+GetSystemStateUseCase <|.. GetSystemStateHandler
+ReconcileDocumentsUseCase <|.. ReconcileDocumentsHandler
+SearchLogsUseCase <|.. SearchLogsHandler
+TailLogsUseCase <|.. TailLogsHandler
+ActivityController --> GetAdventureActivityUseCase
+AuthController --> AuthenticateUseCase
+AuthenticateHandler --> SessionStore
+GetAdventureActivityHandler --> "0..1" ActivityBuffer
+GetAdventureActivityHandler --> ActivityRepository
+GetAdventureActivityHandler --> LikeRepository
+GetLiveStatsHandler --> AdventureRepository
+GetLiveStatsHandler --> CacheStore
+GetLiveStatsHandler --> "0..1" DeferredQueue
+GetLiveStatsHandler --> EventPublisher
+GetLiveStatsHandler --> MetricsSink
+GetLogLevelsHandler --> LogJournal
+GetSystemStateHandler --> CacheStore
+GetSystemStateHandler --> ClusterInspector
+GetSystemStateHandler --> "0..1" DeferredQueue
+GetSystemStateHandler --> "0..1" EventPublisher
+GetSystemStateHandler --> "0..1" LogJournal
+GetSystemStateHandler --> ShardKeyService
+LikeAdventureHandler --> ActivityBuffer
+LikeAdventureHandler --> ActivityRepository
+LikeAdventureHandler --> AdventureRepository
+LikeAdventureHandler --> GetAdventureActivityUseCase
+LikeAdventureHandler --> LikeRepository
+LikeAdventureHandler --> MetricsSink
+LogController --> GetLogLevelsUseCase
+LogController --> SearchLogsUseCase
+LogStream --> TailLogsUseCase
+ReconcileDocumentsHandler --> "*" CrudRepository : реєстр
+ReconcileDocumentsHandler --> GraphPresence
+ReconcileDocumentsHandler --> "*" IndexPresence : реєстр
+ReviewAdventureHandler --> ActivityBuffer
+ReviewAdventureHandler --> ActivityRepository
+ReviewAdventureHandler --> AdventureRepository
+ReviewAdventureHandler --> GetAdventureActivityUseCase
+ReviewAdventureHandler --> MetricsSink
+SearchLogsHandler --> LogJournal
+StatsStream --> GetLiveStatsUseCase
+SystemController --> GetSystemStateUseCase
+TailLogsHandler --> LogJournal
+legend right
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+endlegend
+@enduml

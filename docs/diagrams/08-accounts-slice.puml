@@ -1,0 +1,170 @@
+@startuml 08-accounts-slice
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+class ActivityController <<контролер>> #F1E0C0
+class LikeAdventureHandler <<обробник>> #E2D8F3 {
+  -adventures: AdventureRepository
+  -likes: LikeRepository
+  -activity: ActivityRepository
+  -changes: ActivityBuffer
+  -view: GetAdventureActivityUseCase
+  -metrics: MetricsSink
+  --
+  +like(adventure_id, actor): ActivityDTO
+  +unlike(adventure_id, actor): ActivityDTO
+}
+class ActivityDTO <<DTO>> #E2D8F3 {
+  +adventure_id: str
+  +likes_count: int
+  +liked: bool
+  +downloads_count: int
+  +reviews_count: int
+  +rating_avg: float | None
+  +reviews: list[UserReviewDTO]
+  +my_review: UserReviewDTO | None
+}
+class PrincipalDTO <<DTO>> #E2D8F3 {
+  +user_id: str
+  +login: str
+  +role: str
+  +permissions: list[str]
+  --
+  +of(user_id, login, role): PrincipalDTO
+  +can(permission): bool
+}
+interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3 {
+  +like(adventure_id, actor): ActivityDTO
+  +unlike(adventure_id, actor): ActivityDTO
+}
+class AdventureActivity <<сутність>> #D2EADF {
+  +adventure_id: str
+  +shard_key: str | None
+  +likes_count: int
+  +downloads_count: int
+  +reviews: list[UserReview]
+  +reviews_count: int
+  +rating_sum: int
+  +updated_at: datetime | None
+  --
+  +rating_avg
+  +review_of(user_id): UserReview | None
+}
+class Like <<сутність>> #D2EADF {
+  +user_id: str
+  +adventure_id: str
+  +created_at: datetime | None
+  --
+  +key
+}
+interface ActivityRepository <<вихідний порт>> #D2EADF {
+  +get(adventure_id, reviews_limit, fresh): AdventureActivity | None
+  +get_many(adventure_ids): list[AdventureActivity]
+  +review_of(adventure_id, user_id): UserReview | None
+  +add_review(adventure_id, review): bool
+  +edit_review(adventure_id, user_id, rating, text, edited_at): bool
+  +remove_review(adventure_id, user_id): UserReview | None
+  +add_counts(changes): int
+  +set_likes(counts): int
+  +delete_for(adventure_ids): int
+  +delete_all(): int
+}
+interface CacheStore <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF {
+  +add(like): bool
+  +remove(user_id, adventure_id): bool
+  +liked(user_id, adventure_ids): set[str]
+  +count_for(adventure_ids): dict[str, int]
+  +delete_for(adventure_ids): int
+  +delete_all(): int
+}
+class ActivityRow <<адаптер>> #E1E1E1 {
+  +values_of(activity): dict
+  +to_entity(reviews): AdventureActivity
+}
+class LikeRow <<адаптер>> #E1E1E1 {
+  +values_of(like): dict
+  +to_entity(): Like
+}
+class PostgresActivityRepository <<адаптер>> #E1E1E1 {
+  -engines: PostgresEngines
+  -shard_key_of: Callable[[str], str] | None
+  --
+  +get(adventure_id, reviews_limit, fresh): AdventureActivity | None
+  +get_many(adventure_ids): list[AdventureActivity]
+  +review_of(adventure_id, user_id): UserReview | None
+  +add_review(adventure_id, review): bool
+  +edit_review(adventure_id, user_id, rating, text, edited_at): bool
+  +remove_review(adventure_id, user_id): UserReview | None
+  +add_counts(changes): int
+  +set_likes(counts): int
+  +delete_for(adventure_ids): int
+  +delete_all(): int
+  +upsert_many(activities): tuple[int, int]
+  +keys_after(after, size): list[AdventureActivity]
+  +fetch_many(adventure_ids): list[AdventureActivity]
+  +count_all(): int
+}
+class PostgresEngines <<адаптер>> #E1E1E1 {
+  -url: str
+  -pool_size: int
+  -timeout_seconds: float
+  --
+  +dispose()
+}
+class PostgresLikeRepository <<адаптер>> #E1E1E1 {
+  -engines: PostgresEngines
+  --
+  +add(like): bool
+  +remove(user_id, adventure_id): bool
+  +liked(user_id, adventure_ids): set[str]
+  +count_for(adventure_ids): dict[str, int]
+  +delete_for(adventure_ids): int
+  +delete_all(): int
+  +upsert_many(likes): tuple[int, list[str]]
+  +keys_after(after, size): list[Like]
+  +get_many(keys): list[Like]
+  +count_all(): int
+}
+class RelationalModel <<адаптер>> #E1E1E1
+LikeAdventureUseCase <|.. LikeAdventureHandler
+ActivityRepository <|.. PostgresActivityRepository
+LikeRepository <|.. PostgresLikeRepository
+ActivityController --> LikeAdventureUseCase
+LikeAdventureHandler --> ActivityRepository
+LikeAdventureHandler --> LikeRepository
+PostgresActivityRepository --> PostgresEngines
+PostgresLikeRepository --> PostgresEngines
+ActivityController ..> PrincipalDTO
+ActivityRepository ..> AdventureActivity
+ActivityRow ..> AdventureActivity
+LikeAdventureHandler ..> ActivityDTO
+LikeAdventureHandler ..> PrincipalDTO
+LikeAdventureUseCase ..> ActivityDTO
+LikeAdventureUseCase ..> PrincipalDTO
+LikeRepository ..> Like
+LikeRow ..> Like
+PostgresActivityRepository ..> ActivityRow
+PostgresActivityRepository ..> AdventureActivity
+PostgresLikeRepository ..> Like
+legend right
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+<back:#E1E1E1>      </back>  infrastructure — адаптери
+endlegend
+@enduml

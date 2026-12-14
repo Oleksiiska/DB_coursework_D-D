@@ -53,6 +53,10 @@ def test_views_build(model) -> None:
     assert set(views) == {
         "01-modules", "02-domain-model", "03-ports-adapters",
         "04-query-path", "05-command-path", "06-search-slice",
+        # для друку: порти й шляхи CQRS за областями, діаграма класів, зрізи
+        "03a-ports-catalog", "03b-ports-platform", "04a-query-catalog", "04b-query-platform",
+        "05a-command-catalog", "05b-command-platform", "07-class-overview",
+        "08-accounts-slice", "09-migration-slice", "10-reliability-slice",
     }
     assert all("станом на 01.01.2026" in text for text in views.values())
 

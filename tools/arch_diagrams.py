@@ -392,13 +392,18 @@ def key_references(classes: dict[str, ClassInfo], relations: list[Relation]) -> 
         if r.kind == "composition":
             owners[r.target].add(r.source)
 
+    def snake(name: str) -> str:
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
     key_of: dict[str, str] = {}
     plural_of: dict[str, str] = {}
     for e in entities:
         if e.name in parts:
             continue
         first = dataclasses.fields(e.obj)[0].name
-        if first.endswith("_id"):
+        # ключ належить сутності, чия назва з ним збігається (user_id — User),
+        # а не сутності, що лише починається з чужого ключа (Like, AdventureActivity)
+        if first.endswith("_id") and (first == snake(e.name) + "_id" or first not in key_of):
             key_of[first] = e.name
         plural_of[e.name.lower() + "s"] = e.name
 
@@ -406,7 +411,7 @@ def key_references(classes: dict[str, ClassInfo], relations: list[Relation]) -> 
     for e in entities:
         own_key = dataclasses.fields(e.obj)[0].name
         for f in dataclasses.fields(e.obj):
-            if f.name == own_key:
+            if f.name == own_key and key_of.get(own_key, e.name) == e.name:
                 continue
             base = f.name[:-1] if f.name.endswith("_ids") else f.name
             target = None
@@ -612,6 +617,8 @@ def class_view(
     legend: str = "",
     clusters: bool = True,
     protected: bool = True,
+    skin: str = "",
+    columns: list[list[str]] | None = None,
 ) -> str:
     rels = [
         r for r in relations
@@ -621,6 +628,8 @@ def class_view(
     strong = {(r.source, r.target) for r in rels if r.kind != "use"}
     rels = [r for r in rels if r.kind != "use" or (r.source, r.target) not in strong]
     parts = [f"@startuml {name}", COMMON_SKIN, header(date)]
+    if skin:
+        parts.append(skin)
     if direction:
         parts.append(direction)
     parts.append(packages_block(nodes, classes, set(with_members), compact, clusters, protected))
@@ -629,6 +638,11 @@ def class_view(
         legend = "\n".join(f"<back:{FILLS[l]}>      </back>  {LAYERS[l][0]}" for l in present) + ("\n" + legend if legend else "")
     order = {"realization": 0, "generalization": 1, "dependency": 2, "composition": 3, "association": 4, "reference": 5, "use": 6}
     parts.extend(render_relation(r) for r in sorted(rels, key=lambda r: (order[r.kind], r.source, r.target)))
+    # Колонки: невидимі ребра від реалізації першого порту колонки до портів
+    # наступної колонки ставлять їх правіше — схема стає ширшою й нижчою
+    for left, right in zip(columns or [], (columns or [])[1:]):
+        anchor = next((r.source for r in rels if r.target == left[0] and r.kind == "realization"), left[0])
+        parts.extend(f"{anchor} -[hidden]-> {port}" for port in right)
     if legend:
         parts.append(f"legend right\n{legend}\nendlegend")
     parts.append("@enduml\n")
@@ -653,7 +667,8 @@ def module_view(date: str, modules: dict[str, ModuleInfo], classes: dict[str, Cl
     def node_id(g: str) -> str:
         return "m_" + g.replace(".", "_")
 
-    lines = ["@startuml 01-modules", COMMON_SKIN, header(date), "skinparam componentStyle rectangle"]
+    lines = ["@startuml 01-modules", COMMON_SKIN, header(date), "skinparam componentStyle rectangle",
+             "skinparam nodesep 14", "skinparam ranksep 50"]
     by_layer: dict[str, list[str]] = defaultdict(list)
     for g in groups:
         by_layer[g.split(".")[0]].append(g)
@@ -767,6 +782,197 @@ def build_views(date: str, modules, classes, relations) -> dict[str, str]:
         {"realization", "generalization", "dependency", "use"}, with_members=with_members, compact=True,
         direction="left to right direction", clusters=False, protected=False,
     )
+    views.update(print_views(date, classes, relations))
+    return views
+
+
+# --------------------------------------------------------------------------
+# Представлення для друку: ті самі зв'язки, розбиті за областями
+# --------------------------------------------------------------------------
+
+#: Вихідні порти платформи — облікові записи, журнал, стан кластера,
+#: міграції й потік змін; решта портів обслуговує каталог (запис, пошук,
+#: граф, черга, кеш). Порт поза обома множинами — помилка побудови.
+PLATFORM_PORTS = {
+    "UserRepository", "LikeRepository", "ActivityRepository", "PasswordHasher", "SessionStore",
+    "ActivityBuffer", "PopularityIndex", "LogJournal", "StorageInspector", "ClusterInspector",
+    "ReplicationControl", "ShardLayoutControl", "SchemaMigrator", "MigrationSource", "MigrationTarget",
+    "MigrationLedger", "ChangeFeed", "AnalyticsStore",
+}
+PLATFORM_QUERIES = {
+    "AuthenticateHandler", "GetAdventureActivityHandler", "GetLiveStatsHandler", "GetSystemStateHandler",
+    "SearchLogsHandler", "TailLogsHandler", "GetLogLevelsHandler", "ReconcileDocumentsHandler",
+}
+PLATFORM_COMMANDS = {
+    "RegisterUserHandler", "LoginHandler", "LogoutHandler", "LikeAdventureHandler", "ReviewAdventureHandler",
+    "DownloadAdventureHandler", "SyncActivityHandler", "ConfigureLogLevelHandler", "MigrateSchemaHandler",
+    "MigrateDataHandler", "SyncAnalyticsHandler", "ManageReplicationHandler",
+}
+PLATFORM_PROCESSES = {"MigrateWorker", "AnalyticsSyncWorker"}
+
+#: Діаграма класів застосунку: головні класи кожного шару й зв'язки між ними
+OVERVIEW = {
+    "IngestWorker", "AnalyticsSyncWorker",
+    "SearchController", "ActivityController", "SystemController",
+    "SearchUseCase", "IngestDocumentUseCase", "LikeAdventureUseCase", "SyncAnalyticsUseCase", "GetSystemStateUseCase",
+    "CachedSearchHandler", "SearchAdventuresHandler", "IngestDocumentHandler", "LikeAdventureHandler",
+    "SyncAnalyticsHandler", "GetSystemStateHandler",
+    "QueryNormalizer", "ShardKeyService", "DocumentValidator",
+    "SearchIndex", "CrudRepository", "AdventureRepository", "CacheStore", "EventConsumer", "GraphRepository",
+    "LikeRepository", "ActivityRepository", "ChangeFeed", "AnalyticsStore", "ClusterInspector",
+    "SearchIndexAdapter", "MongoCrudRepository", "MongoAdventureRepository", "RedisCacheAdapter", "QueueAdapter",
+    "GraphAdapter", "PostgresLikeRepository", "PostgresActivityRepository", "MongoChangeFeed",
+    "ClickHouseAnalyticsStore", "ClusterInspectorAdapter",
+}
+OVERVIEW_MEMBERS = {
+    "SearchUseCase", "IngestDocumentUseCase", "LikeAdventureUseCase", "SyncAnalyticsUseCase", "GetSystemStateUseCase",
+    "SearchIndex", "ChangeFeed", "AnalyticsStore", "EventConsumer", "LikeRepository",
+}
+
+#: Зріз «лайк пригоди»: від контролера до таблиць PostgreSQL
+ACCOUNTS_SLICE = {
+    "ActivityController", "LikeAdventureUseCase", "LikeAdventureHandler", "PrincipalDTO", "ActivityDTO",
+    "LikeRepository", "ActivityRepository", "CacheStore", "Like", "AdventureActivity",
+    "PostgresLikeRepository", "PostgresActivityRepository", "PostgresEngines", "LikeRow", "ActivityRow",
+    "RelationalModel",
+}
+ACCOUNTS_MEMBERS = ACCOUNTS_SLICE - {"ActivityController", "RelationalModel", "CacheStore"}
+
+#: Міграції схем і даних, потік змін у стовпцеве сховище
+MIGRATION_SLICE = {
+    "MigrateWorker", "AnalyticsSyncWorker", "MigrationController",
+    "MigrateSchemaUseCase", "MigrateDataUseCase", "SyncAnalyticsUseCase",
+    "MigrateSchemaHandler", "MigrateDataHandler", "SyncAnalyticsHandler",
+    "SchemaMigrator", "MigrationSource", "MigrationTarget", "MigrationLedger", "ChangeFeed", "AnalyticsStore",
+    "PostgresSchemaMigrator", "MongoSchemaMigrator", "ClickHouseSchemaMigrator",
+    "MongoMigrationSource", "PostgresAccountsSource", "PostgresAccountsTarget", "MongoAccountsTarget",
+    "RedisMigrationLedger", "MongoChangeFeed", "ClickHouseAnalyticsStore",
+}
+MIGRATION_MEMBERS = {
+    "SchemaMigrator", "MigrationSource", "MigrationTarget", "MigrationLedger", "ChangeFeed", "AnalyticsStore",
+}
+
+#: Стан системи, реплікація й відмови
+RELIABILITY_SLICE = {
+    "SystemController", "GetSystemStateUseCase", "ManageReplicationUseCase", "GetSystemStateHandler",
+    "ManageReplicationHandler", "SystemStateDTO", "ReplicaSetDTO", "ReplicaMemberDTO", "DatabaseNodeDTO",
+    "ClusterInspector", "ReplicationControl", "StorageHealth", "DeferredQueue",
+    "ClusterInspectorAdapter", "ReplicationControlAdapter", "PartitionHealth", "QueueAdapter",
+    "ReplicaSetStatus", "ReplicaMember", "DatabaseNode",
+}
+RELIABILITY_MEMBERS = {
+    "GetSystemStateUseCase", "ManageReplicationUseCase", "ClusterInspector", "ReplicationControl",
+    "StorageHealth", "DeferredQueue", "ReplicaSetStatus", "ReplicaMember", "DatabaseNode",
+}
+
+
+#: Щільніша розкладка схем для друку
+PRINT_SKIN = "skinparam nodesep 18\nskinparam ranksep 45"
+
+
+def chunks(items: set[str], n: int) -> list[list[str]]:
+    ordered = sorted(items)
+    size = -(-len(ordered) // n)
+    return [ordered[i:i + size] for i in range(0, len(ordered), size)]
+
+
+def print_views(date: str, classes: dict[str, ClassInfo], relations: list[Relation]) -> dict[str, str]:
+    """Схеми звіту, що вміщуються на сторінку: шляхи CQRS і порти за
+    областями, діаграма класів застосунку та три зрізи з членами класів."""
+
+    def names(pred) -> set[str]:
+        return {c.name for c in classes.values() if pred(c)}
+
+    def targets(sources: set[str], kind: str) -> set[str]:
+        return {r.target for r in relations if r.kind == kind and r.source in sources}
+
+    def sources_of(targets_: set[str], kind: str) -> set[str]:
+        return {r.source for r in relations if r.kind == kind and r.target in targets_}
+
+    def present(wanted: set[str]) -> set[str]:
+        missing = wanted - set(classes)
+        if missing:
+            raise SystemExit(f"класів схеми немає в коді: {sorted(missing)}")
+        return set(wanted)
+
+    views: dict[str, str] = {}
+    outbound = names(lambda c: c.kind == "outbound")
+    unknown = present(PLATFORM_PORTS) - outbound
+    if unknown:
+        raise SystemExit(f"не вихідні порти: {sorted(unknown)}")
+    areas = {"catalog": outbound - PLATFORM_PORTS, "platform": set(PLATFORM_PORTS)}
+    titles = {"catalog": "каталог: запис, пошук, граф, черга, кеш", "platform": "платформа: облікові записи, журнал, кластер, міграції"}
+
+    # 03a/03b — вихідні порти та адаптери за областями
+    for suffix, area in (("a", "catalog"), ("b", "platform")):
+        ports = areas[area]
+        impl = sources_of(ports, "realization")
+        impl |= {r.source for r in relations if r.kind == "generalization" and r.target in impl}
+        name = f"03{suffix}-ports-{area}"
+        views[name] = class_view(
+            name, date, ports | impl, relations, classes, {"realization", "generalization"},
+            direction="left to right direction", clusters=False, legend=f"  {titles[area]}",
+            skin=PRINT_SKIN, columns=chunks(ports, 2),
+        )
+
+    # 04a/04b — шлях запитів за областями
+    query_handlers = names(lambda c: c.group == "application.queries")
+    platform_q = present(PLATFORM_QUERIES) & query_handlers
+    for suffix, area, handlers in (("a", "catalog", query_handlers - platform_q), ("b", "platform", platform_q)):
+        bases = {r.target for r in relations if r.kind == "generalization" and r.source in handlers and r.target in query_handlers}
+        handlers = handlers | bases
+        ports = targets(handlers, "realization")
+        controllers = {r.source for r in relations if r.kind == "dependency" and r.target in ports}
+        driven = {t for t in targets(handlers, "dependency") if classes[t].kind in {"outbound", "service"}}
+        name = f"04{suffix}-query-{area}"
+        views[name] = class_view(
+            name, date, handlers | ports | controllers | driven, relations, classes,
+            {"realization", "generalization", "dependency"}, direction="left to right direction",
+            exclude={("generalization", a, b) for a in driven for b in driven}, clusters=False, skin=PRINT_SKIN,
+        )
+
+    # 05a/05b — шлях команд за областями
+    command_handlers = names(lambda c: c.group == "application.commands")
+    platform_c = present(PLATFORM_COMMANDS) & command_handlers
+    processes = names(lambda c: c.kind == "process")
+    for suffix, area, handlers, procs in (
+        ("a", "catalog", command_handlers - platform_c, processes - PLATFORM_PROCESSES - {"Application"}),
+        ("b", "platform", platform_c, present(PLATFORM_PROCESSES)),
+    ):
+        ports = targets(handlers, "realization")
+        drivers = {
+            r.source for r in relations
+            if r.kind == "dependency" and (
+                (classes[r.source].kind == "controller" and r.target in ports)
+                or (r.source in procs and (r.target in ports or classes[r.target].kind == "outbound"))
+            )
+        }
+        driven = {t for t in targets(handlers | drivers, "dependency") if classes[t].kind in {"outbound", "service"}}
+        name = f"05{suffix}-command-{area}"
+        views[name] = class_view(
+            name, date, handlers | ports | drivers | driven, relations, classes,
+            {"realization", "dependency"}, direction="left to right direction", clusters=False, skin=PRINT_SKIN,
+        )
+
+    # 07 — діаграма класів застосунку
+    views["07-class-overview"] = class_view(
+        "07-class-overview", date, present(OVERVIEW), relations, classes,
+        {"realization", "generalization", "dependency", "use"}, with_members=OVERVIEW_MEMBERS, compact=True,
+        direction="left to right direction", clusters=False, protected=False, skin=PRINT_SKIN,
+        legend="‥‥▷  реалізація порту\n──▷  успадкування\n──>  залежність (конструктор)\n‥‥>  використання",
+    )
+    # 08–10 — зрізи з членами класів
+    for name, nodes, members_, kinds in (
+        ("08-accounts-slice", ACCOUNTS_SLICE, ACCOUNTS_MEMBERS,
+         {"realization", "generalization", "dependency", "use", "composition", "association"}),
+        ("09-migration-slice", MIGRATION_SLICE, MIGRATION_MEMBERS, {"realization", "generalization", "dependency"}),
+        ("10-reliability-slice", RELIABILITY_SLICE, RELIABILITY_MEMBERS,
+         {"realization", "generalization", "dependency", "use", "composition", "association"}),
+    ):
+        views[name] = class_view(
+            name, date, present(nodes), relations, classes, kinds, with_members=members_, compact=True,
+            clusters=False, protected=False, skin=PRINT_SKIN,
+        )
     return views
 
 

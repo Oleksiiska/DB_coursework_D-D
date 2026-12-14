@@ -1,0 +1,107 @@
+@startuml 03b-ports-platform
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+left to right direction
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AnalyticsStore <<вихідний порт>> #D2EADF
+interface ChangeFeed <<вихідний порт>> #D2EADF
+interface ClusterInspector <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
+interface LogJournal <<вихідний порт>> #D2EADF
+interface MigrationLedger <<вихідний порт>> #D2EADF
+interface MigrationSource <<вихідний порт>> #D2EADF
+interface MigrationTarget <<вихідний порт>> #D2EADF
+interface PasswordHasher <<вихідний порт>> #D2EADF
+interface PopularityIndex <<вихідний порт>> #D2EADF
+interface ReplicationControl <<вихідний порт>> #D2EADF
+interface SchemaMigrator <<вихідний порт>> #D2EADF
+interface SessionStore <<вихідний порт>> #D2EADF
+interface ShardLayoutControl <<вихідний порт>> #D2EADF
+interface StorageInspector <<вихідний порт>> #D2EADF
+interface UserRepository <<вихідний порт>> #D2EADF
+class RedisSessionStore <<адаптер>> #E1E1E1
+class ScryptPasswordHasher <<адаптер>> #E1E1E1
+class RedisLogJournal <<адаптер>> #E1E1E1
+class ClickHouseAnalyticsStore <<адаптер>> #E1E1E1
+class ClickHouseSchemaMigrator <<адаптер>> #E1E1E1
+class ClusterInspectorAdapter <<адаптер>> #E1E1E1
+class MongoAccountsTarget <<адаптер>> #E1E1E1
+class MongoActivityRepository <<адаптер>> #E1E1E1
+class MongoChangeFeed <<адаптер>> #E1E1E1
+class MongoLikeRepository <<адаптер>> #E1E1E1
+class MongoMigrationSource <<адаптер>> #E1E1E1
+class MongoSchemaMigrator <<адаптер>> #E1E1E1
+class MongoShardLayout <<адаптер>> #E1E1E1
+class MongoUserRepository <<адаптер>> #E1E1E1
+class PartitionHealth <<адаптер>> #E1E1E1
+class PostgresAccountsSource <<адаптер>> #E1E1E1
+class PostgresAccountsTarget <<адаптер>> #E1E1E1
+class PostgresActivityRepository <<адаптер>> #E1E1E1
+class PostgresLikeRepository <<адаптер>> #E1E1E1
+class PostgresSchemaMigrator <<адаптер>> #E1E1E1
+class PostgresUserRepository <<адаптер>> #E1E1E1
+class RedisActivityBuffer <<адаптер>> #E1E1E1
+class RedisMetricsAdapter <<адаптер>> #E1E1E1
+class RedisMigrationLedger <<адаптер>> #E1E1E1
+class ReplicationControlAdapter <<адаптер>> #E1E1E1
+class SearchIndexAdapter <<адаптер>> #E1E1E1
+class StorageInspectorAdapter <<адаптер>> #E1E1E1
+AnalyticsStore <|.. ClickHouseAnalyticsStore
+MigrationTarget <|.. ClickHouseAnalyticsStore
+SchemaMigrator <|.. ClickHouseSchemaMigrator
+ClusterInspector <|.. ClusterInspectorAdapter
+MigrationTarget <|.. MongoAccountsTarget
+ActivityRepository <|.. MongoActivityRepository
+ChangeFeed <|.. MongoChangeFeed
+LikeRepository <|.. MongoLikeRepository
+MigrationSource <|.. MongoMigrationSource
+SchemaMigrator <|.. MongoSchemaMigrator
+ShardLayoutControl <|.. MongoShardLayout
+UserRepository <|.. MongoUserRepository
+StorageInspector <|.. PartitionHealth
+MigrationSource <|.. PostgresAccountsSource
+MigrationTarget <|.. PostgresAccountsTarget
+ActivityRepository <|.. PostgresActivityRepository
+LikeRepository <|.. PostgresLikeRepository
+SchemaMigrator <|.. PostgresSchemaMigrator
+UserRepository <|.. PostgresUserRepository
+ActivityBuffer <|.. RedisActivityBuffer
+LogJournal <|.. RedisLogJournal
+StorageInspector <|.. RedisMetricsAdapter
+MigrationLedger <|.. RedisMigrationLedger
+SessionStore <|.. RedisSessionStore
+ReplicationControl <|.. ReplicationControlAdapter
+PasswordHasher <|.. ScryptPasswordHasher
+PopularityIndex <|.. SearchIndexAdapter
+StorageInspector <|.. StorageInspectorAdapter
+RedisActivityBuffer -[hidden]-> MigrationTarget
+RedisActivityBuffer -[hidden]-> PasswordHasher
+RedisActivityBuffer -[hidden]-> PopularityIndex
+RedisActivityBuffer -[hidden]-> ReplicationControl
+RedisActivityBuffer -[hidden]-> SchemaMigrator
+RedisActivityBuffer -[hidden]-> SessionStore
+RedisActivityBuffer -[hidden]-> ShardLayoutControl
+RedisActivityBuffer -[hidden]-> StorageInspector
+RedisActivityBuffer -[hidden]-> UserRepository
+legend right
+<back:#D2EADF>      </back>  domain — предметна область
+<back:#E1E1E1>      </back>  infrastructure — адаптери
+  платформа: облікові записи, журнал, кластер, міграції
+endlegend
+@enduml

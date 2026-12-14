@@ -1,0 +1,111 @@
+@startuml 09-migration-slice
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+class AnalyticsSyncWorker <<процес>> #FCE9B8
+class MigrateWorker <<процес>> #FCE9B8
+class MigrationController <<контролер>> #F1E0C0
+class MigrateDataHandler <<обробник>> #E2D8F3
+class MigrateSchemaHandler <<обробник>> #E2D8F3
+class SyncAnalyticsHandler <<обробник>> #E2D8F3
+interface MigrateDataUseCase <<вхідний порт>> #E2D8F3
+interface MigrateSchemaUseCase <<вхідний порт>> #E2D8F3
+interface SyncAnalyticsUseCase <<вхідний порт>> #E2D8F3
+interface AnalyticsStore <<вихідний порт>> #D2EADF {
+  +write_rows(rows): int
+  +size(): int
+  +niche(dimension, scope): MergedAggregate
+  +load_state(): AnalyticsSyncState | None
+  +save_state(state)
+  +truncate()
+}
+interface ChangeFeed <<вихідний порт>> #D2EADF {
+  +position(): int | None
+  +changes(token, start_at, batch_size, max_wait_ms): AsyncIterator[ChangeBatch]
+}
+interface MigrationLedger <<вихідний порт>> #D2EADF {
+  +load(plan, dataset): MigrationCheckpoint | None
+  +save(checkpoint)
+  +reset(plan)
+  +record(report)
+  +history(limit): list[dict[str, Any]]
+}
+interface MigrationSource <<вихідний порт>> #D2EADF {
+  +count(dataset): int
+  +batches(dataset, after, size): AsyncIterator[list[tuple[str, Any]]]
+  +fetch(dataset, keys): dict[str, Any]
+  +sample_keys(dataset, size): list[str]
+  +position(): int | None
+}
+interface MigrationTarget <<вихідний порт>> #D2EADF {
+  +write(dataset, items): MigrationWrite
+  +count(dataset): int
+  +fetch(dataset, keys): dict[str, Any]
+  +clear(dataset): int
+}
+interface SchemaMigrator <<вихідний порт>> #D2EADF {
+  +store
+  +applied(): list[SchemaVersion]
+  +pending(): list[SchemaVersion]
+  +apply(): list[SchemaVersion]
+}
+class ClickHouseAnalyticsStore <<адаптер>> #E1E1E1
+class ClickHouseSchemaMigrator <<адаптер>> #E1E1E1
+class MongoAccountsTarget <<адаптер>> #E1E1E1
+class MongoChangeFeed <<адаптер>> #E1E1E1
+class MongoMigrationSource <<адаптер>> #E1E1E1
+class MongoSchemaMigrator <<адаптер>> #E1E1E1
+class PostgresAccountsSource <<адаптер>> #E1E1E1
+class PostgresAccountsTarget <<адаптер>> #E1E1E1
+class PostgresSchemaMigrator <<адаптер>> #E1E1E1
+class RedisMigrationLedger <<адаптер>> #E1E1E1
+AnalyticsStore <|.. ClickHouseAnalyticsStore
+MigrationTarget <|.. ClickHouseAnalyticsStore
+SchemaMigrator <|.. ClickHouseSchemaMigrator
+MigrateDataUseCase <|.. MigrateDataHandler
+MigrateSchemaUseCase <|.. MigrateSchemaHandler
+MigrationTarget <|.. MongoAccountsTarget
+ChangeFeed <|.. MongoChangeFeed
+MigrationSource <|.. MongoMigrationSource
+SchemaMigrator <|.. MongoSchemaMigrator
+MigrationSource <|.. PostgresAccountsSource
+MigrationTarget <|.. PostgresAccountsTarget
+SchemaMigrator <|.. PostgresSchemaMigrator
+MigrationLedger <|.. RedisMigrationLedger
+SyncAnalyticsUseCase <|.. SyncAnalyticsHandler
+AnalyticsSyncWorker --> SyncAnalyticsUseCase
+MigrateDataHandler --> "0..1" MigrateSchemaHandler
+MigrateDataHandler --> MigrationLedger
+MigrateDataHandler --> "*" MigrationSource : реєстр
+MigrateDataHandler --> "*" MigrationTarget : реєстр
+MigrateSchemaHandler --> "*" SchemaMigrator
+MigrateWorker --> MigrateDataUseCase
+MigrateWorker --> MigrateSchemaUseCase
+MigrateWorker --> "0..1" MigrationSource
+MigrateWorker --> "0..1" MigrationTarget
+MigrationController --> MigrateDataUseCase
+SyncAnalyticsHandler --> AnalyticsStore
+SyncAnalyticsHandler --> ChangeFeed
+SyncAnalyticsHandler --> MigrateDataUseCase
+legend right
+<back:#FCE9B8>      </back>  процеси
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+<back:#E1E1E1>      </back>  infrastructure — адаптери
+endlegend
+@enduml

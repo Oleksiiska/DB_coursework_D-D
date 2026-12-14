@@ -1,0 +1,143 @@
+@startuml 05b-command-platform
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+left to right direction
+class AnalyticsSyncWorker <<процес>> #FCE9B8
+class MigrateWorker <<процес>> #FCE9B8
+class ActivityController <<контролер>> #F1E0C0
+class AuthController <<контролер>> #F1E0C0
+class LogController <<контролер>> #F1E0C0
+class MigrationController <<контролер>> #F1E0C0
+class SystemController <<контролер>> #F1E0C0
+class ConfigureLogLevelHandler <<обробник>> #E2D8F3
+class DownloadAdventureHandler <<обробник>> #E2D8F3
+class LikeAdventureHandler <<обробник>> #E2D8F3
+class LoginHandler <<обробник>> #E2D8F3
+class LogoutHandler <<обробник>> #E2D8F3
+class ManageReplicationHandler <<обробник>> #E2D8F3
+class MigrateDataHandler <<обробник>> #E2D8F3
+class MigrateSchemaHandler <<обробник>> #E2D8F3
+class RegisterUserHandler <<обробник>> #E2D8F3
+class ReviewAdventureHandler <<обробник>> #E2D8F3
+class SyncActivityHandler <<обробник>> #E2D8F3
+class SyncAnalyticsHandler <<обробник>> #E2D8F3
+interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
+interface DownloadAdventureUseCase <<вхідний порт>> #E2D8F3
+interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3
+interface LoginUseCase <<вхідний порт>> #E2D8F3
+interface LogoutUseCase <<вхідний порт>> #E2D8F3
+interface ManageReplicationUseCase <<вхідний порт>> #E2D8F3
+interface MigrateDataUseCase <<вхідний порт>> #E2D8F3
+interface MigrateSchemaUseCase <<вхідний порт>> #E2D8F3
+interface RegisterUserUseCase <<вхідний порт>> #E2D8F3
+interface ReviewAdventureUseCase <<вхідний порт>> #E2D8F3
+interface SyncActivityUseCase <<вхідний порт>> #E2D8F3
+interface SyncAnalyticsUseCase <<вхідний порт>> #E2D8F3
+interface ActivityBuffer <<вихідний порт>> #D2EADF
+interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AdventureRepository <<вихідний порт>> #D2EADF
+interface AnalyticsStore <<вихідний порт>> #D2EADF
+interface CacheStore <<вихідний порт>> #D2EADF
+interface ChangeFeed <<вихідний порт>> #D2EADF
+interface LikeRepository <<вихідний порт>> #D2EADF
+interface LogJournal <<вихідний порт>> #D2EADF
+interface MetricsSink <<вихідний порт>> #D2EADF
+interface MigrationLedger <<вихідний порт>> #D2EADF
+interface MigrationSource <<вихідний порт>> #D2EADF
+interface MigrationTarget <<вихідний порт>> #D2EADF
+interface PasswordHasher <<вихідний порт>> #D2EADF
+interface PopularityIndex <<вихідний порт>> #D2EADF
+interface ReplicationControl <<вихідний порт>> #D2EADF
+interface SchemaMigrator <<вихідний порт>> #D2EADF
+interface SessionStore <<вихідний порт>> #D2EADF
+interface UserRepository <<вихідний порт>> #D2EADF
+class NicheAggregator <<служба>> #D2EADF
+ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
+DownloadAdventureUseCase <|.. DownloadAdventureHandler
+LikeAdventureUseCase <|.. LikeAdventureHandler
+LoginUseCase <|.. LoginHandler
+LogoutUseCase <|.. LogoutHandler
+ManageReplicationUseCase <|.. ManageReplicationHandler
+MigrateDataUseCase <|.. MigrateDataHandler
+MigrateSchemaUseCase <|.. MigrateSchemaHandler
+RegisterUserUseCase <|.. RegisterUserHandler
+ReviewAdventureUseCase <|.. ReviewAdventureHandler
+SyncActivityUseCase <|.. SyncActivityHandler
+SyncAnalyticsUseCase <|.. SyncAnalyticsHandler
+ActivityController --> DownloadAdventureUseCase
+ActivityController --> LikeAdventureUseCase
+ActivityController --> ReviewAdventureUseCase
+AnalyticsSyncWorker --> SyncAnalyticsUseCase
+AuthController --> LoginUseCase
+AuthController --> LogoutUseCase
+AuthController --> RegisterUserUseCase
+ConfigureLogLevelHandler --> LogJournal
+DownloadAdventureHandler --> ActivityBuffer
+DownloadAdventureHandler --> ActivityRepository
+DownloadAdventureHandler --> AdventureRepository
+DownloadAdventureHandler --> MetricsSink
+LikeAdventureHandler --> ActivityBuffer
+LikeAdventureHandler --> ActivityRepository
+LikeAdventureHandler --> AdventureRepository
+LikeAdventureHandler --> LikeRepository
+LikeAdventureHandler --> MetricsSink
+LogController --> ConfigureLogLevelUseCase
+LoginHandler --> "0..1" MetricsSink
+LoginHandler --> PasswordHasher
+LoginHandler --> SessionStore
+LoginHandler --> UserRepository
+LogoutHandler --> SessionStore
+ManageReplicationHandler --> ReplicationControl
+MigrateDataHandler --> "0..1" MetricsSink
+MigrateDataHandler --> "0..1" MigrateSchemaHandler
+MigrateDataHandler --> MigrationLedger
+MigrateDataHandler --> "*" MigrationSource : реєстр
+MigrateDataHandler --> "*" MigrationTarget : реєстр
+MigrateDataHandler --> NicheAggregator
+MigrateSchemaHandler --> "*" SchemaMigrator
+MigrateWorker --> MigrateDataUseCase
+MigrateWorker --> MigrateSchemaUseCase
+MigrateWorker --> "0..1" MigrationSource
+MigrateWorker --> "0..1" MigrationTarget
+MigrationController --> MigrateDataUseCase
+RegisterUserHandler --> "0..1" MetricsSink
+RegisterUserHandler --> PasswordHasher
+RegisterUserHandler --> UserRepository
+ReviewAdventureHandler --> ActivityBuffer
+ReviewAdventureHandler --> ActivityRepository
+ReviewAdventureHandler --> AdventureRepository
+ReviewAdventureHandler --> MetricsSink
+SyncActivityHandler --> ActivityBuffer
+SyncActivityHandler --> ActivityRepository
+SyncActivityHandler --> LikeRepository
+SyncActivityHandler --> MetricsSink
+SyncActivityHandler --> PopularityIndex
+SyncAnalyticsHandler --> AnalyticsStore
+SyncAnalyticsHandler --> CacheStore
+SyncAnalyticsHandler --> ChangeFeed
+SyncAnalyticsHandler --> MetricsSink
+SyncAnalyticsHandler --> MigrateDataUseCase
+SyncAnalyticsHandler --> NicheAggregator
+SystemController --> ManageReplicationUseCase
+legend right
+<back:#FCE9B8>      </back>  процеси
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+endlegend
+@enduml

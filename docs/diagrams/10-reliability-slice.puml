@@ -1,0 +1,119 @@
+@startuml 10-reliability-slice
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam dpi 150
+skinparam defaultFontSize 12
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam ArrowColor #333333
+skinparam HeaderFontColor #777777
+skinparam HeaderFontSize 10
+hide empty members
+
+header
+станом на 14.12.2026 · побудовано з вихідного коду
+endheader
+
+skinparam nodesep 18
+skinparam ranksep 45
+class SystemController <<контролер>> #F1E0C0
+class ManageReplicationHandler <<обробник>> #E2D8F3
+class DatabaseNodeDTO <<DTO>> #E2D8F3
+class ReplicaMemberDTO <<DTO>> #E2D8F3
+class ReplicaSetDTO <<DTO>> #E2D8F3
+class SystemStateDTO <<DTO>> #E2D8F3
+interface GetSystemStateUseCase <<вхідний порт>> #E2D8F3 {
+  +handle(): SystemStateDTO
+}
+interface ManageReplicationUseCase <<вхідний порт>> #E2D8F3 {
+  +step_down(replica_set, actor): ReplicationActionDTO
+  +promote(actor): ReplicationActionDTO
+}
+class GetSystemStateHandler <<обробник>> #E2D8F3
+interface ClusterInspector <<вихідний порт>> #D2EADF {
+  +routers(): list[dict[str, Any]]
+  +replica_sets(): list[ReplicaSetStatus]
+  +relational(): list[DatabaseNode]
+  +services(): dict[str, dict[str, Any]]
+}
+interface DeferredQueue <<вихідний порт>> #D2EADF {
+  +defer(topic, documents, partitions, attempt, delay_seconds, reason)
+  +deferred(topic, limit): list[dict]
+  +release(topic, entry_id): bool
+  +deferred_depth(topic): tuple[int, int]
+}
+interface ReplicationControl <<вихідний порт>> #D2EADF {
+  +step_down(replica_set, seconds): str
+  +promote_standby(): str
+}
+interface StorageHealth <<вихідний порт>> #D2EADF {
+  +available(partition): bool
+  +confirmed(partition): bool
+  +snapshot(): dict[str, dict]
+}
+class DatabaseNode <<значення>> #D2EADF {
+  +host: str
+  +up: bool
+  +role: str
+  +lag_bytes: int | None
+  +lag_seconds: float | None
+  +sync_state: str | None
+  +timeline: int | None
+  +message: str | None
+}
+class ReplicaMember <<значення>> #D2EADF {
+  +host: str
+  +state: str
+  +healthy: bool
+  +priority: float | None
+  +votes: int | None
+  +lag_seconds: float | None
+  +uptime_seconds: int | None
+  +ping_ms: int | None
+  +sync_source: str | None
+  +message: str | None
+}
+class ReplicaSetStatus <<значення>> #D2EADF {
+  +name: str
+  +members: tuple[ReplicaMember, ...]
+  +error: str | None
+  +role: str
+  --
+  +primary
+  +voting
+  +majority
+  +healthy_voting
+}
+class QueueAdapter <<адаптер>> #E1E1E1
+class ClusterInspectorAdapter <<адаптер>> #E1E1E1
+class PartitionHealth <<адаптер>> #E1E1E1
+class ReplicationControlAdapter <<адаптер>> #E1E1E1
+ClusterInspector <|.. ClusterInspectorAdapter
+GetSystemStateUseCase <|.. GetSystemStateHandler
+ManageReplicationUseCase <|.. ManageReplicationHandler
+StorageHealth <|.. PartitionHealth
+DeferredQueue <|.. QueueAdapter
+ReplicationControl <|.. ReplicationControlAdapter
+GetSystemStateHandler --> ClusterInspector
+GetSystemStateHandler --> "0..1" DeferredQueue
+ManageReplicationHandler --> ReplicationControl
+ReplicationControlAdapter --> ClusterInspectorAdapter
+SystemController --> GetSystemStateUseCase
+SystemController --> ManageReplicationUseCase
+ReplicaSetDTO *-- "*" ReplicaMemberDTO
+ReplicaSetStatus *-- "*" ReplicaMember
+SystemStateDTO *-- "*" DatabaseNodeDTO
+SystemStateDTO *-- "*" ReplicaSetDTO
+ClusterInspector ..> DatabaseNode
+ClusterInspector ..> ReplicaSetStatus
+ClusterInspectorAdapter ..> DatabaseNode
+ClusterInspectorAdapter ..> ReplicaSetStatus
+GetSystemStateHandler ..> SystemStateDTO
+GetSystemStateUseCase ..> SystemStateDTO
+legend right
+<back:#F1E0C0>      </back>  presentation — подання
+<back:#E2D8F3>      </back>  application — сценарії
+<back:#D2EADF>      </back>  domain — предметна область
+<back:#E1E1E1>      </back>  infrastructure — адаптери
+endlegend
+@enduml
