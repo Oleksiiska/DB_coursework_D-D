@@ -106,24 +106,27 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Report v9: class diagrams and refreshed schemes
+Zone targeting fix, sequential replica sync, drill readiness
 
-- tools/arch_diagrams.py: application class diagram (07-class-overview);
-  print-size views of ports and of the query and command paths, split
-  into catalog and platform (03a/03b, 04a/04b, 05a/05b); vertical slices
-  for a like, for migrations with the change feed and for system state
-  with replication (08, 09, 10); key references now resolve Like -> User
-  and AdventureActivity -> Adventure; docs/diagrams regenerated
-  (16 views, 101 modules, 381 classes)
-- docs/conceptual: domain model with users and activity and the
-  PostgreSQL ER schema (domain.puml); replication topology, change stream
-  to ClickHouse and manual standby promotion (replication.puml);
-  architecture schemes and the niche map-reduce sequence updated for
-  PostgreSQL, ClickHouse and replicas
-- query group 12 (user actions) mapped to its input ports in
-  QUERY_GROUP_COVERAGE; coverage tests extended
-- README: which scheme is which figure of the report; SQLAlchemy 2.1 in
-  comments
+- zone queries (niche map-reduce, purge by zone, zone counts) bound the
+  zone by its last bucket with $lte instead of $lt of the next bucket:
+  mongos treats the upper bound of a compound shard key range as
+  inclusive, so $lt "0342" also targeted the first chunk of the next
+  zone on another shard (Atlas showed "zone 1 - shard1, shard2");
+  ZoneBounds.last, MongoCrudRepository.zone_condition, unit test over all
+  1024 buckets
+- integration tests: the explain test writes to its own database with a
+  sharded, zoned collection (ZoneLayout); the quality journal is
+  rejected-<host>.jsonl
+- mongo-init adds replica set members one at a time and waits until each
+  new member has copied the data (SECONDARY) before the next: six initial
+  syncs of ~15 GB at once exhausted memory and stopped Docker Desktop
+- replicas on: preflight of Docker memory (10+ GB) and data size (over
+  4 GB: purge generated first, -Force to override)
+- tools.drill ready: replica set scenarios start only when every member
+  is PRIMARY or SECONDARY; drill.ps1/.sh check it first
+- stop -Wipe also resets the replica settings in .env to one member
+- docs/RISKS.md R18: the incident and the safeguards
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29

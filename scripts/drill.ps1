@@ -133,9 +133,20 @@ function Get-NetworkName([string]$Container) {
 }
 
 $replicated = (Get-Setting 'MONGO_REPLICAS' '1') -eq '3'
-if ($Scenario -in @('shard-primary', 'config-primary', 'network', 'step-down') -and -not $replicated) {
-    Write-Host "Сценарій $Scenario потребує наборів реплік по 3 вузли: scripts\replicas.ps1 on" -ForegroundColor Red
-    exit 2
+if ($Scenario -in @('shard-primary', 'config-primary', 'network', 'step-down')) {
+    if (-not $replicated) {
+        Write-Host "Сценарій $Scenario потребує наборів реплік по 3 вузли: scripts\replicas.ps1 on" -ForegroundColor Red
+        exit 2
+    }
+    # Вузол, що ще копіює дані первинного, не голосує: відмова первинного лишила б набір
+    # без більшості — простій замість виборів. Тож спершу всі вузли PRIMARY чи SECONDARY
+    $ready = Tool @('ready', '--members', '3')
+    if ($ready.Code -ne 0) {
+        Write-Host 'Набори реплік ще не готові до навчальної відмови:' -ForegroundColor Red
+        Write-Host $ready.Output
+        Write-Host 'Зачекайте, доки нові вузли скопіюють дані (scripts\replicas.ps1 status: усі PRIMARY чи SECONDARY), і повторіть.' -ForegroundColor Yellow
+        exit 3
+    }
 }
 
 # --- що саме ламаємо ---

@@ -45,7 +45,13 @@ primary_of() { { tool primary --set "$1" || true; } | tail -1 | tr -d '\r'; }
 replicated=0
 if [ "${MONGO_REPLICAS:-}" = 3 ] || grep -Eq '^\s*MONGO_REPLICAS\s*=\s*3\s*$' .env 2>/dev/null; then replicated=1; fi
 case "$scenario" in shard-primary|config-primary|network|step-down)
-  [ "$replicated" = 1 ] || { echo "Сценарій $scenario потребує наборів реплік по 3 вузли: ./scripts/replicas.sh on" >&2; exit 2; } ;;
+  [ "$replicated" = 1 ] || { echo "Сценарій $scenario потребує наборів реплік по 3 вузли: ./scripts/replicas.sh on" >&2; exit 2; }
+  # вузол, що ще копіює дані первинного, не голосує: відмова первинного лишила б набір без більшості
+  if ! ready="$(tool ready --members 3 2>&1)"; then
+    echo "Набори реплік ще не готові до навчальної відмови:" >&2; echo "$ready" >&2
+    echo "Зачекайте, доки нові вузли скопіюють дані (./scripts/replicas.sh status: усі PRIMARY чи SECONDARY), і повторіть." >&2
+    exit 3
+  fi ;;
 esac
 
 targets=() note="" network=""

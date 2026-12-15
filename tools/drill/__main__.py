@@ -15,6 +15,8 @@
     report     — звіт запуску: перерви кожного заміру, найдовша, відновлення після позначок
     state      — стан вузлів (як на сторінці «Система»)
     primary    — первинний вузол набору реплік (cfg, shard1…shard3) — для скриптів
+    ready      — чи готові набори реплік до навчальної відмови: у кожному первинний
+                 вузол і всі вузли PRIMARY чи SECONDARY (жоден не копіює дані)
     pg-primary — вузол PostgreSQL, що приймає запис — для скриптів
     step-down  — первинний вузол набору реплік поступається (планове перемикання)
     promote    — підвищити standby PostgreSQL до primary (лише якщо primary недоступний)
@@ -25,8 +27,8 @@
 а не Redis: Redis теж буває предметом навчальної відмови.
 
 Коди завершення: 0 — виконано, підтверджених записів не втрачено; 1 — сховище
-недоступне; 2 — невірні параметри; 3 — первинного вузла немає; 4 — втрачено
-підтверджені записи.
+недоступне; 2 — невірні параметри; 3 — первинного вузла немає чи набір не готовий
+до відмови; 4 — втрачено підтверджені записи.
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ from typing import Any
 
 from app.application.commands.documents import build_entity
 from app.domain.entities import Like, User
-from app.domain.values import DocumentKind, Role
+from app.domain.values import DocumentKind, ReplicaSetStatus, Role
 from app.infrastructure.config import Container, Settings
 
 log = logging.getLogger("drill")
@@ -523,6 +525,38 @@ async def print_primary(container: Container, replica_set: str) -> int:
     return 2
 
 
+#: Стани, у яких вузол обслуговує набір; решта — копіювання даних первинного
+#: (STARTUP, STARTUP2), наздоганяння журналу (RECOVERING) чи недоступність
+SERVING_STATES = frozenset({"PRIMARY", "SECONDARY"})
+
+
+def readiness_problems(sets: list[ReplicaSetStatus], members: int) -> list[str]:
+    """Чому навчальну відмову не можна починати. Вузол, що ще копіює дані, не
+    голосує: відмова первинного лишила б набір без більшості, тобто без запису,
+    і замість виборів за ~10 с вийшов би простій до кінця копіювання."""
+    problems = []
+    for status in sets:
+        if status.primary is None:
+            problems.append(f"{status.name}: немає первинного вузла")
+        if len(status.members) < members:
+            problems.append(f"{status.name}: вузлів {len(status.members)}, а потрібно {members}")
+        waiting = [f"{m.host.split(':')[0]} — {m.state}" for m in status.members if m.state not in SERVING_STATES]
+        if waiting:
+            problems.append(f"{status.name}: {', '.join(waiting)}")
+    return problems
+
+
+async def print_ready(container: Container, members: int) -> int:
+    await container.connect_documents()
+    problems = readiness_problems(await container.cluster_inspector().replica_sets(), members)
+    for problem in problems:
+        print(problem)
+    if problems:
+        return 3
+    print("набори реплік готові: у кожному первинний вузол, усі вузли синхронні")
+    return 0
+
+
 async def print_pg_primary(container: Container) -> int:
     await container.connect_documents()
     primaries = [n.host for n in await container.cluster_inspector().relational() if n.up and n.role == "primary"]
@@ -601,6 +635,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     commands.add_parser("state", help="стан вузлів")
     primary = commands.add_parser("primary", help="первинний вузол набору реплік")
     primary.add_argument("--set", required=True, dest="replica_set")
+    ready = commands.add_parser("ready", help="чи готові набори реплік до навчальної відмови")
+    ready.add_argument("--members", type=int, default=None,
+                       help="скільки вузлів має бути в кожному наборі (типово MONGO_REPLICAS)")
     commands.add_parser("pg-primary", help="вузол PostgreSQL, що приймає запис")
     step_down = commands.add_parser("step-down", help="первинний вузол набору реплік поступається")
     step_down.add_argument("--set", required=True, dest="replica_set")
@@ -641,6 +678,8 @@ async def run(args: argparse.Namespace) -> int:
             return await print_state(container)
         if args.command == "primary":
             return await print_primary(container, args.replica_set)
+        if args.command == "ready":
+            return await print_ready(container, args.members or settings.mongo_replicas)
         if args.command == "pg-primary":
             return await print_pg_primary(container)
         if args.command in ("step-down", "promote"):

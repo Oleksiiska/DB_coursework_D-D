@@ -241,6 +241,27 @@ def test_unfinished_outage_stays_open_in_the_report() -> None:
     assert windows[-1]["end"] is None and windows[-1]["open"] and windows[-1]["seconds"] == 0.52
 
 
+def test_drill_waits_while_a_member_is_still_copying_the_primary() -> None:
+    """Вузол у STARTUP2 ще не голосує: відмова первинного лишила б набір без
+    більшості, тож навчальна відмова не починається (сценарій shard-primary)."""
+    from app.domain.values import ReplicaMember, ReplicaSetStatus
+    from tools.drill.__main__ import readiness_problems
+
+    def replica_set(name: str, *states: str) -> ReplicaSetStatus:
+        return ReplicaSetStatus(name=name, members=tuple(
+            ReplicaMember(host=f"{name}-{i}:27018", state=state, healthy=state in ("PRIMARY", "SECONDARY"))
+            for i, state in enumerate(states)))
+
+    ready = [replica_set("cfg", "PRIMARY", "SECONDARY", "SECONDARY"),
+             replica_set("shard2", "SECONDARY", "PRIMARY", "SECONDARY")]
+    assert readiness_problems(ready, 3) == []
+    copying = readiness_problems([replica_set("shard2", "PRIMARY", "STARTUP2", "SECONDARY")], 3)
+    assert copying == ["shard2: shard2-1 — STARTUP2"]
+    assert readiness_problems([replica_set("shard1", "PRIMARY")], 3) == ["shard1: вузлів 1, а потрібно 3"]
+    assert readiness_problems([replica_set("shard3", "SECONDARY", "DOWN", "STARTUP2")], 3) == [
+        "shard3: немає первинного вузла", "shard3: shard3-1 — DOWN, shard3-2 — STARTUP2"]
+
+
 def test_report_measures_detection_and_recovery_against_the_scenario_marks(tmp_path) -> None:
     import json
 

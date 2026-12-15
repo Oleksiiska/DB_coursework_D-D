@@ -445,6 +445,24 @@ class MongoCrudRepository(Generic[T]):
         """
         raise NotImplementedError(f"{self._collection}: фільтри не підтримуються узагальненим репозиторієм")
 
+    @staticmethod
+    def zone_condition(lower: str | None, upper: str | None) -> dict[str, str]:
+        """Діапазон shard_key зони [lower, upper) мовою запитів: нижня межа — $gte,
+        верхня — останній кошик зони включно ($lte), а не $lt наступного кошика.
+
+        Маршрутизатор будує межі складеного ключа { shard_key, _id } з верхньою
+        межею включно: для $lt «0342» це { shard_key: "0342", _id: MaxKey }, і
+        запит зачіпав би перший фрагмент наступної зони на іншому шарді. З $lte
+        «0341» межа — { shard_key: "0341", _id: MaxKey }, тож запит іде лише на шард
+        зони. Документи ті самі: значення shard_key — чотиризначні номери кошиків.
+        """
+        condition: dict[str, str] = {}
+        if lower is not None:
+            condition["$gte"] = lower
+        if upper is not None:
+            condition["$lte"] = f"{int(upper) - 1:04d}"
+        return condition
+
     # --- видалення (порт DocumentEraser, tools/purge) ---
 
     def purge_query(self, criteria: PurgeCriteria) -> dict[str, Any]:
@@ -456,8 +474,7 @@ class MongoCrudRepository(Generic[T]):
         if criteria.created_before is not None:
             query["created_at"] = {"$lt": criteria.created_before}
         if criteria.zone_bounds is not None:
-            bounds = {k: v for k, v in (("$gte", criteria.zone_bounds.lower), ("$lt", criteria.zone_bounds.upper))
-                      if v is not None}
+            bounds = self.zone_condition(criteria.zone_bounds.lower, criteria.zone_bounds.upper)
             if bounds:
                 query[self.SHARD_KEY_FIELD] = bounds
         if criteria.tag:
@@ -592,11 +609,11 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
 
     async def count_in_zones(self, bounds: Sequence[tuple[str | None, str | None]]) -> list[int]:
         """Точні кількості за зонами для перевірки рівномірності (розділ 6):
-        countDocuments за діапазоном shard_key зони — маршрутизатор надсилає
-        такий запит на один шард."""
+        countDocuments за діапазоном shard_key зони (zone_condition) —
+        маршрутизатор надсилає такий запит на один шард."""
         counts = []
         for lower, upper in bounds:
-            condition = {k: v for k, v in (("$gte", lower), ("$lt", upper)) if v is not None}
+            condition = self.zone_condition(lower, upper)
             counts.append(await self._documents.count_documents({self.SHARD_KEY_FIELD: condition} if condition else {}))
         return counts
 
@@ -761,7 +778,7 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         """
         match: dict[str, Any] = {}
         if zone is not None:
-            bounds = {op: value for op, value in (("$gte", zone.lower), ("$lt", zone.upper)) if value is not None}
+            bounds = self.zone_condition(zone.lower, zone.upper)
             if bounds:
                 match[self.SHARD_KEY_FIELD] = bounds
         if scope.origins is not None:

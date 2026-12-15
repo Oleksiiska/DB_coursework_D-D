@@ -3,7 +3,9 @@
 #   ./scripts/start.sh [--build] [--no-crawler] [--no-browser] [--replicas]
 # --build — перезібрати образ після оновлення коду; --no-crawler — без краулера itch.io;
 # --replicas — набори реплік MongoDB по 3 вузли (етап 21; збережено в .env, повернення
-# до одного вузла — ./scripts/replicas.sh off; ~3 ГБ пам'яті понад звичайне).
+# до одного вузла — ./scripts/replicas.sh off; ~3 ГБ пам'яті понад звичайне). Нові вузли
+# копіюють дані по черзі, застосунок стартує після копіювання; на наявних великих даних
+# краще ./scripts/replicas.sh on (з перевіркою обсягу).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # на Linux процеси контейнерів пишуть журнали від імені поточного користувача
@@ -20,7 +22,7 @@ for a in "$@"; do
       grep -v -E '^[[:space:]]*(MONGO_REPLICAS|COMPOSE_PROFILES)[[:space:]]*=' .env > .env.tmp || true
       printf 'MONGO_REPLICAS=3\nCOMPOSE_PROFILES=replicas\n' >> .env.tmp && mv .env.tmp .env
       export MONGO_REPLICAS=3 COMPOSE_PROFILES=replicas
-      echo "Набори реплік по 3 вузли (збережено в .env)" ;;
+      echo "Набори реплік по 3 вузли (збережено в .env); застосунок стартує після копіювання даних новими вузлами" ;;
     *) echo "невідомий параметр: $a" >&2; exit 2 ;;
   esac
 done

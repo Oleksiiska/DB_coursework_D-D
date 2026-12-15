@@ -20,7 +20,10 @@ import pytest
 
 from app.domain.values import DocumentKind
 from app.infrastructure.config import Container, Settings
+from app.infrastructure.persistence import MongoAdventureRepository, OdmDocumentMapper
+from app.infrastructure.persistence.orm import AdventureDocument
 from tests.unit.fakes import FakeGraphRepository
+from tools.shard_bench.cluster import ZoneLayout
 from workers.storage_check import StorageCheck
 
 pytestmark = pytest.mark.integration
@@ -35,11 +38,22 @@ def _needs(*names: str):
 async def test_document_is_written_to_the_shard_of_its_zone_without_loss() -> None:
     """Пригода з вкладеними об'єктами (діапазони, ціна, відгук) читається
     назад без змін, а в шардованому кластері план читання за ключем
-    (explain) показує один шард — той, за яким закріплено зону її shard_key."""
+    (explain) показує один шард — той, за яким закріплено зону її shard_key.
+
+    Пригода пишеться в окрему базу, колекцію якої розподілено між трьома
+    шардами тими самими межами зон, що й колекцію системи (ZoneLayout):
+    тестова база dnd_test_* сама по собі не шардована й лежить на одному
+    шарді, тож план читання в ній не показав би зони."""
     container = Container(Settings.from_env())
     await container.connect_documents()
-    repository = container.repository(DocumentKind.ADVENTURE)
+    client = container.documents_database().client
+    database = f"dnd_test_zone_{uuid.uuid4().hex[:8]}"
+    layout = ZoneLayout(client, database)
+    shards = await layout.shards()
+    ranges = await layout.prepare("adventures", shards[:3]) if len(shards) >= 3 else None
     keys = container.shard_keys()
+    repository = MongoAdventureRepository(client, "adventures", OdmDocumentMapper(AdventureDocument),
+                                          database=database, shard_key_of=keys.key_value)
     adventure = StorageCheck.sample(keys)
     try:
         await repository.add(adventure)
@@ -47,18 +61,21 @@ async def test_document_is_written_to_the_shard_of_its_zone_without_loss() -> No
         assert restored == adventure  # серіалізація й відновлення без втрат
         assert restored.shard_key == keys.key_value(adventure.adventure_id)
 
-        plan = await container.documents_database().command({
+        plan = await client[database].command({
             "explain": {"find": "adventures", "filter": {"_id": adventure.adventure_id,
                                                          "shard_key": adventure.shard_key}},
             "verbosity": "executionStats",
         })
-        shards = plan.get("executionStats", {}).get("executionStages", {}).get("shards")
-        if shards:  # шардований кластер: зони zone1–zone3 закріплено за shard1–shard3
-            expected = f"shard{keys.shard_for(adventure.adventure_id) + 1}"
-            assert [s["shardName"] for s in shards] == [expected]
-            assert shards[0]["nReturned"] == 1
+        shards_used = plan.get("executionStats", {}).get("executionStages", {}).get("shards")
+        if ranges:  # шардований кластер: зона кожного шарда — ті самі межі, що й у системи
+            expected = ranges[keys.shard_for(adventure.adventure_id)]["shard"]
+            assert [s["shardName"] for s in shards_used] == [expected]
+            assert shards_used[0]["nReturned"] == 1
     finally:
-        await repository.delete(adventure.adventure_id)
+        if ranges:
+            await layout.drop("adventures")
+            await layout.release(shards[:3])
+        await client.drop_database(database)
         await container.shutdown()
 
 

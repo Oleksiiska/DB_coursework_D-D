@@ -17,6 +17,8 @@
     кожного шарду. Налаштування зберігається в .env, тож наступні запуски теж з
     репліками; повернення до одного вузла — scripts\replicas.ps1 off. Потрібно
     ~3 ГБ пам'яті понад звичайну конфігурацію (Docker Desktop: 10+ ГБ у .wslconfig).
+    Нові вузли копіюють дані по черзі, і застосунок стартує після копіювання: на
+    наявних великих даних краще scripts\replicas.ps1 on (з перевіркою обсягу).
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\start.ps1 -Build
 .EXAMPLE
@@ -58,7 +60,7 @@ if ($Replicas) {
     Set-EnvSetting 'COMPOSE_PROFILES' 'replicas'
     $env:MONGO_REPLICAS = '3'
     $env:COMPOSE_PROFILES = 'replicas'
-    Write-Host 'Набори реплік по 3 вузли (збережено в .env); mongo-init додасть вузли по одному.' -ForegroundColor Cyan
+    Write-Host 'Набори реплік по 3 вузли (збережено в .env); mongo-init додасть вузли по одному, застосунок стартує після копіювання даних.' -ForegroundColor Cyan
 }
 
 $upArgs = @('up', '-d')

@@ -409,11 +409,14 @@ class ZoneBounds:
     upper: str | None
 
     @property
+    def last(self) -> str | None:
+        """Останній кошик зони; None — зона тягнеться до MaxKey."""
+        return None if self.upper is None else f"{int(self.upper) - 1:04d}"
+
+    @property
     def label(self) -> str:
         """Перший і останній кошик зони: «0000–0341»."""
-        first = self.lower or "0000"
-        last = "1023" if self.upper is None else f"{int(self.upper) - 1:04d}"
-        return f"{first}–{last}"
+        return f"{self.lower or '0000'}–{self.last or '1023'}"
 
 
 # --------------------------------------------------------------------------

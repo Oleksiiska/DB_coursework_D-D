@@ -10,7 +10,9 @@
 //    scripts\start.ps1 -Replicas). Набір створюється з першого вузла, решта
 //    додаються по одному: новий вузол копіює дані первинного (initial sync) і
 //    до кінця копіювання не голосує й не рахується в більшості w: majority,
-//    тож запис під час додавання не зупиняється. Перший вузол має пріоритет 2:
+//    тож запис під час додавання не зупиняється. Наступний вузол додається,
+//    лише коли попередній скопіював дані (SECONDARY): кілька копіювань разом на
+//    одній машині вичерпують пам'ять і диск. Перший вузол має пріоритет 2:
 //    після відновлення він знову стає первинним (передбачувана демонстрація).
 // 2. Шарди додаються до кластера через маршрутизатор mongos.
 // 3. Кожен шард отримує свою зону — діапазон значень shard_key; поле _id
@@ -35,6 +37,8 @@ const env = (typeof process !== "undefined" && process.env) ? process.env : {};
 const REPLICAS = Number(env.MONGO_REPLICAS || 1);
 const SHRINK = env.MONGO_REPLICAS_SHRINK === "1";
 const FORCE = env.MONGO_REPLICAS_FORCE === "1";
+// Скільки чекати, поки новий вузол скопіює дані первинного
+const COPY_MINUTES = 180;
 if (REPLICAS !== 1 && REPLICAS !== 3) {
   throw new Error(`MONGO_REPLICAS: 1 або 3, отримано ${env.MONGO_REPLICAS}`);
 }
@@ -168,6 +172,41 @@ function reconfig(admin, mutate, what, force = false) {
   }
 }
 
+// Початкова синхронізація нового вузла: чекаємо, поки він стане SECONDARY.
+// Так у кожен момент копіює лише один вузол — навантаження одного копіювання,
+// а не всіх разом (ризик R18 у docs/RISKS.md)
+function waitForCopy(set, host) {
+  const started = Date.now();
+  let reported = 0;
+  for (;;) {
+    let state = "—";
+    const primary = findPrimary(set, 60);
+    if (primary !== null) {
+      try {
+        const status = run(connectWithRetry(primary, 5).getDB("admin"), { replSetGetStatus: 1 });
+        const member = (status.members || []).find(m => m.name === host);
+        if (member) {
+          state = member.stateStr;
+        }
+      } catch (e) { /* первинний щойно змінився — наступна спроба */ }
+    }
+    const seconds = Math.round((Date.now() - started) / 1000);
+    if (state === "SECONDARY") {
+      print(`${set.id}: ${host} скопіював дані за ${seconds} с`);
+      return;
+    }
+    if (seconds > COPY_MINUTES * 60) {
+      throw new Error(`${set.id}: ${host} не скопіював дані за ${COPY_MINUTES} хв (стан ${state}). ` +
+        `Повернути один вузол: scripts\\replicas.ps1 off`);
+    }
+    if (seconds - reported >= 30) {
+      print(`${set.id}: ${host} копіює дані первинного (${state}, ${seconds} с)…`);
+      reported = seconds;
+    }
+    sleep(5000);
+  }
+}
+
 // Привести набір до потрібної кількості вузлів (етап 21)
 function reconcile(set) {
   const desired = set.hosts.slice(0, REPLICAS);
@@ -201,6 +240,15 @@ function reconcile(set) {
       const nextId = Math.max(...config.members.map(m => m._id)) + 1;
       config.members.push({ _id: nextId, host: host, priority: 1, votes: 1 });
     }, `додано вузол ${host} (копіює дані первинного, до кінця копіювання не голосує)`);
+    waitForCopy(set, host);
+  }
+
+  // Вузли, додані раніше, що ще копіюють дані (попередній запуск перервано)
+  const copying = (run(admin, { replSetGetStatus: 1 }).members || [])
+    .filter(m => desired.includes(m.name) && ["STARTUP", "STARTUP2"].includes(m.stateStr))
+    .map(m => m.name);
+  for (const host of copying) {
+    waitForCopy(set, host);
   }
 
   // Зняти зайві вузли — лише явно і по одному

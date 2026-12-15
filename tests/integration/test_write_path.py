@@ -115,7 +115,10 @@ async def test_invalid_document_is_rejected(tmp_path) -> None:
             [{"kind": "monster", "origin": "csv", "slug": "nameless", "type": "beast"}], "test")
         assert report.saved == 0 and report.rejected == 1
         assert await adapters.monsters.get(DocumentKind.MONSTER.natural_id("nameless")) is None
-        line = json.loads((tmp_path / "quality" / "rejected.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        # файл журналу браку — свій для кожного екземпляра процесу: rejected-<контейнер>.jsonl
+        journals = sorted((tmp_path / "quality").glob("rejected*.jsonl"))
+        assert len(journals) == 1, journals
+        line = json.loads(journals[0].read_text(encoding="utf-8").splitlines()[-1])
         assert line["reasons"] == ["name: обов'язкове поле", "challenge_rating: обов'язкове поле"]
         after = (await adapters.metrics.snapshot())["counters"]["ingest.rejected.monster"]
         assert after == before + 1

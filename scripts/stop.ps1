@@ -7,6 +7,8 @@
 .PARAMETER Wipe
     Видалити й дані сховищ (томи MongoDB з репліками, PostgreSQL, ClickHouse,
     Elasticsearch, Neo4j, Redis): наступний запуск почнеться з порожніх сховищ.
+    Налаштування наборів реплік у .env скидаються: наступний запуск — по одному
+    вузлу в наборі, як уперше (набори по 3 вузли — знову scripts\replicas.ps1 on).
     Резервна копія перед цим — scripts\backup.ps1.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
@@ -24,11 +26,22 @@ function Invoke-Compose {
     if ($LASTEXITCODE -ne 0) { throw "docker compose $($args -join ' ') завершився з кодом $LASTEXITCODE" }
 }
 
+# Після -Wipe томів вузлів b і c немає: налаштування наборів реплік — до одного вузла
+function Reset-ReplicaSettings {
+    if (-not (Test-Path -LiteralPath '.env')) { return }
+    $lines = @(Get-Content -LiteralPath '.env' -Encoding UTF8)
+    $kept = @($lines | Where-Object { $_ -notmatch '^\s*(MONGO_REPLICAS|MONGO_REPLICAS_SHRINK|MONGO_REPLICAS_FORCE|COMPOSE_PROFILES)\s*=' })
+    if ($kept.Count -eq $lines.Count) { return }
+    [System.IO.File]::WriteAllLines((Join-Path (Get-Location) '.env'), [string[]]$kept, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host 'Налаштування наборів реплік у .env скинуто: наступний запуск — по одному вузлу в наборі.'
+}
+
 if ($Pause -and $Wipe) { Write-Host 'Оберіть щось одне: -Pause або -Wipe.' -ForegroundColor Red; exit 2 }
 if ($Wipe) {
     $answer = Read-Host 'Видалити всі дані сховищ? Для підтвердження введіть WIPE'
     if ($answer -cne 'WIPE') { Write-Host 'Скасовано.'; exit 0 }
     Invoke-Compose down -v -t 60
+    Reset-ReplicaSettings
     Write-Host 'Контейнери й дані видалено.' -ForegroundColor Green
 } elseif ($Pause) {
     Invoke-Compose stop -t 60

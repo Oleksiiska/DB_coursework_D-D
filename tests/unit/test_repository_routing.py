@@ -361,3 +361,24 @@ async def test_unencodable_document_does_not_stop_the_batch() -> None:
     bad = replace(StorageCheck.sample(KEYS), page_count=10**20)
     assert await repo.add_many([good[0], bad, good[1]]) == 2
     assert set(collection.documents) == {good[0].adventure_id, good[1].adventure_id}
+
+
+def test_zone_condition_keeps_the_query_on_the_zone_shard() -> None:
+    """Межа зони — останній кошик включно ($lte), а не $lt наступного кошика:
+    маршрутизатор рахує верхню межу складеного ключа включно, тож $lt «0342»
+    зачіпав би й перший фрагмент наступної зони (інтеграційний тест
+    test_niche_map_reduce на кластері). Множина ключів зони при цьому та сама."""
+    from app.infrastructure.persistence import MongoAdventureRepository
+
+    condition = MongoAdventureRepository.zone_condition
+    assert condition(None, "0342") == {"$lte": "0341"}
+    assert condition("0342", "0683") == {"$gte": "0342", "$lte": "0682"}
+    assert condition("0683", None) == {"$gte": "0683"}
+    assert condition(None, None) == {}
+    all_keys = [f"{bucket:04d}" for bucket in range(1024)]
+    for zone in KEYS.zones():
+        bounds = condition(zone.lower, zone.upper)
+        selected = [k for k in all_keys if k >= bounds.get("$gte", "") and k <= bounds.get("$lte", "\uffff")]
+        assert selected == [k for k in all_keys
+                            if (zone.lower is None or k >= zone.lower) and (zone.upper is None or k < zone.upper)]
+        assert zone.label == f"{selected[0]}–{selected[-1]}"

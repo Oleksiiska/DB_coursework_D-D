@@ -313,14 +313,14 @@ def test_map_pipeline_targets_one_zone_and_projects_only_measures() -> None:
     repository = _repository()
     zone = ZoneBounds(1, "0342", "0683")
     pipeline = repository.niche_pipeline(CatalogDimension.TAG, CatalogScope.COLLECTED, zone)
-    assert pipeline[0] == {"$match": {"shard_key": {"$gte": "0342", "$lt": "0683"},
+    assert pipeline[0] == {"$match": {"shard_key": {"$gte": "0342", "$lte": "0682"},
                                       "provenance.origin": {"$in": ["csv", "crawler"]}}}
     project = pipeline[1]["$project"]
     assert project["_id"] == 0 and "full_text" not in project and "synopsis" not in project
     assert pipeline[2]["$unwind"]["preserveNullAndEmptyArrays"] is True
     assert set(pipeline[3]["$group"]) >= {"_id", "adventures", "documents", "rating_sum", "bin0", "bin9", "year_max"}
     first = repository.niche_pipeline(CatalogDimension.SYSTEM, CatalogScope.ALL, ZoneBounds(0, None, "0342"))
-    assert first[0] == {"$match": {"shard_key": {"$lt": "0342"}}} and first[1]["$project"]["key"] == "$system"
+    assert first[0] == {"$match": {"shard_key": {"$lte": "0341"}}} and first[1]["$project"]["key"] == "$system"
     whole = repository.niche_pipeline(CatalogDimension.YEAR, CatalogScope.ALL)
     assert list(whole[0]) == ["$project"]
 
