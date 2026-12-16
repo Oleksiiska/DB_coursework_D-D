@@ -26,6 +26,7 @@ from workers.csv_loader import CsvLoader
 from workers.generator_worker import GeneratorWorker
 from workers.ingest_worker import IngestWorker
 from workers.migrate_worker import MigrateWorker
+from workers.reader_worker import ReaderWorker
 from workers.storage_check import StorageCheck
 
 #: Процеси за назвою в командному рядку
@@ -37,6 +38,7 @@ PROCESSES: dict[str, type] = {
     "storage-check": StorageCheck,
     "migrate": MigrateWorker,
     "analytics-sync": AnalyticsSyncWorker,
+    "reader": ReaderWorker,
 }
 
 log = logging.getLogger("launcher")
@@ -50,12 +52,21 @@ async def build(name: str, container: Container):
         await container.connect_documents()
         return StorageCheck(container.repository(DocumentKind.ADVENTURE), container.shard_keys())
     if name == "csv":
-        return CsvLoader(container.file_sources(), container.queue(), container.metrics(), **flow)
+        return CsvLoader(container.file_sources(), container.queue(), container.metrics(),
+                         monitor=container.resource_monitor(), policy=container.memory_policy(), **flow)
     if name == "generator":
         return GeneratorWorker(container.generator_source(), container.queue(), container.cache(), container.metrics(),
-                               default_rate=settings.default_rate, **flow)
+                               default_rate=settings.default_rate, monitor=container.resource_monitor(),
+                               policy=container.memory_policy(), adaptive=bool(settings.generator_adaptive),
+                               **flow)
     if name == "crawler":
-        return CrawlerWorker(container.crawler_source(), container.queue(), container.metrics(), **flow)
+        return CrawlerWorker(container.crawler_source(), container.queue(), container.metrics(),
+                             monitor=container.resource_monitor(), policy=container.memory_policy(), **flow)
+    if name == "reader":
+        adapters = await container.build_adapters()
+        return ReaderWorker(**container.reader_use_cases(adapters), cache=adapters.cache, metrics=adapters.metrics,
+                            monitor=container.resource_monitor(), policy=container.memory_policy(),
+                            max_in_flight=settings.reader_max_in_flight)
     if name == "ingest":
         adapters = await container.build_adapters()
         await container.ensure_storage(adapters)

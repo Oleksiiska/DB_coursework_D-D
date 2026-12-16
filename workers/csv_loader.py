@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 
-from app.domain.ports import DocumentSource, EventPublisher, MetricsSink
+from app.domain.ports import DocumentSource, EventPublisher, MetricsSink, ResourceMonitor
+from app.domain.services import MemoryPolicy
 from app.domain.values import DocumentKind
 from workers import BackpressurePublisher
 
@@ -43,11 +44,14 @@ class CsvLoader:
         metrics: MetricsSink,
         queue_limit: int = 50,
         pause_seconds: float = 0.1,
+        monitor: ResourceMonitor | None = None,
+        policy: MemoryPolicy | None = None,
     ) -> None:
         self._sources = sources
         self._publisher = publisher
         self._metrics = metrics
-        self._outbox = BackpressurePublisher(publisher, metrics, queue_limit, pause_seconds, log)
+        self._outbox = BackpressurePublisher(publisher, metrics, queue_limit, pause_seconds, log, monitor=monitor,
+                                             policy=policy)
 
     async def run(self) -> None:
         total = 0

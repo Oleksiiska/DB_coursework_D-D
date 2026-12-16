@@ -15,6 +15,7 @@ header
 endheader
 
 left to right direction
+class ReaderWorker <<процес>> #FCE9B8
 class ActivityController <<контролер>> #F1E0C0
 class AnalyticsController <<контролер>> #F1E0C0
 class AuthController <<контролер>> #F1E0C0
@@ -80,8 +81,10 @@ interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
+interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
+class MemoryPolicy <<служба>> #D2EADF
 class NicheAggregator <<служба>> #D2EADF
 class QueryNormalizer <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
@@ -133,7 +136,9 @@ GetLiveStatsHandler --> AdventureRepository
 GetLiveStatsHandler --> CacheStore
 GetLiveStatsHandler --> "0..1" DeferredQueue
 GetLiveStatsHandler --> EventPublisher
+GetLiveStatsHandler --> "0..1" MemoryPolicy
 GetLiveStatsHandler --> MetricsSink
+GetLiveStatsHandler --> "0..1" ResourceMonitor
 GetLogLevelsHandler --> LogJournal
 GetMonsterCardHandler --> CacheStore
 GetMonsterCardHandler --> GraphRepository
@@ -155,6 +160,8 @@ GetSystemStateHandler --> ClusterInspector
 GetSystemStateHandler --> "0..1" DeferredQueue
 GetSystemStateHandler --> "0..1" EventPublisher
 GetSystemStateHandler --> "0..1" LogJournal
+GetSystemStateHandler --> "0..1" MemoryPolicy
+GetSystemStateHandler --> "0..1" ResourceMonitor
 GetSystemStateHandler --> ShardKeyService
 LikeAdventureHandler --> ActivityBuffer
 LikeAdventureHandler --> ActivityRepository
@@ -165,6 +172,12 @@ LikeAdventureHandler --> MetricsSink
 LogController --> GetLogLevelsUseCase
 LogController --> SearchLogsUseCase
 LogStream --> TailLogsUseCase
+ReaderWorker --> CacheStore
+ReaderWorker --> GetAdventureCardUseCase
+ReaderWorker --> "0..1" MemoryPolicy
+ReaderWorker --> MetricsSink
+ReaderWorker --> "0..1" ResourceMonitor
+ReaderWorker --> "2" SearchUseCase : search_adventures\nsearch_monsters
 ReconcileDocumentsHandler --> "*" CrudRepository : реєстр
 ReconcileDocumentsHandler --> GraphPresence
 ReconcileDocumentsHandler --> "*" IndexPresence : реєстр
@@ -180,6 +193,7 @@ StatsStream --> GetLiveStatsUseCase
 SystemController --> GetSystemStateUseCase
 TailLogsHandler --> LogJournal
 legend right
+<back:#FCE9B8>      </back>  процеси
 <back:#F1E0C0>      </back>  presentation — подання
 <back:#E2D8F3>      </back>  application — сценарії
 <back:#D2EADF>      </back>  domain — предметна область

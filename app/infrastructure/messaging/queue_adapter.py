@@ -15,7 +15,9 @@ import uuid
 from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Sequence
 
+from app.domain.errors import ResourceExhausted
 from app.domain.values import QueuedBatch
+from app.infrastructure.observability.resources import is_out_of_memory
 
 log = logging.getLogger("db.redis")
 
@@ -69,8 +71,16 @@ class QueueAdapter:
         self._claim_idle_ms = self.CLAIM_IDLE_MS if claim_idle_ms is None else claim_idle_ms
 
     async def publish(self, topic: str, batch: Sequence[dict]) -> None:
+        """Пакет — один запис потоку. Redis на межі maxmemory відхиляє запис
+        («OOM command not allowed»): це ResourceExhausted — сигнал джерелу стати
+        на паузу (п. 4.8), а не аварія процесу."""
         payload = json.dumps(list(batch), default=_json_default, ensure_ascii=False)
-        await self._client.xadd(self.STREAM_KEY.format(topic), {"documents": payload})
+        try:
+            await self._client.xadd(self.STREAM_KEY.format(topic), {"documents": payload})
+        except Exception as error:
+            if is_out_of_memory(error):
+                raise ResourceExhausted("Redis відхилив запис черги: пам'ять на межі maxmemory") from error
+            raise
 
     async def queue_depth(self, topic: str) -> int:
         """Глибина черги робить вузьке місце вимірюваним."""
@@ -127,11 +137,16 @@ class QueueAdapter:
             "partitions": sorted(partitions), "attempt": attempt, "documents": len(documents),
             "reason": reason[:300], "deferred_at": datetime.now(timezone.utc).isoformat(),
         }, ensure_ascii=False)
-        async with self._client.pipeline(transaction=True) as pipe:
-            pipe.hset(self.DEFERRED_PAYLOAD_KEY.format(topic), entry_id, payload)
-            pipe.hset(self.DEFERRED_META_KEY.format(topic), entry_id, meta)
-            pipe.zadd(self.DEFERRED_KEY.format(topic), {entry_id: due})
-            await pipe.execute()
+        try:
+            async with self._client.pipeline(transaction=True) as pipe:
+                pipe.hset(self.DEFERRED_PAYLOAD_KEY.format(topic), entry_id, payload)
+                pipe.hset(self.DEFERRED_META_KEY.format(topic), entry_id, meta)
+                pipe.zadd(self.DEFERRED_KEY.format(topic), {entry_id: due})
+                await pipe.execute()
+        except Exception as error:
+            if is_out_of_memory(error):
+                raise ResourceExhausted("Redis відхилив відкладену частину: пам'ять на межі maxmemory") from error
+            raise
 
     async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
         """Частини в порядку готовності (найраніші — першими) з описом."""

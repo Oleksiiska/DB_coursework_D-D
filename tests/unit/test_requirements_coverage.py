@@ -12,6 +12,7 @@ from app.application import ports
 from app.application.commands import (
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
+    ConfigureReadRateHandler,
     ConfigureShardLayoutHandler,
     DeleteDataHandler,
     DownloadAdventureHandler,
@@ -63,6 +64,7 @@ HANDLERS = {
     ports.GetLiveStatsUseCase: GetLiveStatsHandler,
     ports.IngestDocumentUseCase: IngestDocumentHandler,
     ports.ConfigureRateUseCase: ConfigureRateHandler,
+    ports.ConfigureReadRateUseCase: ConfigureReadRateHandler,
     ports.SearchLogsUseCase: SearchLogsHandler,
     ports.TailLogsUseCase: TailLogsHandler,
     ports.GetLogLevelsUseCase: GetLogLevelsHandler,

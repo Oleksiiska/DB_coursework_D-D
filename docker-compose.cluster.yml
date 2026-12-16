@@ -24,7 +24,13 @@
 #
 # restart: unless-stopped у сховищ — аварійно зупинений процес (нестача
 # пам'яті, збій) Docker перезапускає сам; зупинений вручну (docker compose
-# stop, навчальна відмова) лишається зупиненим.
+# stop, навчальна відмова) лишається зупиненим. Процеси застосунку мають
+# restart: on-failure і межу пам'яті mem_limit (*_MEM_LIMIT у .env): процес,
+# що її перейде, вбиває ядро (OOM, код 137) саме в його контейнері, а не
+# найбільший процес машини, і Docker піднімає його знову. init: true — процес
+# не є PID 1 контейнера, тож навчальна відмова --crash може вбити його
+# зсередини, і підйом робить уже політика restart (scripts/drill.*); образи
+# Elasticsearch і Neo4j мають власний init (tini).
 name: dnd-cluster
 
 # Вузол MongoDB: кеш WiredTiger обмежено, бо кілька процесів mongod
@@ -38,6 +44,7 @@ x-mongod: &mongod
   image: mongo:8.0
   networks: [backend]
   restart: unless-stopped
+  init: true
 
 x-shard-health: &shard-health
   test: ["CMD", "mongosh", "--quiet", "--port", "27018", "--eval", "db.adminCommand('ping').ok"]
@@ -59,6 +66,8 @@ x-app: &app
   image: dnd-adventures-app:0.1
   user: "${APP_UID:-1000}:${APP_GID:-1000}"
   networks: [backend]
+  init: true
+  mem_limit: ${APP_MEM_LIMIT:-1g}
   volumes:
     - ./logs:/app/logs
     - ./config:/app/config:ro
@@ -113,11 +122,23 @@ x-app-env: &app-env
   # звідки читають картки й пошук: primaryPreferred — під час виборів нового
   # первинного вузла читання йде з вторинного й не зупиняється
   MONGO_READ_PREFERENCE: ${MONGO_READ_PREFERENCE:-primaryPreferred}
+  # регулятор швидкості генератора: 1 — ефективна швидкість підлаштовується під
+  # межу запису, 0 — лише зворотний тиск (перемикається й з «Кузні»)
+  GENERATOR_ADAPTIVE: ${GENERATOR_ADAPTIVE:-1}
+  # пороги тиску на пам'ять (ризик R18), відсотки: пауза джерел, коли Redis займає
+  # стільки maxmemory або на машині лишається менше вільної пам'яті
+  MEMORY_REDIS_PAUSE_PERCENT: ${MEMORY_REDIS_PAUSE_PERCENT:-80}
+  MEMORY_HOST_MIN_FREE_PERCENT: ${MEMORY_HOST_MIN_FREE_PERCENT:-10}
+  # скидання навантаження API: понад стільки одночасних з'єднань — одразу 503
+  API_MAX_CONCURRENCY: ${API_MAX_CONCURRENCY:-256}
+  # фонове читання: скільки запитів може бути в польоті в одному процесі reader
+  READER_MAX_IN_FLIGHT: ${READER_MAX_IN_FLIGHT:-64}
 
 x-postgres: &postgres
   image: postgres:17
   networks: [backend]
   restart: unless-stopped
+  init: true
   # спільний сценарій вузла: роль визначається станом даних і сусіда (етап 21)
   # bash явно: біт виконання файлу з тому Windows не гарантовано; журнал вузла
   # дублюється в logs/postgres-<вузол>.log
@@ -365,6 +386,7 @@ services:
     image: redis:7.4
     networks: [backend]
     restart: unless-stopped
+    init: true
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redis-data:/data
@@ -415,6 +437,7 @@ services:
     image: clickhouse/clickhouse-server:25.8
     networks: [backend]
     restart: unless-stopped
+    init: true
     environment:
       CLICKHOUSE_DB: analytics
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-dnd}
@@ -477,6 +500,7 @@ services:
     entrypoint: ["python", "-m", "app.main"]
     # процес, що впав через тимчасову недоступність сховища, перезапускається
     restart: on-failure
+    mem_limit: ${API_MEM_LIMIT:-1536m}
     environment: *app-env
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
@@ -521,6 +545,7 @@ services:
     <<: *app
     command: ["generator"]
     restart: on-failure
+    mem_limit: ${GENERATOR_MEM_LIMIT:-1536m}
     environment:
       <<: *app-env
       CSV_DIR: /app/csv
@@ -545,6 +570,18 @@ services:
     <<: *app
     command: ["ingest"]
     restart: on-failure
+    mem_limit: ${INGEST_MEM_LIMIT:-1536m}
+    environment: *app-env
+    depends_on: *all-stores
+
+  # Фонове читання з бази (×N, шедоу-режим, методичні вказівки п. 3): повзунок
+  # «Фонове читання» в «Кузні» задає сумарну швидкість, 0 — процес чекає без
+  # навантаження; повторів не більше 20 %; під тиском на пам'ять — пауза
+  reader:
+    <<: *app
+    command: ["reader"]
+    restart: on-failure
+    mem_limit: ${READER_MEM_LIMIT:-768m}
     environment: *app-env
     depends_on: *all-stores
 
@@ -554,6 +591,7 @@ services:
     <<: *app
     command: ["analytics-sync"]
     restart: on-failure
+    mem_limit: ${ANALYTICS_SYNC_MEM_LIMIT:-768m}
     environment: *app-env
     depends_on:
       migrate:

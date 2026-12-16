@@ -17,6 +17,7 @@ endheader
 skinparam nodesep 18
 skinparam ranksep 45
 left to right direction
+class ReaderWorker <<процес>> #FCE9B8
 class AnalyticsController <<контролер>> #F1E0C0
 class CardController <<контролер>> #F1E0C0
 class SearchController <<контролер>> #F1E0C0
@@ -98,9 +99,14 @@ GetPlayStatisticsHandler --> MonsterRepository
 GetRecommendationsHandler --> AdventureRepository
 GetRecommendationsHandler --> CacheStore
 GetRecommendationsHandler --> GraphRepository
+ReaderWorker --> CacheStore
+ReaderWorker --> GetAdventureCardUseCase
+ReaderWorker --> MetricsSink
+ReaderWorker --> "2" SearchUseCase : search_adventures\nsearch_monsters
 SearchController --> "3" SearchUseCase : adventures\nmonsters\nencounters
 StatisticsController --> GetPlayStatisticsUseCase
 legend right
+<back:#FCE9B8>      </back>  процеси
 <back:#F1E0C0>      </back>  presentation — подання
 <back:#E2D8F3>      </back>  application — сценарії
 <back:#D2EADF>      </back>  domain — предметна область

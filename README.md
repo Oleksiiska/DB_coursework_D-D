@@ -224,7 +224,13 @@ WARNING — те, що має насторожити (відкладені до�
    за кілька секунд піднімаються графіки згенерованих і збережених
    документів та приросту в MongoDB; після повернення до 100 вони
    опускаються. Глибина черги показує, чи встигає процес запису; на межі
-   50 пакетів джерела призупиняються (зворотний тиск).
+   50 пакетів джерела призупиняються (зворотний тиск). З галочкою
+   «адаптивно» регулятор тримає чергу біля 20 % межі: повзунок на 5000 —
+   ефективна лінія графіка зупиняється на пропускній здатності машини, а
+   плитка «Межа запису зараз» показує, скільки док/с система справді встигає
+   (наприклад, 300); під тиском на пам'ять — банер із причиною й пауза джерел.
+   Повзунок «Читання» вмикає фонові запити пошуку й карток (до 2000 запитів/с,
+   повторів ≤ 20 %): затримка p50/p95, частка з кешу, пропущені запити.
 2. `DC up -d --scale generator=3` — панель показує 3 екземпляри й частку
    кожного; сумарна швидкість лишається заданою повзунком.
 3. Кількості на шардах і відхилення від середнього перевіряють рівномірність
@@ -517,14 +523,18 @@ PostgreSQL (`ACCOUNTS_STORE=postgres`; таблиці — `migrations/postgres/0
 | PostgreSQL | primary + standby з потоковою реплікацією; запис — на primary, списки — зі standby; ручне підвищення standby (кнопка на сторінці «Система» або `scripts\pg-failover.ps1 promote`), старий primary повертається standby через `pg_rewind`; сторож не дає двом primary приймати запис |
 | Стан | сторінка «Система» (`#/system`): кожен вузол, хто первинний, відставання, кворум, журнал подій вузлів, проблеми з поясненням; `GET /api/system`, `GET /api/health` |
 | Резервні копії | `scripts\backup.ps1` — MongoDB і PostgreSQL; проекції не копіюються, а перебудовуються (`scripts\rebuild.ps1`) |
-| Ризики | реєстр 20 ризиків з порядком відновлення, RTO й RPO — [`docs/RISKS.md`](docs/RISKS.md) |
+| Ризики | реєстр 21 ризику з порядком відновлення, RTO й RPO — [`docs/RISKS.md`](docs/RISKS.md) |
+| Пам'ять і навантаження | запобіжник пам'яті (джерела на паузі, коли Redis ≥ 80 % межі, на машині < 10 % вільної пам'яті чи процес ≥ 90 % межі контейнера; 503 з `Retry-After` замість 500), регулятор швидкості генератора з виміряною пропускною здатністю, скидання навантаження API (`API_MAX_CONCURRENCY`), `mem_limit` і `init` у кожного процесу — аварію чи OOM Docker піднімає сам (`docs/RISKS.md`, R10, R11, R18, R19) |
 
 **Навчальні відмови** — `scripts\drill.ps1 -Scenario <назва>`: у фоні
 `tools.drill watch` двічі на секунду пише й читає пригоду в кожній зоні, пише
 лайк і читає з репліки PostgreSQL, звертається до API й пошуку; скрипт ламає
 вузол (`-Kill` — аварійно), через `-DownSeconds` повертає його й друкує звіт:
 перерви кожного заміру, час виявлення й відновлення, перевірка, що жоден
-підтверджений запис не втрачено. Звіт — `logs/drills/<запуск>.report.json`,
+підтверджений запис не втрачено, і скільки разів Docker перезапускав процеси
+застосунку. `-Crash` — аварія процесу всередині контейнера (`kill -9`):
+ремонту немає, вузол піднімає політика restart, звіт позначає, коли
+(автоматичне підняття). Звіт — `logs/drills/<запуск>.report.json`,
 підсумки — `logs/drills.log`.
 
 | Сценарій | Що відмовляє |
@@ -538,6 +548,9 @@ PostgreSQL (`ACCOUNTS_STORE=postgres`; таблиці — `migrations/postgres/0
 | `postgres-primary` | primary PostgreSQL; підвищення standby через `-PromoteAfter` с (0 — кнопкою) |
 | `postgres-standby` | standby PostgreSQL: читання — з primary |
 | `clickhouse`, `elasticsearch`, `neo4j`, `redis`, `api` | відповідне сховище чи процес |
+| `ingest-worker`, `generator`, `reader` | процес застосунку; з `-Crash` — аварія й підйом політикою restart |
+| `memory` | межу пам'яті Redis знижено під поточний зріз (`-Squeeze`, типово 0,85): джерела на паузі, підвищення швидкості — 503; після ремонту межа повертається |
+| `server -Server A` (B, C, D) | «сервер» розміщення реплік цілком — вузли різних шардів разом (потрібні репліки; розміщення — `docs/RISKS.md`, R21) |
 
 Порядок показу — розділ 6 `docs/RISKS.md`: шард → репліки → PostgreSQL →
 ClickHouse → відновлення з копії, із сторінкою «Система» відкритою поруч.
@@ -995,18 +1008,24 @@ DC exec redis redis-benchmark -q -n 100000 -t get,set
 | `ACTIVITY_COUNTERS` | `direct` | лічильник завантажень: `direct` — `$inc` на кожне, `buffered` — приріст у Redis і скидання раз на 2 с |
 | `SEARCH_REFRESH_INTERVAL` | порожньо | інтервал оновлення пошукових індексів (`5s`, `30s`); порожньо — 1 с рушія |
 | `API_HOST`, `API_PORT` | `0.0.0.0`, `8000` | адреса процесу API |
+| `API_MAX_CONCURRENCY` | `256` | скільки з'єднань API обслуговує одночасно; понад це — одразу 503 (скидання навантаження); `0` — без межі |
+| `GENERATOR_ADAPTIVE` | `1` | регулятор швидкості генератора за чергою й виміряною пропускною здатністю за замовчуванням (перемикач «адаптивно» в «Кузні») |
+| `MEMORY_REDIS_PAUSE_PERCENT`, `MEMORY_HOST_MIN_FREE_PERCENT` | `80`, `10` | запобіжник пам'яті: частка межі Redis, з якої джерела стають на паузу; найменша частка вільної пам'яті машини |
+| `READER_MAX_IN_FLIGHT` | `64` | фонове читання: скільки запитів одночасно в польоті в одному процесі `reader`; решта пропускається й рахується |
 
 Змінні рівня Compose: `CSV_HOST_DIR` (каталог CSV на комп'ютері),
 `MONGOS_PORT`, `API_PORT`, `APP_UID`, `APP_GID`, `LOG_LEVEL`, `CSV_RATE`,
 `CRAWLER_TAG`, `QUEUE_CLAIM_IDLE_MS`, `BATCH_SIZE`, `SEARCH_REFRESH_INTERVAL`,
 `ACTIVITY_COUNTERS`, `AUTH_SESSION_TTL_SECONDS`, `PG_SYNC_STANDBY` (`FIRST 1 (*)` — синхронна
 реплікація PostgreSQL: RPO 0, але запис стоїть без standby), `POSTGRES_USER`/`POSTGRES_PASSWORD`,
-`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, `COMPOSE_PROFILES` (`replicas`); пам'ять сховищ — `MONGO_WT_CACHE_GB`
+`CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, `COMPOSE_PROFILES` (`replicas`); межі пам'яті процесів застосунку —
+`APP_MEM_LIMIT` (1g), `API_MEM_LIMIT`, `GENERATOR_MEM_LIMIT`, `INGEST_MEM_LIMIT` (1536m), `READER_MEM_LIMIT`,
+`ANALYTICS_SYNC_MEM_LIMIT` (768m); пам'ять сховищ — `MONGO_WT_CACHE_GB`
 (0,25), `ES_HEAP` (512m), `NEO4J_HEAP` (512m), `NEO4J_PAGECACHE` (256m); для підготовки даних (`docker-compose.prepare.yml`) —
 `FIREBALL_URL` (інша адреса архіву) і `CATALOG_SAMPLE` (вибірка карток).
 
 Без контейнерів кожен процес запускається з кореня проєкту:
-`python -m app.main` (API) і `python -m workers.launcher <csv|generator|crawler|ingest|storage-check|migrate|analytics-sync>`.
+`python -m app.main` (API) і `python -m workers.launcher <csv|generator|crawler|ingest|reader|storage-check|migrate|analytics-sync>`.
 
 ## Схеми
 

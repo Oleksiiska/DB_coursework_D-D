@@ -11,7 +11,15 @@ from datetime import datetime, timezone
 from typing import Sequence
 
 from app.application.dto import LiveStatsDTO, QueryLogItemDTO
-from app.domain.ports import AdventureRepository, CacheStore, DeferredQueue, EventPublisher, MetricsSink
+from app.domain.ports import (
+    AdventureRepository,
+    CacheStore,
+    DeferredQueue,
+    EventPublisher,
+    MetricsSink,
+    ResourceMonitor,
+)
+from app.domain.services import MemoryPolicy
 
 log = logging.getLogger("api")
 
@@ -52,6 +60,13 @@ class GetLiveStatsHandler:
     PARTITION_KEY = "health:partition:{}"
     #: Після невдалого підрахунку за шардами — пауза перед наступною спробою
     SHARDS_RETRY_SECONDS = 10.0
+    #: Регулятор генератора й фонове читання (п. 4.8)
+    ADAPTIVE_KEY = "config:generator_adaptive"
+    GOVERNOR_KEY = "config:generator_governor"
+    READER_RATE_KEY = "config:reader_rate"
+    READER_INSTANCES_KEY = "config:reader_instances"
+    #: Черга, глибша за стільки пакетів, — запис насичений: його швидкість і є межа
+    SATURATED_DEPTH = 2
 
     def __init__(
         self,
@@ -63,6 +78,9 @@ class GetLiveStatsHandler:
         default_rate: int = 100,
         deferred: DeferredQueue | None = None,
         partitions: Sequence[str] = (),
+        monitor: ResourceMonitor | None = None,
+        policy: MemoryPolicy | None = None,
+        default_adaptive: bool = True,
     ) -> None:
         self._metrics = metrics
         self._cache = cache
@@ -74,6 +92,9 @@ class GetLiveStatsHandler:
         self._partitions = tuple(partitions)
         self._last_shards: dict[str, int] = {}
         self._shards_retry_at = 0.0
+        self._monitor = monitor
+        self._policy = policy or MemoryPolicy()
+        self._default_adaptive = default_adaptive
 
     async def handle(self) -> LiveStatsDTO:
         """Лічильники, швидкості, глибина черги, документи на шардах,
@@ -86,13 +107,18 @@ class GetLiveStatsHandler:
         rates = snapshot.get("rates", {})
         deferred_batches, deferred_documents = (
             await self._deferred.deferred_depth(self.QUEUE_TOPIC) if self._deferred is not None else (0, 0))
+        queue_depth = await self._publisher.queue_depth(self.QUEUE_TOPIC)
+        governor = await self._json_value(self.GOVERNOR_KEY)
+        capacity, basis = self._capacity(governor, rates, queue_depth)
+        memory, pressure = await self._memory()
+        flag = await self._cache.get(self.ADAPTIVE_KEY)
         return LiveStatsDTO(
             generated_at=datetime.now(timezone.utc),
             counters=counters,
             rates=snapshot.get("rates", {}),
             target_rate=await self._int_value(self.RATE_KEY, self._default_rate),
             generator_instances=await self._int_value(self.INSTANCES_KEY, 0),
-            queue_depth=await self._publisher.queue_depth(self.QUEUE_TOPIC),
+            queue_depth=queue_depth,
             queue_limit=self._queue_limit,
             shards=shards,
             adventures_total=sum(shards.values()),
@@ -108,7 +134,60 @@ class GetLiveStatsHandler:
             deferred_batches=deferred_batches,
             deferred_documents=deferred_documents,
             shards_stale=stale,
+            adaptive=self._default_adaptive if flag is None else flag not in (b"0", "0"),
+            governor=governor,
+            write_capacity=capacity,
+            write_capacity_basis=basis,
+            memory=memory,
+            memory_pressure=pressure,
+            reader=await self._reader(counters, rates, snapshot.get("latency", {})),
         )
+
+    # --- межа запису, пам'ять, фонове читання ---
+
+    def _capacity(self, governor: dict | None, rates: dict[str, float],
+                  queue_depth: int) -> tuple[float | None, str | None]:
+        """Скільки система справді записує за секунду: оцінка регулятора
+        генератора, а без неї — швидкість запису, поки черга насичена (тоді
+        запис обмежують сховища, а не джерела). Без насичення межа невідома."""
+        if governor and governor.get("capacity") is not None:
+            return float(governor["capacity"]), "регулятор генератора"
+        saved = sum(value for name, value in rates.items() if name.startswith("ingest.saved."))
+        if queue_depth >= self.SATURATED_DEPTH and saved > 0:
+            return saved, "насичена черга"
+        return None, None
+
+    async def _memory(self) -> tuple[dict | None, str | None]:
+        if self._monitor is None:
+            return None, None
+        try:
+            state = await self._monitor.memory()
+        except Exception as error:  # noqa: BLE001 — зріз пам'яті не зупиняє панель
+            log.debug("зріз пам'яті недоступний: %s", error)
+            return None, None
+        return state.to_dict(), self._policy.pressure(state, own_process=False)
+
+    async def _reader(self, counters: dict[str, int], rates: dict[str, float],
+                      latency: dict[str, dict[str, float]]) -> dict:
+        """Фонове читання: скільки виконується зараз (у польоті — середнє за 5 с
+        з вибірок кожного такту процесу), скільки завершено за секунду, частки
+        повторів (за весь час) і влучань у кеш (за 5 с), затримка."""
+        target = await self._int_value(self.READER_RATE_KEY, 0)
+        instances = await self._int_value(self.READER_INSTANCES_KEY, 0)
+        ticks = rates.get("reader.inflight.ticks", 0.0)
+        inflight = rates.get("reader.inflight.sum", 0.0) / ticks * max(1, instances) if ticks else 0.0
+        done = rates.get("reader.done", 0.0)
+        total = counters.get("reader.requests", 0)
+        reads = latency.get("reader.read") or {}
+        return {
+            "target": target, "instances": instances, "rate": done, "requests_rate": rates.get("reader.requests", 0.0),
+            "db_rate": rates.get("reader.db", 0.0), "inflight": round(inflight, 1),
+            "repeat_share": counters.get("reader.repeats", 0) / total if total else None,
+            "cache_share": rates.get("reader.cache_hits", 0.0) / done if done else None,
+            "errors_rate": rates.get("reader.errors", 0.0), "dropped_rate": rates.get("reader.dropped", 0.0),
+            "paused": rates.get("reader.paused_seconds", 0.0) > 0,
+            "p50_ms": reads.get("p50"), "p95_ms": reads.get("p95"), "total": total,
+        }
 
     # --- джерела ---
 

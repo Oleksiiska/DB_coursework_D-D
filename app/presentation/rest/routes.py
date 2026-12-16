@@ -69,7 +69,9 @@ class ErrorResponseMiddleware:
             if started:
                 raise
             status, body = self._translator.to_response(error)
-            await JSONResponse(body, status_code=status)(scope, receive, send)
+            # 503 через межу ресурсу: клієнт бачить, коли повторити (Retry-After, RFC 9110)
+            headers = {"Retry-After": str(body["retry_after"])} if "retry_after" in body else None
+            await JSONResponse(body, status_code=status, headers=headers)(scope, receive, send)
 
 
 def revalidated(files: Any) -> Any:
@@ -97,9 +99,17 @@ def revalidated(files: Any) -> Any:
 
 
 class RateRequest(BaseModel):
-    """Тіло POST /api/rate; діапазон 10–5000 перевіряє сценарій."""
+    """Тіло POST /api/rate; діапазон 10–5000 перевіряє сценарій; adaptive —
+    увімкнути чи вимкнути регулятор швидкості генератора (без поля — не змінювати)."""
 
     documents_per_second: int
+    adaptive: bool | None = None
+
+
+class ReadRateRequest(BaseModel):
+    """Тіло POST /api/read-rate; діапазон 0–2000 перевіряє сценарій."""
+
+    reads_per_second: int
 
 
 class StepDownRequest(BaseModel):
@@ -186,6 +196,8 @@ class RouteRegistry:
         ("GET", "/api/stats/stream", "StatsStream → GetLiveStatsUseCase"),
         ("GET", "/api/rate", "AdminController → ConfigureRateUseCase"),
         ("POST", "/api/rate", "AdminController → ConfigureRateUseCase (admin)"),
+        ("GET", "/api/read-rate", "AdminController → ConfigureReadRateUseCase"),
+        ("POST", "/api/read-rate", "AdminController → ConfigureReadRateUseCase (admin)"),
         ("GET", "/api/logs", "LogController → SearchLogsUseCase (admin)"),
         ("GET", "/api/logs/stream", "LogStream → TailLogsUseCase (admin)"),
         ("GET", "/api/logs/levels", "LogController → GetLogLevelsUseCase (admin)"),
@@ -244,7 +256,7 @@ class RouteRegistry:
                                      use_cases.author_card, use_cases.recommendations)
         self._statistics = StatisticsController(use_cases.play_statistics)
         self._analytics = AnalyticsController(use_cases.niche_analytics)
-        self._admin = AdminController(use_cases.configure_rate)
+        self._admin = AdminController(use_cases.configure_rate, getattr(use_cases, "configure_read_rate", None))
         self._stream = StatsStream(use_cases.live_stats)
         self._logs = LogController(use_cases.search_logs, use_cases.log_levels, use_cases.configure_log_level)
         self._log_stream = LogStream(use_cases.tail_logs)
@@ -371,6 +383,15 @@ class RouteRegistry:
         async def set_rate(body: RateRequest, request: Request) -> dict:
             await registry._auth.require(token_of(request), "configure")
             return await registry._admin.set_rate(body.model_dump())
+
+        @app.get("/api/read-rate")
+        async def get_read_rate() -> dict:
+            return await registry._admin.get_read_rate()
+
+        @app.post("/api/read-rate")
+        async def set_read_rate(body: ReadRateRequest, request: Request) -> dict:
+            await registry._auth.require(token_of(request), "configure")
+            return await registry._admin.set_read_rate(body.model_dump())
 
         @app.get("/api/logs")
         async def search_logs(

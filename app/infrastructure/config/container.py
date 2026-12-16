@@ -20,6 +20,7 @@ from typing import Any, Mapping
 from app.application.commands import (
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
+    ConfigureReadRateHandler,
     ConfigureShardLayoutHandler,
     DeleteDataHandler,
     DownloadAdventureHandler,
@@ -91,6 +92,7 @@ from app.domain.ports import (
 from app.domain.services import (
     DocumentValidator,
     EnvironmentClassifier,
+    MemoryPolicy,
     NicheAggregator,
     QueryNormalizer,
     ShardKeyService,
@@ -99,7 +101,12 @@ from app.domain.services import (
 from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, StoreKind, zone_partition
 from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
 from app.infrastructure.messaging import QueueAdapter
-from app.infrastructure.observability import FileDataQualityLog, LoggingConfigurator, RedisLogJournal
+from app.infrastructure.observability import (
+    FileDataQualityLog,
+    LoggingConfigurator,
+    MemoryProbeAdapter,
+    RedisLogJournal,
+)
 from app.infrastructure.persistence import (
     ClickHouseAnalyticsStore,
     ClickHouseHttp,
@@ -245,6 +252,21 @@ class Settings:
     #: на частку секунди застаріле), тож читання не зупиняється на ~10 с виборів.
     #: Без реплік не змінює нічого: інших вузлів немає.
     mongo_read_preference: str = "primaryPreferred"
+    #: Регулятор швидкості генератора (п. 4.8): 1 — ефективна швидкість
+    #: підлаштовується під межу запису, 0 — генератор працює на цілі, а чергу
+    #: стримує лише зворотний тиск; змінюється й з «Кузні» без перезапуску
+    generator_adaptive: int = 1
+    #: Пороги тиску на пам'ять (ризик R18), відсотки: джерела стають на паузу,
+    #: коли Redis займає стільки відсотків maxmemory або на машині лишається
+    #: менше за стільки відсотків вільної пам'яті; відновлення — на 10 і 5
+    #: пунктів нижче й вище відповідно (гістерезис)
+    memory_redis_pause_percent: int = 80
+    memory_host_min_free_percent: int = 10
+    #: Скільки читань фонового читання може бути в польоті одночасно в одному процесі
+    reader_max_in_flight: int = 64
+    #: Скільки з'єднань і запитів одночасно обслуговує процес API; понад
+    #: це — швидка відповідь 503 замість черги в пам'яті (0 — без межі)
+    api_max_concurrency: int = 256
 
     #: Назви індексів за видом документа
     index_names: dict[DocumentKind, str] = field(
@@ -333,6 +355,8 @@ class UseCases:
     live_stats: GetLiveStatsHandler
     ingest: IngestDocumentHandler
     configure_rate: ConfigureRateHandler
+    #: Фонове читання з бази (повзунок читання, методичні вказівки, п. 3)
+    configure_read_rate: ConfigureReadRateHandler
     search_logs: SearchLogsHandler
     tail_logs: TailLogsHandler
     log_levels: GetLogLevelsHandler
@@ -425,7 +449,7 @@ class Container:
     #: Файл журналу за назвою процесу; масштабовані процеси пишуть кожен
     #: у власний файл з ім'ям контейнера (п. 4.10)
     LOG_FILES: dict[str, str] = {"csv": "csv-loader", "ingest": "ingest-worker"}
-    SCALED_PROCESSES: frozenset[str] = frozenset({"generator", "ingest"})
+    SCALED_PROCESSES: frozenset[str] = frozenset({"generator", "ingest", "reader"})
 
     #: Ключ стану розділу для панелі: недоступність і відновлення (п. 4.4)
     PARTITION_STATE_KEY = "health:partition:{}"
@@ -445,6 +469,7 @@ class Container:
         self._postgres: PostgresEngines | None = None
         self._clickhouse: ClickHouseHttp | None = None
         self._cluster: ClusterInspectorAdapter | None = None
+        self._monitor: MemoryProbeAdapter | None = None
 
     @property
     def settings(self) -> Settings:
@@ -641,6 +666,19 @@ class Container:
     def queue(self) -> QueueAdapter:
         return QueueAdapter(self.redis(self._settings.queue_url), claim_idle_ms=self._settings.queue_claim_idle_ms)
 
+    def resource_monitor(self) -> MemoryProbeAdapter:
+        """Зріз пам'яті Redis черги, машини й власного контейнера — один на процес (ризик R18)."""
+        if self._monitor is None:
+            self._monitor = MemoryProbeAdapter(self.redis(self._settings.queue_url))
+        return self._monitor
+
+    def memory_policy(self) -> MemoryPolicy:
+        """Пороги тиску на пам'ять із налаштувань; відновлення — з гістерезисом."""
+        redis = self._settings.memory_redis_pause_percent / 100
+        free = self._settings.memory_host_min_free_percent / 100
+        return MemoryPolicy(redis_pause_share=redis, redis_resume_share=round(max(0.0, redis - 0.10), 4),
+                            host_min_free_share=free, host_resume_free_share=round(min(1.0, free + 0.05), 4))
+
     def journal(self) -> RedisLogJournal:
         return RedisLogJournal(self.redis(self._settings.log_stream_url or self._settings.cache_url))
 
@@ -771,15 +809,34 @@ class Container:
             live_stats=GetLiveStatsHandler(
                 adapters.metrics, adapters.cache, adapters.publisher, adapters.adventures,
                 queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate,
-                deferred=adapters.deferred, partitions=self.partitions()),
+                deferred=adapters.deferred, partitions=self.partitions(),
+                monitor=self.resource_monitor(), policy=self.memory_policy(),
+                default_adaptive=bool(self._settings.generator_adaptive)),
             ingest=self.ingest_handler(adapters),
-            configure_rate=ConfigureRateHandler(adapters.cache, default_rate=self._settings.default_rate),
+            configure_rate=ConfigureRateHandler(adapters.cache, default_rate=self._settings.default_rate,
+                                                monitor=self.resource_monitor(), policy=self.memory_policy(),
+                                                default_adaptive=bool(self._settings.generator_adaptive)),
+            configure_read_rate=ConfigureReadRateHandler(adapters.cache, monitor=self.resource_monitor(),
+                                                         policy=self.memory_policy()),
             search_logs=SearchLogsHandler(adapters.journal),
             tail_logs=TailLogsHandler(adapters.journal),
             log_levels=GetLogLevelsHandler(adapters.journal),
             configure_log_level=ConfigureLogLevelHandler(adapters.journal),
             monitor_storage=MonitorStorageHandler(adapters.inspector, adapters.cache),
             **self._user_use_cases(adapters),
+        )
+
+    def reader_use_cases(self, adapters: Adapters) -> dict[str, Any]:
+        """Сценарії, через які читає процес reader (фонове читання): ті самі
+        обробники пошуку й картки, що й в API, — з кешем і нормалізацією."""
+        s = self._services
+        search_args = dict(cache=adapters.cache, metrics=adapters.metrics, normalizer=s["normalizer"])
+        return dict(
+            search_adventures=SearchAdventuresHandler(
+                index=adapters.indexes[DocumentKind.ADVENTURE], repository=adapters.adventures, **search_args),
+            search_monsters=SearchMonstersHandler(
+                index=adapters.indexes[DocumentKind.MONSTER], repository=adapters.monsters, **search_args),
+            adventure_card=GetAdventureCardHandler(adapters.adventures, adapters.cache),
         )
 
     def _user_use_cases(self, adapters: Adapters) -> dict[str, Any]:
@@ -818,6 +875,7 @@ class Container:
         return GetSystemStateHandler(
             adapters.cluster or self.cluster_inspector(), adapters.cache, adapters.journal, adapters.publisher,
             adapters.deferred, self._services["shard_keys"],
+            monitor=self.resource_monitor(), policy=self.memory_policy(),
             settings={
                 "mongo_replicas": self._settings.mongo_replicas,
                 "write_concern": "majority",
@@ -1048,6 +1106,7 @@ class Container:
         for client in self._redis.values():
             await client.aclose()
         self._redis.clear()
+        self._monitor = None
         if self._search is not None:
             await self._search.close()
             self._search = None

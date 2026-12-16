@@ -38,8 +38,8 @@ if [ -z "$name" ] || [ ! -d "backups/$name" ]; then
 fi
 read -r -p "Відновити дані з backups/$name ($only)? Процеси застосунку буде зупинено. Введіть RESTORE: " answer
 [ "$answer" = RESTORE ] || { echo "Скасовано."; exit 0; }
-docker compose -f docker-compose.cluster.yml stop api ingest-worker generator csv-loader crawler analytics-sync
-trap 'docker compose -f docker-compose.cluster.yml start api ingest-worker analytics-sync' EXIT
+docker compose -f docker-compose.cluster.yml stop api ingest-worker generator reader csv-loader crawler analytics-sync
+trap 'docker compose -f docker-compose.cluster.yml start api ingest-worker reader analytics-sync' EXIT
 if [ "$only" != mongo ]; then run backup-postgres restore "$name"; fi
 if [ "$only" != postgres ]; then run backup-mongo restore "$name"; fi
 if [ "$rebuild" = 1 ] && [ "$only" != postgres ]; then run tools tools.rebuild; fi

@@ -43,6 +43,9 @@ from app.application.dto import (
     PurgeReportDTO,
     PurgeRequestDTO,
     RateSettingDTO,
+    RateStateDTO,
+    ReadRateSettingDTO,
+    ReadRateStateDTO,
     RecommendationDTO,
     ReconcileReportDTO,
     RebuildReportDTO,
@@ -163,12 +166,25 @@ class IngestDocumentUseCase(Protocol):
 
 @runtime_checkable
 class ConfigureRateUseCase(Protocol):
-    """Зміна й читання цільової сумарної швидкості генерації (п. 3.6.3)."""
+    """Зміна й читання цільової сумарної швидкості генерації (п. 3.6.3) разом зі
+    станом регулятора: скільки система справді записує й чи досяжна ціль (п. 4.8)."""
 
-    async def handle(self, setting: RateSettingDTO) -> RateSettingDTO:
+    async def handle(self, setting: RateSettingDTO) -> RateStateDTO:
         ...
 
-    async def current(self, source_name: str = "generator") -> RateSettingDTO:
+    async def current(self, source_name: str = "generator") -> RateStateDTO:
+        ...
+
+
+@runtime_checkable
+class ConfigureReadRateUseCase(Protocol):
+    """Зміна й читання цільової швидкості фонового читання з бази (повзунок
+    читання в шедоу-режимі, методичні вказівки, п. 3)."""
+
+    async def handle(self, setting: ReadRateSettingDTO) -> ReadRateStateDTO:
+        ...
+
+    async def current(self) -> ReadRateStateDTO:
         ...
 
 
@@ -448,6 +464,7 @@ __all__ = [
     "SyncAnalyticsUseCase",
     "ConfigureLogLevelUseCase",
     "ConfigureRateUseCase",
+    "ConfigureReadRateUseCase",
     "ConfigureShardLayoutUseCase",
     "DeleteDataUseCase",
     "DownloadAdventureUseCase",

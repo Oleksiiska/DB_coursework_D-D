@@ -1190,3 +1190,52 @@ class DatabaseNode:
     sync_state: str | None = None
     timeline: int | None = None
     message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryState:
+    """Пам'ять, від якої залежить запис (п. 4.8, ризик R18).
+
+    `redis_*` — сховище в пам'яті, де чекають черга, відкладені частини,
+    кеш і журнал; `host_*` — машина, на якій працюють контейнери (для Docker
+    Desktop — його віртуальна машина: усі сховища ділять її пам'ять);
+    `process_*` — власна межа контейнера процесу (cgroup, `mem_limit`).
+    None — значення невідоме (межу не задано чи зріз не вдався).
+    """
+
+    redis_used: int | None = None
+    redis_max: int | None = None
+    host_total: int | None = None
+    host_available: int | None = None
+    process_rss: int | None = None
+    process_limit: int | None = None
+
+    @property
+    def redis_share(self) -> float | None:
+        """Частка межі maxmemory, яку займає Redis."""
+        if self.redis_used is None or not self.redis_max:
+            return None
+        return self.redis_used / self.redis_max
+
+    @property
+    def host_free_share(self) -> float | None:
+        """Частка пам'яті машини, яку ще можна віддати процесам (MemAvailable)."""
+        if self.host_available is None or not self.host_total:
+            return None
+        return self.host_available / self.host_total
+
+    @property
+    def process_share(self) -> float | None:
+        """Частка власної межі пам'яті контейнера, яку займає процес."""
+        if self.process_rss is None or not self.process_limit:
+            return None
+        return self.process_rss / self.process_limit
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "redis_used": self.redis_used, "redis_max": self.redis_max, "redis_share": self.redis_share,
+            "host_total": self.host_total, "host_available": self.host_available,
+            "host_free_share": self.host_free_share,
+            "process_rss": self.process_rss, "process_limit": self.process_limit,
+            "process_share": self.process_share,
+        }

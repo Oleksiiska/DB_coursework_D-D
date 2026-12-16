@@ -62,6 +62,20 @@ class StorageUnavailable(ConnectionError):
         super().__init__(message)
 
 
+class ResourceExhausted(DomainError):
+    """Ресурс машини на межі: пам'яті Redis чи машини не вистачає (ризик R18).
+
+    Не збій коду, а стан середовища, на який система відповідає зменшенням
+    навантаження: джерела стають на паузу, а дія, що додала б навантаження
+    (підвищення швидкості запису чи читання), відхиляється відповіддю 503
+    з `Retry-After`, поки тиск не спаде.
+    """
+
+    def __init__(self, message: str, retry_after_seconds: int = 10) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(message)
+
+
 class PartialWrite(StorageUnavailable):
     """Пакет записано частково: розділи `partitions` недоступні.
 

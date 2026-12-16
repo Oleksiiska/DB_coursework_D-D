@@ -277,6 +277,8 @@ class FakeMetricsSink:
         self.entries: list[SearchLogEntry] = []
         self.counters: dict[str, int] = {}
         self.latencies: list[tuple[str, int]] = []
+        #: Середні швидкості лічильників, які віддають rates() і snapshot()
+        self.rate_values: dict[str, float] = {}
 
     async def record_query(self, entry: SearchLogEntry) -> None:
         self.entries.append(entry)
@@ -292,10 +294,13 @@ class FakeMetricsSink:
     async def observe_latency(self, operation: str, milliseconds: int) -> None:
         self.latencies.append((operation, milliseconds))
 
+    async def rates(self) -> dict[str, float]:
+        return dict(self.rate_values)
+
     async def snapshot(self) -> dict:
         return {
             "counters": dict(self.counters),
-            "rates": {},
+            "rates": dict(self.rate_values),
             "recent_queries": [
                 {"raw_query": e.raw_query, "kind": e.kind.value, "status": e.status.value,
                  "results_count": e.results_count, "latency_ms": e.latency_ms, "cache_hit": e.cache_hit,

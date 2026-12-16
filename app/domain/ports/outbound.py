@@ -32,6 +32,7 @@ from app.domain.values import (
     DatabaseNode,
     DocumentKind,
     LogRecord,
+    MemoryState,
     MergedAggregate,
     MigrationCheckpoint,
     MigrationDataset,
@@ -365,6 +366,11 @@ class MetricsSink(Protocol):
         """Зріз для панелі моніторингу."""
         ...
 
+    async def rates(self) -> dict[str, float]:
+        """Лише середні швидкості лічильників за останні 5 с — для регулятора
+        швидкості джерела, якому решта зрізу не потрібна."""
+        ...
+
 
 @runtime_checkable
 class DataQualityLog(Protocol):
@@ -520,6 +526,16 @@ class LogJournal(Protocol):
 
     async def processes(self) -> list[dict]:
         """Процеси, що пишуть у журнал: назва, хост, коли подавали сигнал, рівні, які застосовано."""
+        ...
+
+
+@runtime_checkable
+class ResourceMonitor(Protocol):
+    """Зріз пам'яті, від якої залежить запис (п. 4.8, ризик R18): Redis, машина
+    з контейнерами й власна межа контейнера процесу. За ним джерела стають на
+    паузу, а дії, що додали б навантаження, відхиляються, — замість аварії."""
+
+    async def memory(self) -> MemoryState:
         ...
 
 

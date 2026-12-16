@@ -22,6 +22,7 @@ from app.application.dto import (
     PrincipalDTO,
     PurgeRequestDTO,
     RateSettingDTO,
+    ReadRateSettingDTO,
     ReviewRequestDTO,
     SearchQueryDTO,
     SessionDTO,
@@ -35,6 +36,7 @@ from app.application.ports import (
     MigrateDataUseCase,
     ConfigureLogLevelUseCase,
     ConfigureRateUseCase,
+    ConfigureReadRateUseCase,
     ConfigureShardLayoutUseCase,
     DeleteDataUseCase,
     DownloadAdventureUseCase,
@@ -168,18 +170,36 @@ class AnalyticsController:
 
 
 class AdminController:
-    """`GET/POST /api/rate` — керування швидкістю зі слайдера інтерфейсу."""
+    """`GET/POST /api/rate` і `GET/POST /api/read-rate` — керування швидкістю
+    запису (генератор і його регулятор) і фонового читання зі слайдерів інтерфейсу."""
 
-    def __init__(self, configure_rate: ConfigureRateUseCase) -> None:
+    def __init__(self, configure_rate: ConfigureRateUseCase,
+                 configure_read_rate: ConfigureReadRateUseCase | None = None) -> None:
         self._configure_rate = configure_rate
+        self._configure_read_rate = configure_read_rate
 
     async def set_rate(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Тип значення перевіряє фреймворк, діапазон 10–5000 — сценарій."""
-        setting = RateSettingDTO(documents_per_second=int(payload["documents_per_second"]))
+        adaptive = payload.get("adaptive")
+        setting = RateSettingDTO(documents_per_second=int(payload["documents_per_second"]),
+                                 adaptive=None if adaptive is None else bool(adaptive))
         return dto_to_dict(await self._configure_rate.handle(setting))
 
     async def get_rate(self) -> dict[str, Any]:
         return dto_to_dict(await self._configure_rate.current())
+
+    async def set_read_rate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Діапазон 0–2000 запитів за секунду перевіряє сценарій."""
+        setting = ReadRateSettingDTO(reads_per_second=int(payload["reads_per_second"]))
+        return dto_to_dict(await self._read_rate().handle(setting))
+
+    async def get_read_rate(self) -> dict[str, Any]:
+        return dto_to_dict(await self._read_rate().current())
+
+    def _read_rate(self) -> ConfigureReadRateUseCase:
+        if self._configure_read_rate is None:
+            raise ConnectionError("фонове читання не налаштоване в цьому процесі")
+        return self._configure_read_rate
 
 
 class LogController:
@@ -404,6 +424,7 @@ class ErrorTranslator:
         "TooManyAttempts": 429,
         "DomainError": 500,
         "StorageUnavailable": 503,
+        "ResourceExhausted": 503,
         "ConnectionError": 503,
     }
 
@@ -436,7 +457,8 @@ class ErrorTranslator:
         if retry_after:
             body["retry_after"] = int(retry_after)
         if status == 503:
-            log.warning("сховище недоступне: %s", error)
+            log.warning("%s: %s", "ресурс на межі" if type(error).__name__ == "ResourceExhausted"
+                        else "сховище недоступне", error)
         elif status >= 500:
             log.error("необроблений виняток у сценарії: %s: %s", type(error).__name__, error, exc_info=error)
         return status, body

@@ -9,7 +9,7 @@ from app.application.commands.activity import (
     SyncActivityHandler,
 )
 from app.application.commands.configure_log_level import ConfigureLogLevelHandler
-from app.application.commands.configure_rate import ConfigureRateHandler
+from app.application.commands.configure_rate import ConfigureRateHandler, ConfigureReadRateHandler
 from app.application.commands.configure_shards import ConfigureShardLayoutHandler
 from app.application.commands.ingest_document import IngestDocumentHandler
 from app.application.commands.migrations import MigrateDataHandler, MigrateSchemaHandler, first_accounts_migration
@@ -22,6 +22,7 @@ from app.application.commands.users import LoginHandler, LogoutHandler, Register
 __all__ = [
     "ConfigureLogLevelHandler",
     "ConfigureRateHandler",
+    "ConfigureReadRateHandler",
     "ConfigureShardLayoutHandler",
     "DeleteDataHandler",
     "DownloadAdventureHandler",

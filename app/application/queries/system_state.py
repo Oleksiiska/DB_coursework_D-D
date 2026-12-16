@@ -10,8 +10,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.application.dto import DatabaseNodeDTO, ReplicaMemberDTO, ReplicaSetDTO, SystemEventDTO, SystemStateDTO
-from app.domain.ports import CacheStore, ClusterInspector, DeferredQueue, EventPublisher, LogJournal
-from app.domain.services import ShardKeyService
+from app.domain.ports import CacheStore, ClusterInspector, DeferredQueue, EventPublisher, LogJournal, ResourceMonitor
+from app.domain.services import MemoryPolicy, ShardKeyService
+from app.domain.services.memory_policy import format_bytes
 
 log = logging.getLogger("system")
 
@@ -39,9 +40,15 @@ class GetSystemStateHandler:
     #: Стовпцеве сховище вважається таким, що відстає, якщо потік змін відстав на стільки секунд
     ANALYTICS_LAG_WARNING = 60.0
 
+    #: Рішення регулятора швидкості генератора (п. 4.8)
+    GOVERNOR_KEY = "config:generator_governor"
+    #: Процес, що займає таку частку межі пам'яті контейнера, — під загрозою вбивства (OOM)
+    PROCESS_MEMORY_WARNING = 0.9
+
     def __init__(self, inspector: ClusterInspector, cache: CacheStore, journal: LogJournal | None,
                  publisher: EventPublisher | None, deferred: DeferredQueue | None, shard_keys: ShardKeyService,
-                 settings: dict[str, Any]) -> None:
+                 settings: dict[str, Any], monitor: ResourceMonitor | None = None,
+                 policy: MemoryPolicy | None = None) -> None:
         self._inspector = inspector
         self._cache = cache
         self._journal = journal
@@ -49,6 +56,8 @@ class GetSystemStateHandler:
         self._deferred = deferred
         self._shard_keys = shard_keys
         self._settings = dict(settings)
+        self._monitor = monitor
+        self._policy = policy or MemoryPolicy()
         self._last: SystemStateDTO | None = None
         self._last_at = 0.0
         self._lock = asyncio.Lock()
@@ -66,7 +75,7 @@ class GetSystemStateHandler:
 
     async def _probe(self) -> SystemStateDTO:
         state = SystemStateDTO(taken_at=_now(), settings=dict(self._settings))
-        routers, sets, relational, services, processes, queue, analytics = await asyncio.gather(
+        routers, sets, relational, services, processes, queue, analytics, load = await asyncio.gather(
             self._safe(self._inspector.routers(), []),
             self._safe(self._inspector.replica_sets(), []),
             self._safe(self._inspector.relational(), []),
@@ -74,6 +83,7 @@ class GetSystemStateHandler:
             self._safe(self._journal.processes(), []) if self._journal is not None else self._value([]),
             self._safe(self._queue(), {}),
             self._safe(self._analytics(), {}),
+            self._safe(self._load(), {}),
         )
         state.routers = routers
         zones = {f"shard{zone.index + 1}": zone for zone in self._shard_keys.zones()}
@@ -89,9 +99,10 @@ class GetSystemStateHandler:
         state.relational = [DatabaseNodeDTO.from_value(node) for node in relational]
         state.services = services
         state.processes = processes
-        state.queue = queue
+        state.queue = {**queue, **load}
         state.analytics = analytics
         state.problems = self._problems(state)
+        state.notices = self._notices(state)
         state.status = self._status(state)
         return state
 
@@ -114,6 +125,19 @@ class GetSystemStateHandler:
         if self._deferred is not None:
             parts, documents = await self._deferred.deferred_depth("documents")
             result["deferred_parts"], result["deferred_documents"] = parts, documents
+        return result
+
+    async def _load(self) -> dict[str, Any]:
+        """Навантаження й пам'ять (п. 4.8, ризик R18): рішення регулятора
+        генератора й причина паузи джерел через тиск на пам'ять."""
+        result: dict[str, Any] = {}
+        raw = await self._cache.get(self.GOVERNOR_KEY)
+        if raw:
+            result["governor"] = json.loads(raw)
+        if self._monitor is not None:
+            memory = await self._monitor.memory()
+            result["memory"] = memory.to_dict()
+            result["memory_pressure"] = self._policy.pressure(memory, own_process=False)
         return result
 
     async def _analytics(self) -> dict[str, Any]:
@@ -163,6 +187,40 @@ class GetSystemStateHandler:
         deferred = state.queue.get("deferred_documents") or 0
         if deferred:
             problems.append(f"відкладено документів недоступних зон: {deferred}")
+        problems.extend(self._load_problems(state))
+        return problems
+
+    @staticmethod
+    def _notices(state: SystemStateDTO) -> list[str]:
+        """Ціль запису недосяжна: скільки система справді записує і до чого
+        пригальмовано генератор (п. 4.8) — повідомлення, а не відмова."""
+        governor = state.queue.get("governor") or {}
+        if not governor.get("throttled"):
+            return []
+        capacity = governor.get("capacity")
+        limit = f"записує ≈ {capacity:.0f} док/с" if capacity is not None else "ще міряє межу запису"
+        return [f"ціль запису {governor.get('target', 0):.0f} док/с недосяжна: система {limit}, генератор "
+                f"пригальмовано до {governor.get('effective', 0):.0f} док/с ({governor.get('mode')}: "
+                f"{governor.get('reason')})"]
+
+    def _load_problems(self, state: SystemStateDTO) -> list[str]:
+        """Тиск на пам'ять, недосяжна ціль запису й процеси біля межі пам'яті:
+        причина, через яку система пригальмовує, а не падає (п. 4.8, R18)."""
+        problems: list[str] = []
+        pressure = state.queue.get("memory_pressure")
+        if pressure:
+            problems.append(f"тиск на пам'ять: {pressure} — джерела на паузі, підвищення швидкостей відхиляється")
+        for process in state.processes:
+            share = process.get("memory_share")
+            if share is None:
+                continue
+            memory = f"{format_bytes(process.get('rss'))} з {format_bytes(process.get('memory_limit'))}"
+            if process.get("alive") and share >= self.PROCESS_MEMORY_WARNING:
+                problems.append(f"процес {process['process']} займає {share * 100:.0f} % межі пам'яті ({memory}) — "
+                                "наближається до вбивства ядром (OOM)")
+            elif not process.get("alive") and not process.get("stopped") and share >= self.PROCESS_MEMORY_WARNING:
+                problems.append(f"процес {process['process']} змовк, коли займав {share * 100:.0f} % межі пам'яті "
+                                f"({memory}): найімовірніше, його вбило ядро через нестачу пам'яті (OOM)")
         return problems
 
     @staticmethod

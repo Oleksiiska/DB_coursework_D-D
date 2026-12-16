@@ -165,8 +165,12 @@ def main() -> None:
 
     settings = Settings.from_env()
     # Журнали налаштовує композиційний корінь (config/logging.yaml), тож
-    # власна конфігурація журналів Uvicorn вимкнена
-    uvicorn.run(create_app(settings), host=settings.api_host, port=settings.api_port, log_config=None)
+    # власна конфігурація журналів Uvicorn вимкнена. limit_concurrency —
+    # скидання навантаження: понад API_MAX_CONCURRENCY одночасних з'єднань і
+    # запитів сервер одразу відповідає 503, а не тримає їх у черзі пам'яті,
+    # доки затримка не виросте до десятків секунд (S2 на 400 користувачах)
+    uvicorn.run(create_app(settings), host=settings.api_host, port=settings.api_port, log_config=None,
+                limit_concurrency=settings.api_max_concurrency or None)
 
 
 if __name__ == "__main__":

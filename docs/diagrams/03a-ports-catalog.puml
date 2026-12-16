@@ -36,10 +36,12 @@ interface IndexEraser <<вихідний порт>> #D2EADF
 interface IndexPresence <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
+interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface StorageHealth <<вихідний порт>> #D2EADF
 class QueueAdapter <<адаптер>> #E1E1E1
 class FileDataQualityLog <<адаптер>> #E1E1E1
+class MemoryProbeAdapter <<адаптер>> #E1E1E1
 class GraphAdapter <<адаптер>> #E1E1E1
 class MongoAdventureRepository <<адаптер>> #E1E1E1
 class MongoCharacterRepository <<адаптер>> #E1E1E1
@@ -60,6 +62,7 @@ DocumentSource <|.. GeneratorSource
 GraphEraser <|.. GraphAdapter
 GraphPresence <|.. GraphAdapter
 GraphRepository <|.. GraphAdapter
+ResourceMonitor <|.. MemoryProbeAdapter
 AdventureRepository <|.. MongoAdventureRepository
 CharacterRepository <|.. MongoCharacterRepository
 CrudRepository <|.. MongoCrudRepository
@@ -92,6 +95,7 @@ MongoAdventureRepository -[hidden]-> IndexEraser
 MongoAdventureRepository -[hidden]-> IndexPresence
 MongoAdventureRepository -[hidden]-> MetricsSink
 MongoAdventureRepository -[hidden]-> MonsterRepository
+MongoAdventureRepository -[hidden]-> ResourceMonitor
 MongoAdventureRepository -[hidden]-> SearchIndex
 MongoAdventureRepository -[hidden]-> StorageHealth
 legend right

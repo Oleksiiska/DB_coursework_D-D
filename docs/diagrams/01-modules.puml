@@ -26,6 +26,7 @@ package "процеси" #FFF8E7 {
   component "ingest_worker" as m_processes_ingest_worker
   component "launcher" as m_processes_launcher
   component "migrate_worker" as m_processes_migrate_worker
+  component "reader_worker" as m_processes_reader_worker
   component "storage_check" as m_processes_storage_check
 }
 package "presentation — подання" #F8F4EC {
@@ -93,11 +94,14 @@ m_infrastructure_messaging <-- m_infrastructure_config
 m_infrastructure_observability <-- m_infrastructure_config
 m_infrastructure_persistence <-- m_infrastructure_config
 m_infrastructure_sources <-- m_infrastructure_config
+m_domain_errors <-- m_infrastructure_messaging
 m_domain_values <-- m_infrastructure_messaging
+m_infrastructure_observability <-- m_infrastructure_messaging
 m_domain_values <-- m_infrastructure_observability
 m_domain_entities <-- m_infrastructure_persistence
 m_domain_errors <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_persistence
+m_infrastructure_observability <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_sources
 m_presentation_rest --> m_application_dto
 m_presentation_rest --> m_application_ports
@@ -111,9 +115,13 @@ m_processes_api --> m_domain_values
 m_processes_api --> m_infrastructure_config
 m_processes_api --> m_presentation_rest
 m_processes_crawler_worker --> m_domain_ports
+m_processes_crawler_worker --> m_domain_services
 m_processes_csv_loader --> m_domain_ports
+m_processes_csv_loader --> m_domain_services
 m_processes_csv_loader --> m_domain_values
+m_processes_generator_worker --> m_domain_errors
 m_processes_generator_worker --> m_domain_ports
+m_processes_generator_worker --> m_domain_services
 m_processes_ingest_worker --> m_application_ports
 m_processes_ingest_worker --> m_domain_ports
 m_processes_launcher --> m_domain_values
@@ -124,10 +132,16 @@ m_processes_launcher --> m_processes_csv_loader
 m_processes_launcher --> m_processes_generator_worker
 m_processes_launcher --> m_processes_ingest_worker
 m_processes_launcher --> m_processes_migrate_worker
+m_processes_launcher --> m_processes_reader_worker
 m_processes_launcher --> m_processes_storage_check
 m_processes_migrate_worker --> m_application_commands
 m_processes_migrate_worker --> m_application_ports
 m_processes_migrate_worker --> m_domain_ports
+m_processes_reader_worker --> m_application_dto
+m_processes_reader_worker --> m_application_ports
+m_processes_reader_worker --> m_domain_errors
+m_processes_reader_worker --> m_domain_ports
+m_processes_reader_worker --> m_domain_services
 m_processes_storage_check --> m_domain_entities
 m_processes_storage_check --> m_domain_ports
 m_processes_storage_check --> m_domain_services

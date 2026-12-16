@@ -47,6 +47,7 @@ interface MonsterRepository <<вихідний порт>> #D2EADF
 interface PasswordHasher <<вихідний порт>> #D2EADF
 interface PopularityIndex <<вихідний порт>> #D2EADF
 interface ReplicationControl <<вихідний порт>> #D2EADF
+interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SchemaMigrator <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
@@ -58,6 +59,7 @@ class RedisSessionStore <<адаптер>> #E1E1E1
 class ScryptPasswordHasher <<адаптер>> #E1E1E1
 class QueueAdapter <<адаптер>> #E1E1E1
 class FileDataQualityLog <<адаптер>> #E1E1E1
+class MemoryProbeAdapter <<адаптер>> #E1E1E1
 class RedisLogJournal <<адаптер>> #E1E1E1
 class ClickHouseAnalyticsStore <<адаптер>> #E1E1E1
 class ClickHouseSchemaMigrator <<адаптер>> #E1E1E1
@@ -104,6 +106,7 @@ DocumentSource <|.. GeneratorSource
 GraphEraser <|.. GraphAdapter
 GraphPresence <|.. GraphAdapter
 GraphRepository <|.. GraphAdapter
+ResourceMonitor <|.. MemoryProbeAdapter
 MigrationTarget <|.. MongoAccountsTarget
 ActivityRepository <|.. MongoActivityRepository
 AdventureRepository <|.. MongoAdventureRepository

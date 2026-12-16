@@ -221,7 +221,13 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
         )
 
     async def _record(self, query: SearchQueryDTO, result: SearchResultDTO[TCard], shared: bool = False) -> None:
-        """Запис у журнал запитів — живить панель моніторингу."""
+        """Запис у журнал запитів — живить панель моніторингу. Фонове читання
+        (query.shadow) рахує власні лічильники процесу reader, тож тут лише рядок DEBUG."""
+        if query.shadow:
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug("фонове читання: %s «%s» — %s, %d мс, кеш: %s", self.KIND.plural, query.raw_text,
+                          _results(result.total), result.latency_ms, "так" if result.cache_hit else "ні")
+            return
         entry = SearchLogEntry.from_result(
             query_id=str(uuid.uuid4()),
             raw_query=query.raw_text,

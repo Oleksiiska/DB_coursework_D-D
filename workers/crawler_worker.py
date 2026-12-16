@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 
-from app.domain.ports import DocumentSource, EventPublisher, MetricsSink
+from app.domain.ports import DocumentSource, EventPublisher, MetricsSink, ResourceMonitor
+from app.domain.services import MemoryPolicy
 from workers import BackpressurePublisher
 
 log = logging.getLogger("crawler")
@@ -29,11 +30,14 @@ class CrawlerWorker:
         metrics: MetricsSink,
         queue_limit: int = 50,
         pause_seconds: float = 0.1,
+        monitor: ResourceMonitor | None = None,
+        policy: MemoryPolicy | None = None,
     ) -> None:
         self._source = source
         self._publisher = publisher
         self._metrics = metrics
-        self._outbox = BackpressurePublisher(publisher, metrics, queue_limit, pause_seconds, log)
+        self._outbox = BackpressurePublisher(publisher, metrics, queue_limit, pause_seconds, log, monitor=monitor,
+                                             policy=policy)
 
     async def run(self) -> None:
         async for batch in self._source.stream(self.BATCH_SIZE):

@@ -34,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 
 $files = @('-f', 'docker-compose.cluster.yml', '-f', 'docker-compose.tools.yml')
-$app = @('api', 'ingest-worker', 'generator', 'csv-loader', 'crawler', 'analytics-sync')
+$app = @('api', 'ingest-worker', 'generator', 'reader', 'csv-loader', 'crawler', 'analytics-sync')
 New-Item -ItemType Directory -Force -Path 'backups' | Out-Null
 
 function Invoke-Backup([string]$Service, [string[]]$Arguments) {
@@ -65,7 +65,7 @@ try {
     if ($Only -in @('all', 'mongo')) { Invoke-Backup 'backup-mongo' @('restore', $Name) }
 } finally {
     # генератор і краулер запускаються лише якщо були увімкнені — їх повертає scripts\start.ps1
-    & docker compose -f docker-compose.cluster.yml start api ingest-worker analytics-sync
+    & docker compose -f docker-compose.cluster.yml start api ingest-worker reader analytics-sync
 }
 if ($Rebuild -and $Only -in @('all', 'mongo')) {
     & docker compose @files run --rm --no-deps tools tools.rebuild

@@ -23,6 +23,7 @@ class SearchQueryDTO <<DTO>> #E2D8F3 {
   +page: Page
   +sort: SortOrder
   +brief: bool
+  +shadow: bool
   --
   +from_request(params): SearchQueryDTO
 }
@@ -75,6 +76,7 @@ interface MetricsSink <<вихідний порт>> #D2EADF {
   +inc_many(counters)
   +observe_latency(operation, milliseconds)
   +snapshot(): dict
+  +rates(): dict[str, float]
 }
 interface SearchIndex <<вихідний порт>> #D2EADF {
   +search(text, spec, page, sort, brief): SearchHits

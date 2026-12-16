@@ -21,6 +21,7 @@ class CsvLoader <<процес>> #FCE9B8
 class GeneratorWorker <<процес>> #FCE9B8
 class IngestWorker <<процес>> #FCE9B8
 class MigrateWorker <<процес>> #FCE9B8
+class ReaderWorker <<процес>> #FCE9B8
 class StorageCheck <<процес>> #FCE9B8
 class ActivityController <<контролер>> #F1E0C0
 class AdminController <<контролер>> #F1E0C0
@@ -32,6 +33,7 @@ class ShardController <<контролер>> #F1E0C0
 class SystemController <<контролер>> #F1E0C0
 class ConfigureLogLevelHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
+class ConfigureReadRateHandler <<обробник>> #E2D8F3
 class ConfigureShardLayoutHandler <<обробник>> #E2D8F3
 class DeleteDataHandler <<обробник>> #E2D8F3
 class DownloadAdventureHandler <<обробник>> #E2D8F3
@@ -51,6 +53,7 @@ class SyncActivityHandler <<обробник>> #E2D8F3
 class SyncAnalyticsHandler <<обробник>> #E2D8F3
 interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
+interface ConfigureReadRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureShardLayoutUseCase <<вхідний порт>> #E2D8F3
 interface DeleteDataUseCase <<вхідний порт>> #E2D8F3
 interface DownloadAdventureUseCase <<вхідний порт>> #E2D8F3
@@ -94,6 +97,7 @@ interface MigrationTarget <<вихідний порт>> #D2EADF
 interface PasswordHasher <<вихідний порт>> #D2EADF
 interface PopularityIndex <<вихідний порт>> #D2EADF
 interface ReplicationControl <<вихідний порт>> #D2EADF
+interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SchemaMigrator <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
@@ -103,11 +107,15 @@ interface StorageInspector <<вихідний порт>> #D2EADF
 interface UserRepository <<вихідний порт>> #D2EADF
 class DocumentValidator <<служба>> #D2EADF
 class EnvironmentClassifier <<служба>> #D2EADF
+class MemoryPolicy <<служба>> #D2EADF
 class NicheAggregator <<служба>> #D2EADF
+class RateGovernor <<служба>> #D2EADF
+class ShadowReadPlanner <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
 ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
 ConfigureRateUseCase <|.. ConfigureRateHandler
+ConfigureReadRateUseCase <|.. ConfigureReadRateHandler
 ConfigureShardLayoutUseCase <|.. ConfigureShardLayoutHandler
 DeleteDataUseCase <|.. DeleteDataHandler
 DownloadAdventureUseCase <|.. DownloadAdventureHandler
@@ -129,6 +137,7 @@ ActivityController --> DownloadAdventureUseCase
 ActivityController --> LikeAdventureUseCase
 ActivityController --> ReviewAdventureUseCase
 AdminController --> ConfigureRateUseCase
+AdminController --> "0..1" ConfigureReadRateUseCase
 AdminDataController --> DeleteDataUseCase
 AnalyticsSyncWorker --> SyncAnalyticsUseCase
 AuthController --> LoginUseCase
@@ -136,13 +145,22 @@ AuthController --> LogoutUseCase
 AuthController --> RegisterUserUseCase
 ConfigureLogLevelHandler --> LogJournal
 ConfigureRateHandler --> CacheStore
+ConfigureRateHandler --> "0..1" MemoryPolicy
+ConfigureRateHandler --> "0..1" ResourceMonitor
+ConfigureReadRateHandler --> CacheStore
+ConfigureReadRateHandler --> "0..1" MemoryPolicy
+ConfigureReadRateHandler --> "0..1" ResourceMonitor
 ConfigureShardLayoutHandler --> ShardLayoutControl
 CrawlerWorker --> DocumentSource
 CrawlerWorker --> EventPublisher
+CrawlerWorker --> "0..1" MemoryPolicy
 CrawlerWorker --> MetricsSink
+CrawlerWorker --> "0..1" ResourceMonitor
 CsvLoader --> "*" DocumentSource : реєстр
 CsvLoader --> EventPublisher
+CsvLoader --> "0..1" MemoryPolicy
 CsvLoader --> MetricsSink
+CsvLoader --> "0..1" ResourceMonitor
 DeleteDataHandler --> PurgeDocumentsUseCase
 DownloadAdventureHandler --> ActivityBuffer
 DownloadAdventureHandler --> ActivityRepository
@@ -151,7 +169,10 @@ DownloadAdventureHandler --> MetricsSink
 GeneratorWorker --> CacheStore
 GeneratorWorker --> DocumentSource
 GeneratorWorker --> EventPublisher
+GeneratorWorker --> "0..1" MemoryPolicy
 GeneratorWorker --> MetricsSink
+GeneratorWorker --> "0..1" RateGovernor
+GeneratorWorker --> "0..1" ResourceMonitor
 IngestDocumentHandler --> "0..1" ActivityBuffer
 IngestDocumentHandler --> "*" CrudRepository : реєстр
 IngestDocumentHandler --> DataQualityLog
@@ -201,6 +222,11 @@ PurgeDocumentsHandler --> GraphEraser
 PurgeDocumentsHandler --> "*" IndexEraser : реєстр
 PurgeDocumentsHandler --> "0..1" LikeRepository
 PurgeDocumentsHandler --> ShardKeyService
+ReaderWorker --> CacheStore
+ReaderWorker --> "0..1" MemoryPolicy
+ReaderWorker --> MetricsSink
+ReaderWorker --> "0..1" ResourceMonitor
+ReaderWorker --> "0..1" ShadowReadPlanner
 RebuildProjectionsHandler --> "*" CrudRepository : реєстр
 RebuildProjectionsHandler --> "*" DocumentEraser : реєстр
 RebuildProjectionsHandler --> GraphRepository

@@ -14,7 +14,10 @@
 Файл журналу процесу від цього не залежить і містить усі записи.
 
 Той самий потік раз на 2 с позначає процес живим у хеші `logs:processes`
-(час старту й останнього сигналу), а штатна зупинка — позначкою `stopped`.
+(час старту й останнього сигналу, пам'ять процесу й межа його контейнера), а
+штатна зупинка — позначкою `stopped`. Процес, що змовк, коли займав майже
+всю межу пам'яті, найімовірніше вбило ядро (OOM) — сторінка «Система» так і
+пише: причину падіння видно, хоча сам процес записати її не встиг.
 Тож сторінка «Система» відрізняє процес, що впав чи завис (сигнал зник без
 позначки), від зупиненого чи заміненого: контейнер, перестворений
 `docker compose up`, дістає нове ім'я вузла, і старий екземпляр, якого
@@ -35,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 from app.domain.values import LogRecord
+from app.infrastructure.observability.resources import process_memory
 
 STREAM_KEY = "logs:stream"
 LEVELS_KEY = "logs:levels"
@@ -177,8 +181,9 @@ class RedisLogHandler(logging.Handler):
         client.hset(PROCESSES_KEY, self._process, json.dumps(self._signal(), ensure_ascii=False))
 
     def _signal(self, **extra: Any) -> dict[str, Any]:
+        rss, limit = process_memory()
         return {"host": self._host, "pid": os.getpid(), "started": self._started, "seen": time.time(),
-                "applied": dict(sorted(self._applied.items())), **extra}
+                "applied": dict(sorted(self._applied.items())), "rss": rss, "memory_limit": limit, **extra}
 
     def _mark_stopped(self) -> None:
         self._connection().hset(PROCESSES_KEY, self._process, json.dumps(self._signal(stopped=True), ensure_ascii=False))
@@ -261,9 +266,11 @@ class RedisLogJournal:
             if age > 24 * 3600 or replaced:
                 await self._client.hdel(PROCESSES_KEY, name)  # давно зупинено або замінено новим екземпляром
                 continue
+            rss, limit = info.get("rss"), info.get("memory_limit")
             result.append({"process": name, "role": role, "host": info.get("host"), "seconds_ago": round(age, 1),
                            "alive": alive, "stopped": bool(info.get("stopped")) and not alive,
-                           "applied": info.get("applied", {})})
+                           "applied": info.get("applied", {}), "rss": rss, "memory_limit": limit,
+                           "memory_share": round(rss / limit, 3) if rss and limit else None})
         return sorted(result, key=lambda p: (not p["alive"], p["process"]))
 
 

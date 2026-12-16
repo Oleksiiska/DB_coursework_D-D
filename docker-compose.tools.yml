@@ -43,6 +43,9 @@ x-tools-env: &tools-env
   CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dnd}
   MONGO_REPLICAS: ${MONGO_REPLICAS:-1}
   MONGO_READ_PREFERENCE: ${MONGO_READ_PREFERENCE:-primaryPreferred}
+  # ті самі пороги тиску на пам'ять, що й у джерел (сценарій drill memory, ризик R18)
+  MEMORY_REDIS_PAUSE_PERCENT: ${MEMORY_REDIS_PAUSE_PERCENT:-80}
+  MEMORY_HOST_MIN_FREE_PERCENT: ${MEMORY_HOST_MIN_FREE_PERCENT:-10}
 
 services:
   tools:

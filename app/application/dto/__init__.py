@@ -57,6 +57,10 @@ class SearchQueryDTO:
     #: Коротка видача — лише сторінка: без точної кількості збігів, кількостей
     #: за тегами й підсвічування (добірки головної сторінки)
     brief: bool = False
+    #: Фонове читання (процес reader, повзунок читання в «Кузні»): видача та сама,
+    #: але запит не потрапляє в стрічку останніх запитів користувачів і в журнал
+    #: рівня INFO — інакше сотні запитів за секунду витіснили б запити людей
+    shadow: bool = False
 
     @classmethod
     def from_request(cls, params: dict) -> "SearchQueryDTO":
@@ -189,10 +193,13 @@ class NicheQueryDTO:
 
 @dataclass(frozen=True, slots=True)
 class RateSettingDTO:
-    """Цільова сумарна швидкість генерації, керована слайдером інтерфейсу."""
+    """Цільова сумарна швидкість генерації, керована слайдером інтерфейсу;
+    `adaptive` — увімкнути (True) чи вимкнути (False) регулятор швидкості
+    генератора, None — не змінювати (п. 4.8)."""
 
     documents_per_second: int
     source_name: str = "generator"
+    adaptive: bool | None = None
 
     MIN_RATE: ClassVar[int] = 10
     MAX_RATE: ClassVar[int] = 5000
@@ -202,6 +209,49 @@ class RateSettingDTO:
             raise ValidationError(
                 "rate", [f"швидкість має бути від {self.MIN_RATE} до {self.MAX_RATE} документів за секунду"]
             )
+
+
+@dataclass(slots=True)
+class RateStateDTO:
+    """Керування швидкістю запису після зміни: ціль оператора, чи діє регулятор,
+    ефективна швидкість генератора й виміряна межа запису (з останнього кроку
+    регулятора), режим регулятора й попередження, якщо ціль недосяжна (п. 4.8)."""
+
+    documents_per_second: int
+    source_name: str = "generator"
+    adaptive: bool = True
+    effective_rate: float | None = None
+    capacity: float | None = None
+    mode: str | None = None
+    warning: str | None = None
+
+
+@dataclass(slots=True)
+class ReadRateSettingDTO:
+    """Цільова сумарна швидкість фонового читання з бази (методичні вказівки,
+    п. 3: повзунок читання у шедоу-режимі); 0 — фонове читання зупинено."""
+
+    reads_per_second: int
+
+    MIN_RATE: ClassVar[int] = 0
+    MAX_RATE: ClassVar[int] = 2000
+
+    def validate(self) -> None:
+        if not self.MIN_RATE <= self.reads_per_second <= self.MAX_RATE:
+            raise ValidationError(
+                "read_rate", [f"швидкість читання має бути від {self.MIN_RATE} до {self.MAX_RATE} запитів за секунду"]
+            )
+
+
+@dataclass(slots=True)
+class ReadRateStateDTO:
+    """Керування фоновим читанням: ціль, межа повзунка, межа частки повторів
+    (20 %) і попередження, якщо ціль зараз недосяжна."""
+
+    reads_per_second: int
+    max_rate: int = 2000
+    repeat_share_limit: float = 0.2
+    warning: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -729,6 +779,19 @@ class LiveStatsDTO:
     deferred_documents: int = 0
     #: Кількість документів на шардах — з останнього вдалого підрахунку
     shards_stale: bool = False
+    #: Регулятор швидкості генератора (п. 4.8): чи увімкнено, останнє рішення
+    #: (ефективна швидкість, режим, причина) і межа запису — скільки сховища
+    #: встигають записати; basis — звідки межа: регулятор чи насичена черга
+    adaptive: bool = True
+    governor: dict[str, Any] | None = None
+    write_capacity: float | None = None
+    write_capacity_basis: str | None = None
+    #: Пам'ять (ризик R18): зріз Redis і машини та причина паузи джерел, якщо тиск є
+    memory: dict[str, Any] | None = None
+    memory_pressure: str | None = None
+    #: Фонове читання (повзунок читання): ціль, екземпляри, читань за секунду,
+    #: у польоті, частка повторів і влучань у кеш, затримка, збої, пропущені
+    reader: dict[str, Any] = field(default_factory=dict)
 
     #: Поля пригод із неповним покриттям у каталозі (таблиця А.2), для яких
     #: панель показує заповненість окремо для зібраних і згенерованих
@@ -840,6 +903,9 @@ __all__ = [
     "PlayStatisticsQueryDTO",
     "QueryLogItemDTO",
     "RateSettingDTO",
+    "RateStateDTO",
+    "ReadRateSettingDTO",
+    "ReadRateStateDTO",
     "RecommendationDTO",
     "ReviewDTO",
     "SEARCH_FILTERS",
@@ -1493,6 +1559,9 @@ class SystemStateDTO:
     queue: dict[str, Any] = field(default_factory=dict)
     settings: dict[str, Any] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    #: Що система робить через навантаження, а не через відмову: ціль запису
+    #: недосяжна й генератор пригальмовано (п. 4.8) — стан від цього не degraded
+    notices: list[str] = field(default_factory=list)
     events: list[SystemEventDTO] = field(default_factory=list)
 
 

@@ -54,7 +54,9 @@ interface IndexPresence <<вихідний порт>> #D2EADF
 interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
+interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
+class MemoryPolicy <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 AuthenticateUseCase <|.. AuthenticateHandler
 GetAdventureActivityUseCase <|.. GetAdventureActivityHandler
@@ -74,13 +76,17 @@ GetLiveStatsHandler --> AdventureRepository
 GetLiveStatsHandler --> CacheStore
 GetLiveStatsHandler --> "0..1" DeferredQueue
 GetLiveStatsHandler --> EventPublisher
+GetLiveStatsHandler --> "0..1" MemoryPolicy
 GetLiveStatsHandler --> MetricsSink
+GetLiveStatsHandler --> "0..1" ResourceMonitor
 GetLogLevelsHandler --> LogJournal
 GetSystemStateHandler --> CacheStore
 GetSystemStateHandler --> ClusterInspector
 GetSystemStateHandler --> "0..1" DeferredQueue
 GetSystemStateHandler --> "0..1" EventPublisher
 GetSystemStateHandler --> "0..1" LogJournal
+GetSystemStateHandler --> "0..1" MemoryPolicy
+GetSystemStateHandler --> "0..1" ResourceMonitor
 GetSystemStateHandler --> ShardKeyService
 LikeAdventureHandler --> ActivityBuffer
 LikeAdventureHandler --> ActivityRepository

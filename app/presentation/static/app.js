@@ -121,7 +121,7 @@ function renderRoleStrip() {
   const text = {
     guest: "<b>Ви переглядаєте як гість.</b> Пошук і картки доступні без входу; лайкати, писати відгуки й завантажувати пригоди можуть зареєстровані гравці.",
     user: `<b>Ви — гравець ${who}.</b> Лайки, відгуки й завантаження — на сторінці пригоди. Видаляти дані й керувати системою (швидкість, шарди, журнал) може лише адміністратор.`,
-    admin: `<b>Ви — адміністратор ${who}.</b> Видалити пригоду чи чужий відгук — на сторінці пригоди; видалення за умовами, швидкість генерації й шарди — в Кузні; репліки й міграції — у розділі «Система»; журнал — окреме вікно.`,
+    admin: `<b>Ви — адміністратор ${who}.</b> Видалити пригоду чи чужий відгук — на сторінці пригоди; видалення за умовами, швидкості генерації й фонового читання та шарди — в Кузні; репліки й міграції — у розділі «Система»; журнал — окреме вікно.`,
   }[role] || "";
   const actions = {
     guest: '<button class="rune small" type="button" data-open-auth="register">Створити акаунт</button><button class="ghost small" type="button" data-open-auth="login">Увійти</button>',
@@ -158,7 +158,7 @@ const RIGHTS = [
   { group: "play", perm: "download", label: "Завантажувати пригоди", where: "сторінка пригоди → «Завантажити»" },
   { group: "delete", perm: "moderate_reviews", label: "Видаляти чужі відгуки", where: "сторінка пригоди → «Видалити» біля відгуку" },
   { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних»" },
-  { group: "operate", perm: "configure", label: "Міняти швидкість генерації й кількість шардів, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість» і «Шарди: де лежать дані»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
+  { group: "operate", perm: "configure", label: "Міняти швидкість генерації (і регулятор «адаптивно»), швидкість фонового читання й кількість шардів, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість», «Фонове читання» і «Шарди: де лежать дані»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
   { group: "operate", perm: "view_journal", label: "Читати журнал подій і міняти його рівні", where: "Кузня → «Сервісне вікно: журнал подій»" },
 ];
 const ADMIN_COMMAND = "scripts\\users.ps1 create --login admin --role admin";
@@ -1496,8 +1496,22 @@ const RATE_MIN = 10;
 const RATE_MAX = 5000;
 const sliderToRate = (v) => Math.round(RATE_MIN * Math.pow(RATE_MAX / RATE_MIN, v / 1000));
 const rateToSlider = (r) => Math.round((1000 * Math.log(Math.max(RATE_MIN, r) / RATE_MIN)) / Math.log(RATE_MAX / RATE_MIN));
-const live = { last: null, at: 0, editing: false, dbSamples: [], series: { labels: [], target: [], generated: [], saved: [], db: [] }, chart: null, lava: null,
-  pipe: { labels: [], prepare: [], mongo: [], es: [], neo4j: [] }, pipeChart: null };
+const live = { last: null, at: 0, editing: false, dbSamples: [], series: { labels: [], target: [], effective: [], generated: [], saved: [], db: [] }, chart: null, lava: null,
+  pipe: { labels: [], prepare: [], mongo: [], es: [], neo4j: [] }, pipeChart: null,
+  reads: { labels: [], target: [], done: [], db: [] }, readChart: null, readEditing: false };
+// Фонове читання (повзунок читання в шедоу-режимі): 0 — зупинено, далі логарифмічна шкала до READ_MAX
+const READ_MAX = 2000;
+const sliderToRead = (v) => (v <= 0 ? 0 : Math.round(Math.pow(READ_MAX, v / 1000)));
+const readToSlider = (r) => (r <= 0 ? 0 : Math.max(1, Math.round((1000 * Math.log(Math.min(READ_MAX, r))) / Math.log(READ_MAX))));
+// Режими регулятора швидкості генератора (п. 4.8)
+const GOVERNOR_MODES = {
+  full: "ціль досяжна — сховища встигають",
+  probe: "черга коротка — швидкість піднімається",
+  hold: "черга на бажаному рівні — швидкість дорівнює межі запису",
+  drain: "черга задовга — швидкість нижча за межу, щоб її розвантажити",
+  memory: "тиск на пам'ять — швидкість зменшено вдвічі, джерела на паузі",
+  off: "регулятор вимкнено — чергу стримує лише зворотний тиск",
+};
 // Етапи пакета запису (п. 4.8): порядок і кольори сталі; палітру перевірено на
 // розрізнення за порушень кольорового зору й контраст із тлом панелі
 const PIPE_STAGES = [["mongo", "MongoDB", "#ef6a2e"], ["es", "Elasticsearch", "#6f9cf2"], ["neo4j", "Neo4j", "#5fb35a"], ["prepare", "підготовка", "#b37ee8"]];
@@ -1509,6 +1523,7 @@ VIEWS.forge = {
     <div class="forge-head"><div><h1 class="gilded">Кузня даних</h1>
       <p class="lead">Моніторинг збору й запису в реальному часі: потік стану оновлюється щосекунди.</p></div>
       <a class="ghost" href="#/journal">Сервісне вікно: журнал подій</a></div>
+    <div id="mem-banner"></div>
     <section class="slab">
       <h2>Цільова швидкість генерації</h2>
       <div class="forge-rate">
@@ -1525,6 +1540,8 @@ VIEWS.forge = {
           <span class="error" id="rate-error" role="alert"></span>
         </div>
         <p class="rate-note" id="rate-note">Екземплярів генератора: —. Нова швидкість діє з наступного пакета, не пізніше ніж за секунду.</p>
+        <label class="check"><input type="checkbox" id="rate-adaptive">регулятор: підлаштовувати швидкість генератора під межу запису</label>
+        <p class="rate-note" id="rate-governor">Межа запису ще не виміряна: її видно, коли в черзі є запас пакетів.</p>
         ${can("configure") ? "" : lockNote("Змінювати швидкість")}
       </div>
     </section>
@@ -1535,10 +1552,11 @@ VIEWS.forge = {
       <div class="tablet key"><div class="l">Збережено в БД</div><div class="v" id="k-saved">0</div><div class="s hot" id="k-saved-s">0 док/с</div></div>
       <div class="tablet"><div class="l">Відхилено</div><div class="v" id="k-rejected">0</div><div class="s">журнал браку</div></div>
       <div class="tablet"><div class="l">Черга пакетів</div><div class="v" id="k-queue">0 / 50</div><div class="s" id="k-queue-s">зворотний тиск не діє</div></div>
+      <div class="tablet key"><div class="l">Межа запису зараз</div><div class="v" id="k-capacity">—</div><div class="s" id="k-capacity-s">ще не виміряно</div></div>
     </div>
     <div class="cols">
       <section class="slab"><h2>Навантаження за 60 секунд</h2>
-        <div class="legend"><span><i style="border-color:#f2c35b;border-top-style:dashed"></i>цільова</span><span><i style="border-color:#9db8ff"></i>згенеровано</span>
+        <div class="legend"><span><i style="border-color:#f2c35b;border-top-style:dashed"></i>цільова</span><span><i style="border-color:#d6a8ff;border-top-style:dashed"></i>ефективна (регулятор)</span><span><i style="border-color:#9db8ff"></i>згенеровано</span>
           <span><i style="border-color:#ff6a1a"></i>збережено</span><span><i style="border-color:#9ccf7f;border-top-style:dotted"></i>приріст у MongoDB</span></div>
         <div class="chartbox"><canvas id="load-chart" aria-label="Графік навантаження, документів за секунду"></canvas></div></section>
       <section class="slab"><h2>MongoDB: пригоди на шардах</h2>
@@ -1547,6 +1565,7 @@ VIEWS.forge = {
         <div class="dbline">Усього в колекції: <b id="db-total">0</b><br>Приріст за даними БД: <b id="db-rate">0 док/с</b><br>
           Відхилення шардів від середнього: <b id="db-dev">—</b><br><span class="muted small">Підрахунок $collStats, кешується на 1 с.</span></div></section>
     </div>
+    ${readerPanelHTML()}
     ${shardsPanelHTML()}
     <section class="slab section"><h2>Пакет запису: де минає час</h2>
       <p class="muted small">Середнє на пакет за останні 5 с. Три сховища пишуться паралельно, тож запис пакета триває стільки, скільки найповільніше з них.</p>
@@ -1613,12 +1632,149 @@ VIEWS.forge = {
     if (can("configure")) loadShards();
     const panel = t.params.get("panel");
     if (panel) $(`${panel}-panel`)?.scrollIntoView({ block: "start", behavior: "smooth" });
-    api("/api/rate").then((r) => showRate(r.documents_per_second)).catch(() => {});
+    api("/api/rate").then((r) => { showRate(r.documents_per_second); showRateState(r); }).catch(() => {});
+    $("rate-adaptive").disabled = !can("configure");
+    $("rate-adaptive").addEventListener("change", () => applyRate(false, $("rate-adaptive").checked));
+    wireReaderPanel();
     initChart();
     initPipeChart();
+    initReadChart();
     if (live.last) renderForge(live.last);
   },
 };
+
+// ---------------------------------------------------------------- фонове читання (шедоу-режим)
+// Методичні вказівки, п. 3: повзунок швидкості читання з БД у фоновому процесі, скільки читань виконується
+// зараз, повторів не більше 20 %. Читає окремий процес reader через ті самі сценарії, що й інтерфейс
+function readerPanelHTML() {
+  return `<section class="slab section" id="reader-panel"><h2>Фонове читання з бази</h2>
+      <p class="muted small">Процес reader читає з бази з цією швидкістю у фоні: пошук пригод і монстрів, картки пригод за ключем.
+        Повторів — не більше 20 % за весь час (решта — нові запити, тож кеш не прикрашає швидкість); якщо сховища не встигають,
+        нові читання пропускаються, а не накопичуються. Під тиском на пам'ять читання стає на паузу.</p>
+      <div class="forge-rate">
+        <div><input type="range" id="read-slider" min="0" max="1000" step="1" aria-label="Цільова швидкість фонового читання, запитів за секунду">
+          <div class="ticks" id="read-ticks"></div></div>
+        <div class="rate-read"><b id="read-actual">—</b><span>читань за секунду</span></div>
+        <div class="rate-controls">
+          <input class="field" id="read-input" type="number" min="0" max="${READ_MAX}" step="1" aria-label="Цільова швидкість читання, запитів за секунду">
+          <span class="muted">запитів за секунду (0 — зупинити)</span>
+          <button class="rune" id="read-apply" type="button">Застосувати</button>
+          <span class="error" id="read-error" role="alert"></span>
+        </div>
+        ${can("configure") ? "" : lockNote("Змінювати швидкість читання")}
+      </div>
+      <div class="tablets">
+        <div class="tablet key"><div class="l">Читань за секунду</div><div class="v" id="r-rate">0</div><div class="s" id="r-rate-s">ціль 0</div></div>
+        <div class="tablet"><div class="l">Виконується зараз</div><div class="v" id="r-inflight">0</div><div class="s" id="r-inflight-s">запитів у польоті</div></div>
+        <div class="tablet"><div class="l">Повторів</div><div class="v" id="r-repeat">—</div><div class="s">межа 20 % за весь час</div></div>
+        <div class="tablet"><div class="l">З кешу</div><div class="v" id="r-cache">—</div><div class="s" id="r-db">до бази 0 за секунду</div></div>
+        <div class="tablet"><div class="l">Затримка</div><div class="v" id="r-p50">—</div><div class="s" id="r-p95">95-й процентиль —</div></div>
+        <div class="tablet"><div class="l">Збої й пропущені</div><div class="v" id="r-errors">0</div><div class="s" id="r-dropped">пропущено 0 за секунду</div></div>
+      </div>
+      <div class="legend"><span><i style="border-color:#f2c35b;border-top-style:dashed"></i>цільова</span><span><i style="border-color:#6fd3c1"></i>прочитано</span>
+        <span><i style="border-color:#9ccf7f;border-top-style:dotted"></i>до бази (промахи кешу)</span></div>
+      <div class="chartbox"><canvas id="read-chart" aria-label="Фонове читання за 60 секунд, запитів за секунду"></canvas></div>
+    </section>`;
+}
+
+function wireReaderPanel() {
+  $("read-ticks").innerHTML = [0, 10, 100, 1000, READ_MAX].map((r) => `<span style="left:${(readToSlider(r) / 10).toFixed(2)}%">${fmt(r)}</span>`).join("");
+  const slider = $("read-slider");
+  const input = $("read-input");
+  slider.addEventListener("input", () => { live.readEditing = true; input.value = sliderToRead(Number(slider.value)); });
+  input.addEventListener("input", () => {
+    live.readEditing = true;
+    const value = Number(input.value);
+    if (value >= 0 && value <= READ_MAX) slider.value = readToSlider(value);
+  });
+  slider.addEventListener("change", applyReadRate);
+  $("read-apply").addEventListener("click", applyReadRate);
+  input.addEventListener("keydown", (e) => e.key === "Enter" && applyReadRate());
+  [slider, input, $("read-apply")].forEach((control) => (control.disabled = !can("configure")));
+  api("/api/read-rate").then((r) => showReadRate(r.reads_per_second)).catch(() => {});
+}
+
+function showReadRate(rate) {
+  if (!$("read-input")) return;
+  $("read-input").value = rate;
+  $("read-slider").value = readToSlider(rate);
+}
+
+async function applyReadRate() {
+  const rate = Number($("read-input").value);
+  $("read-error").textContent = "";
+  try {
+    const result = await api("/api/read-rate", jsonBody({ reads_per_second: rate }));
+    showReadRate(result.reads_per_second);
+  } catch (error) {
+    $("read-error").textContent = `Швидкість читання не змінено: ${error.message}`;
+  }
+  live.readEditing = false;
+}
+
+function initReadChart() {
+  if (!window.Chart || !$("read-chart")) return;
+  live.readChart?.destroy();
+  const dataset = (label, color, dash, width = 2.2) => ({ label, data: [], borderColor: color, borderWidth: width, borderDash: dash, pointRadius: 0, tension: 0.3 });
+  live.readChart = new window.Chart($("read-chart"), {
+    type: "line",
+    data: { labels: live.reads.labels, datasets: [dataset("цільова", "#f2c35b", [7, 5], 1.8), dataset("прочитано", "#6fd3c1", undefined, 2.6),
+      dataset("до бази", "#9ccf7f", [2, 4])] },
+    options: {
+      locale: "uk-UA", animation: false, responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
+      scales: {
+        x: { ticks: { maxTicksLimit: 5, color: "#a8917c", font: { family: "Alegreya Sans" } }, grid: { display: false }, border: { color: "#3b281b" } },
+        y: { beginAtZero: true, ticks: { color: "#a8917c", font: { family: "Alegreya Sans" } }, grid: { color: "rgba(59,40,27,.6)" }, border: { color: "#3b281b" } },
+      },
+    },
+  });
+  syncReadChart();
+}
+
+function syncReadChart() {
+  if (!live.readChart) return;
+  const s = live.reads;
+  live.readChart.data.labels = s.labels;
+  [s.target, s.done, s.db].forEach((data, i) => (live.readChart.data.datasets[i].data = data));
+  live.readChart.update("none");
+}
+
+function renderReader(s) {
+  const rd = s.reader || {};
+  if (!live.readEditing && document.activeElement !== $("read-input")) showReadRate(rd.target || 0);
+  $("read-actual").textContent = fmt(rd.rate || 0);
+  $("r-rate").textContent = fmt(rd.rate || 0);
+  $("r-rate-s").textContent = `ціль ${fmt(rd.target || 0)}${rd.instances ? `, процесів ${fmt(rd.instances)}` : ", процес reader не працює"}${rd.paused ? " · ПАУЗА: тиск на пам'ять" : ""}`;
+  $("r-rate-s").className = rd.paused ? "s warn" : "s";
+  $("r-inflight").textContent = fmt1(rd.inflight || 0);
+  $("r-repeat").textContent = pct(rd.repeat_share);
+  $("r-cache").textContent = pct(rd.cache_share);
+  $("r-db").textContent = `до бази ${fmt(rd.db_rate || 0)} за секунду`;
+  $("r-p50").textContent = rd.p50_ms == null ? "—" : `${fmt(rd.p50_ms)} мс`;
+  $("r-p95").textContent = `95-й процентиль ${rd.p95_ms == null ? "—" : `${fmt(rd.p95_ms)} мс`}`;
+  $("r-errors").textContent = fmt1(rd.errors_rate || 0);
+  $("r-dropped").textContent = `пропущено ${fmt1(rd.dropped_rate || 0)} за секунду — сховища не встигають`;
+  $("r-dropped").className = rd.dropped_rate ? "s warn" : "s";
+  syncReadChart();
+}
+
+// Регулятор швидкості генератора й межа запису: скільки система справді записує
+function showRateState(r) {
+  if (!$("rate-adaptive")) return;
+  $("rate-adaptive").checked = !!r.adaptive;
+  if (r.warning) $("rate-error").textContent = `Увага: ${r.warning}`;
+}
+
+function governorText(s) {
+  const g = s.governor;
+  const capacity = s.write_capacity;
+  const limit = capacity == null ? "межа запису ще не виміряна (її видно, коли в черзі є запас пакетів)"
+    : `межа запису ≈ ${fmt(capacity)} док/с (${s.write_capacity_basis || "виміряно"})`;
+  if (!g) return `${limit}. Генератор не працює або ще не повідомив свій стан.`;
+  const mode = GOVERNOR_MODES[g.mode] || g.mode;
+  if (g.throttled) return `Ціль ${fmt(g.target)} док/с недосяжна: ${limit}; генератор пригальмовано до ${fmt(g.effective)} док/с — ${mode}.`;
+  return `Ефективна швидкість ${fmt(g.effective)} док/с — ${mode}; ${limit}.`;
+}
 
 function initPipeChart() {
   if (!window.Chart || !$("pipe-chart")) return;
@@ -1690,7 +1846,7 @@ function showRate(rate) {
   live.lava?.set();
 }
 
-async function applyRate(fromSlider) {
+async function applyRate(fromSlider, adaptive) {
   const rate = Number($("rate-input").value);
   $("rate-error").textContent = "";
   const slider = $("rate-slider");
@@ -1698,8 +1854,10 @@ async function applyRate(fromSlider) {
   const p = Number(slider.value) / 1000;
   FX.strike(fromSlider ? { x: box.left + 22 + (box.width - 44) * p, y: box.top + box.height / 2 } : $("rate-apply"));
   try {
-    const result = await api("/api/rate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ documents_per_second: rate }) });
+    const body = adaptive == null ? { documents_per_second: rate } : { documents_per_second: rate, adaptive };
+    const result = await api("/api/rate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     showRate(result.documents_per_second);
+    showRateState(result);
   } catch (error) {
     $("rate-error").textContent = `Швидкість не змінено: ${error.message}`;
   }
@@ -1712,8 +1870,8 @@ function initChart() {
   const dataset = (label, color, dash, width = 2.2) => ({ label, data: [], borderColor: color, borderWidth: width, borderDash: dash, pointRadius: 0, tension: 0.3 });
   live.chart = new window.Chart($("load-chart"), {
     type: "line",
-    data: { labels: live.series.labels, datasets: [dataset("цільова", "#f2c35b", [7, 5], 1.8), dataset("згенеровано", "#9db8ff"),
-      dataset("збережено", "#ff6a1a", undefined, 2.6), dataset("приріст у MongoDB", "#9ccf7f", [2, 4])] },
+    data: { labels: live.series.labels, datasets: [dataset("цільова", "#f2c35b", [7, 5], 1.8), dataset("ефективна", "#d6a8ff", [4, 3], 1.8),
+      dataset("згенеровано", "#9db8ff"), dataset("збережено", "#ff6a1a", undefined, 2.6), dataset("приріст у MongoDB", "#9ccf7f", [2, 4])] },
     options: {
       locale: "uk-UA", animation: false, responsive: true, maintainAspectRatio: false,
       plugins: { legend: { display: false } },
@@ -1729,7 +1887,7 @@ function syncChart() {
   if (!live.chart) return;
   const s = live.series;
   live.chart.data.labels = s.labels;
-  [s.target, s.generated, s.saved, s.db].forEach((data, i) => (live.chart.data.datasets[i].data = data));
+  [s.target, s.effective, s.generated, s.saved, s.db].forEach((data, i) => (live.chart.data.datasets[i].data = data));
   live.chart.update("none");
 }
 
@@ -1755,10 +1913,18 @@ function onStats(s) {
   const series = live.series;
   series.labels.push(new Date(s.generated_at).toLocaleTimeString("uk-UA"));
   series.target.push(s.target_rate);
+  series.effective.push(s.governor ? s.governor.effective : null);
   series.generated.push(r["generator.generated"] || 0);
   series.saved.push(r["ingest.saved.adventure"] || 0);
   series.db.push(s.dbRate);
   if (series.labels.length > 60) Object.values(series).forEach((list) => list.shift());
+  const rd = s.reader || {};
+  const reads = live.reads;
+  reads.labels.push(new Date(s.generated_at).toLocaleTimeString("uk-UA"));
+  reads.target.push(rd.target || 0);
+  reads.done.push(rd.rate || 0);
+  reads.db.push(rd.db_rate || 0);
+  if (reads.labels.length > 60) Object.values(reads).forEach((list) => list.shift());
   const p = s.pipeline || {};
   live.pipe.labels.push(new Date(s.generated_at).toLocaleTimeString("uk-UA"));
   PIPE_STAGES.forEach(([key]) => live.pipe[key].push(p.batches_per_second ? p[key] : null));
@@ -1799,8 +1965,23 @@ function renderForge(s) {
   $("k-rejected").textContent = fmt(sumBy(c, "ingest.rejected."));
   $("k-queue").textContent = `${fmt(s.queue_depth)} / ${fmt(s.queue_limit)}`;
   const pressure = (r["queue.backpressure"] || 0) > 0 || s.queue_depth >= s.queue_limit;
-  $("k-queue-s").textContent = pressure ? "зворотний тиск діє" : "зворотний тиск не діє";
+  const causes = ["memory", "deferred", "queue"].filter((cause) => (r[`queue.backpressure.${cause}`] || 0) > 0);
+  const causeText = { memory: "пам'ять", deferred: "відкладені частини", queue: "черга на межі" };
+  $("k-queue-s").textContent = pressure ? `зворотний тиск діє${causes.length ? `: ${causes.map((c) => causeText[c]).join(", ")}` : ""}` : "зворотний тиск не діє";
   $("k-queue-s").className = pressure ? "s warn" : "s";
+  $("k-capacity").textContent = s.write_capacity == null ? "—" : `≈ ${fmt(s.write_capacity)}`;
+  $("k-capacity-s").textContent = s.write_capacity == null ? "ще не виміряно: черга не насичена" : `док/с · ${s.write_capacity_basis || "виміряно"}`;
+  $("rate-governor").textContent = governorText(s);
+  $("rate-governor").className = s.governor && s.governor.throttled ? "rate-note warn" : "rate-note";
+  if (document.activeElement !== $("rate-adaptive")) $("rate-adaptive").checked = !!s.adaptive;
+  const m = s.memory || {};
+  const memoryLine = [m.redis_share != null ? `Redis ${pct(m.redis_share)} від межі ${bytes(m.redis_max)}` : null,
+    m.host_free_share != null ? `вільно на машині ${pct(m.host_free_share)} (${bytes(m.host_available)} з ${bytes(m.host_total)})` : null].filter(Boolean).join(" · ");
+  $("mem-banner").innerHTML = s.memory_pressure
+    ? `<div class="notice warn"><b>Тиск на пам'ять — запис призупинено, а не впав.</b> ${esc(s.memory_pressure)}. Джерела й фонове читання стоять на паузі,
+        підвищення швидкостей відхиляється (503), доки пам'яті знову не стане досить. <span class="muted small">${esc(memoryLine)}</span></div>`
+    : "";
+  renderReader(s);
 
   const names = Object.keys(s.shards || {}).sort();
   const labels = zoneLabels(names.length);
@@ -2273,7 +2454,12 @@ const DRILLS = [
   ["postgres-standby", "R6", "Standby PostgreSQL", "читання переходять на primary", ""],
   ["clickhouse", "R7", "ClickHouse", "Атлас перемикається на MapReduce шардів; потік змін надолужує з токена", ""],
   ["elasticsearch", "R8", "Elasticsearch", "пошук недоступний, картки працюють; пакети чекають у черзі й дописуються", ""],
-  ["redis", "R10", "Redis", "черга й сеанси недоступні — система стоїть; після запуску дані черги — з AOF", ""],
+  ["redis", "R10", "Redis", "черга й сеанси недоступні: генератор і процес запису завершуються з помилкою, і Docker піднімає їх знову, доки Redis не повернеться; пошук іде без кешу, вхід — ні; дані черги — з AOF", ""],
+  ["redis -Crash", "R10", "Аварія Redis", "Docker сам піднімає Redis за секунди (без ремонту), дані черги — з AOF; звіт каже, які процеси падали й скільки разів їх підняли", ""],
+  ["api -Crash", "R11", "Аварія процесу API", "kill -9 усередині контейнера: Docker піднімає API за секунди; запити тієї миті — помилка, далі все працює", ""],
+  ["ingest-worker -Crash", "R11", "Аварія процесу запису", "непідтверджені пакети не губляться: їх забирає перезапущений процес; черга на мить росте", ""],
+  ["memory", "R18", "Тиск на пам'ять Redis", "джерела стають на паузу, а не падають: банер у «Кузні», причина — у «Що зараз не так»; підвищити швидкість не дасть (503); після повернення межі — відновлення", ""],
+  ["server -Server A", "R21", "«Сервер» розміщення реплік", "вузли різних шардів падають разом: кожен набір зберігає більшість — після виборів запис і читання тривають у всіх зонах", "потрібні репліки"],
 ];
 
 const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString("uk-UA") : "—");
@@ -2336,6 +2522,9 @@ function renderSystem(s) {
   $("sys-problems").innerHTML = s.problems.length
     ? `<div class="notice warn"><b>Що зараз не так</b><ul class="sys-list">${s.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>`
     : '<div class="notice ok">Проблем не помічено: вузли відповідають, кожен набір реплік має первинний вузол і кворум.</div>';
+  if ((s.notices || []).length) {
+    $("sys-problems").innerHTML += `<div class="notice"><b>Навантаження</b><ul class="sys-list">${s.notices.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></div>`;
+  }
   const set = s.settings || {};
   $("sys-mongo-note").textContent = `${set.mongo_replicas === 3 ? "набори реплік по 3 вузли" : "по 1 вузлу в наборі — scripts\\replicas.ps1 on дасть по 3"}`
     + ` · запис підтверджує більшість (w: ${set.write_concern || "majority"}) · читання карток — ${set.read_preference || "primaryPreferred"}`;
@@ -2347,8 +2536,14 @@ function renderSystem(s) {
   $("sys-events").innerHTML = eventsHTML(s.events || []);
   $("sys-procs").innerHTML = processesHTML(s.processes || []);
   const q = s.queue || {};
+  const mem = q.memory || {};
   $("sys-queue").innerHTML = `Черга: <b>${fmt(q.depth)}</b> ${plural(q.depth || 0, "пакет", "пакети", "пакетів")} чекає на запис`
-    + (q.deferred_documents ? ` · відкладено <b>${fmt(q.deferred_documents)}</b> документів недоступних зон` : "");
+    + (q.deferred_documents ? ` · відкладено <b>${fmt(q.deferred_documents)}</b> документів недоступних зон` : "")
+    + (q.governor ? `<br>Генератор: ціль ${fmt(q.governor.target)}, ефективна <b>${fmt(q.governor.effective)}</b> док/с`
+      + (q.governor.capacity != null ? `, межа запису ≈ <b>${fmt(q.governor.capacity)}</b> док/с` : "") : "")
+    + (mem.redis_share != null ? `<br>Пам'ять: Redis <b>${pct(mem.redis_share)}</b> від межі ${bytes(mem.redis_max)}` : "")
+    + (mem.host_free_share != null ? ` · вільно на машині <b>${pct(mem.host_free_share)}</b> (${bytes(mem.host_available)} з ${bytes(mem.host_total)})` : "")
+    + (q.memory_pressure ? `<br><span class="sys-warn">Тиск на пам'ять: ${esc(q.memory_pressure)} — джерела на паузі</span>` : "");
 }
 
 function replicaSetHTML(rs) {
@@ -2446,7 +2641,9 @@ function processesHTML(list) {
   if (!list.length) return '<p class="muted">Процеси ще не надсилали сигналу живості.</p>';
   return `<div class="procs">${list.map((p) => {
     const [cls, text] = processState(p);
-    return `<div class="proc ${cls}"><i></i><b>${esc(p.process)}</b><small>${esc(text)}${p.host ? ` · ${esc(p.host)}` : ""}</small></div>`;
+    const memory = p.rss ? ` · пам'ять ${bytes(p.rss)}${p.memory_limit ? ` з ${bytes(p.memory_limit)} (${pct(p.memory_share)})` : ""}` : "";
+    const oom = cls === "down" && p.memory_share >= 0.9 ? " · ймовірно, вбито через нестачу пам'яті (OOM)" : "";
+    return `<div class="proc ${cls}"><i></i><b>${esc(p.process)}</b><small>${esc(text)}${p.host ? ` · ${esc(p.host)}` : ""}${esc(memory)}${esc(oom)}</small></div>`;
   }).join("")}</div>`;
 }
 

@@ -20,6 +20,9 @@
     pg-primary — вузол PostgreSQL, що приймає запис — для скриптів
     step-down  — первинний вузол набору реплік поступається (планове перемикання)
     promote    — підвищити standby PostgreSQL до primary (лише якщо primary недоступний)
+    redis-memory — сценарій memory (ризик R18): --squeeze ЧАСТКА знижує межу maxmemory
+                 Redis так, щоб поточний зріз займав цю частку (типово 0,85 — понад поріг
+                 паузи 80 %), і зберігає попередню межу; --restore повертає її
     cleanup    — видалити перевірочні пригоди й лайки запуску
 
 Файли запуску — logs/drills/<запуск>.samples.jsonl (заміри), .events.jsonl
@@ -65,6 +68,7 @@ LABELS = {
     "postgres.write": "PostgreSQL: запис лайка", "postgres.read": "PostgreSQL: читання",
     "api.live": "API: процес", "api.health": "API: стан не down", "api.search": "API: пошук",
     "elasticsearch": "Elasticsearch", "neo4j": "Neo4j", "redis": "Redis", "clickhouse": "ClickHouse",
+    "memory.guard": "джерела без паузи (пам'ять)",
 }
 
 
@@ -148,6 +152,11 @@ class Watch:
         self._services: dict[str, Any] = {}
         for name in ("elasticsearch", "neo4j", "redis") + (("clickhouse",) if settings.clickhouse_url else ()):
             probes[name] = self._service(name)
+        # тиск на пам'ять тими самими порогами, що й у джерел: «перерва» цього заміру — пауза джерел
+        self._memory = self.container.resource_monitor()
+        self._policy = self.container.memory_policy()
+        self._memory_paused = False
+        probes["memory.guard"] = self._memory_guard
         self.states = {name: ProbeState() for name in probes}
         samples = (self.out / f"{self.run}.samples.jsonl").open("a", encoding="utf-8")
         self._samples = samples
@@ -259,6 +268,15 @@ class Watch:
                 self.lag = None
             await asyncio.sleep(max(0.0, self.interval - (time.monotonic() - started)))
 
+    async def _memory_guard(self) -> None:
+        """Чи стоять джерела на паузі через тиск на пам'ять (ризик R18): той
+        самий зріз і ті самі пороги, що й у BackpressurePublisher."""
+        state = await self._memory.memory()
+        reason = self._policy.pressure(state, paused=self._memory_paused, own_process=False)
+        self._memory_paused = reason is not None
+        if reason:
+            raise RuntimeError(f"джерела на паузі: {reason}")
+
     def _service(self, name: str) -> Callable[[], Awaitable[Any]]:
         async def check() -> None:
             state = self._services.get(name)
@@ -318,6 +336,7 @@ class Watch:
             ("elasticsearch", "es"), ("neo4j", "neo4j"), ("redis", "redis"), ("clickhouse", "ch"))))
         if self.lag is not None:
             parts.append(f"ch відстає {self.lag:.0f} с")
+        parts.append(f"пам'ять{mark('memory.guard')}")
         failing = [f"{LABELS.get(n, n)}: {s.error}" for n, s in self.states.items() if s.ok is False and s.error]
         text = " | ".join(parts)
         return text + (f"\n          перша помилка — {failing[0]}" if failing else "")
@@ -601,6 +620,35 @@ async def replication(container: Container, action: str, replica_set: str | None
     return 0
 
 
+async def redis_memory(container: Container, out: Path, run: str, squeeze: float | None, restore: bool) -> int:
+    """Сценарій memory (ризик R18): межа maxmemory Redis — така, що поточний
+    зріз займає частку `squeeze` (понад поріг паузи), попередня межа — у файлі
+    запуску; --restore повертає її (без файлу — 256 МБ із docker-compose.cluster.yml)."""
+    redis = container.redis(container.settings.queue_url)
+    saved = out / f"{run}.redis-memory.json"
+    if restore:
+        previous = json.loads(saved.read_text(encoding="utf-8"))["maxmemory"] if saved.exists() else 256 * 2**20
+        await redis.config_set("maxmemory", str(previous))
+        print(f"межу пам'яті Redis повернуто: {previous / 2**20:.0f} МБ" if previous else "межу пам'яті Redis знято")
+        return 0
+    if squeeze is None or not 0.5 <= squeeze <= 0.98:
+        print("--squeeze: частка від 0,5 до 0,98", file=sys.stderr)
+        return 2
+    info = await redis.info("memory")
+    used, previous = int(info.get("used_memory", 0)), int(info.get("maxmemory", 0))
+    if not saved.exists():
+        saved.write_text(json.dumps({"maxmemory": previous, "used_memory": used}), encoding="utf-8")
+    # не менше 8 МБ: інакше Redis відмовляв би навіть службовим записам (сеанси, журнал)
+    limit = max(int(used / squeeze), 8 * 2**20)
+    await redis.config_set("maxmemory", str(limit))
+    pause = container.memory_policy().redis_pause_share
+    print(f"межу пам'яті Redis знижено: {previous / 2**20:.0f} → {limit / 2**20:.1f} МБ; зайнято "
+          f"{used / 2**20:.1f} МБ ({used / limit:.0%}), поріг паузи джерел — {pause:.0%}")
+    if used / limit < pause:
+        print("зріз Redis малий: пауза настане, щойно черга наросте (запустіть генератор)")
+    return 0
+
+
 async def cleanup(container: Container, out: Path, run: str) -> int:
     """Перевірочні пригоди й лайки запуску (all — усіх запусків) за списком
     спроб запису, збереженим заміром: без перегляду всієї колекції."""
@@ -654,6 +702,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     step_down = commands.add_parser("step-down", help="первинний вузол набору реплік поступається")
     step_down.add_argument("--set", required=True, dest="replica_set")
     commands.add_parser("promote", help="підвищити standby PostgreSQL")
+    memory = commands.add_parser("redis-memory", help="знизити (--squeeze) чи повернути (--restore) межу пам'яті Redis")
+    memory.add_argument("--run", required=True)
+    memory.add_argument("--squeeze", type=float, default=None)
+    memory.add_argument("--restore", action="store_true")
     clean = commands.add_parser("cleanup", help="видалити перевірочні дані запуску (all — усіх)")
     clean.add_argument("--run", required=True)
     return parser.parse_args(argv)
@@ -698,6 +750,8 @@ async def run(args: argparse.Namespace) -> int:
             return await replication(container, args.command, getattr(args, "replica_set", None))
         if args.command == "cleanup":
             return await cleanup(container, out, args.run)
+        if args.command == "redis-memory":
+            return await redis_memory(container, out, args.run, args.squeeze, args.restore)
         return 2
     except (ConnectionError, OSError, TimeoutError) as error:
         print(f"сховище недоступне: {error}", file=sys.stderr)
