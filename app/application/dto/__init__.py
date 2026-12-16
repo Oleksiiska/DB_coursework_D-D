@@ -54,11 +54,14 @@ class SearchQueryDTO:
     filters: SearchSpecification = field(default_factory=AdventureFilters)
     page: Page = field(default_factory=Page)
     sort: SortOrder = SortOrder.RELEVANCE
+    #: Коротка видача — лише сторінка: без точної кількості збігів, кількостей
+    #: за тегами й підсвічування (добірки головної сторінки)
+    brief: bool = False
 
     @classmethod
     def from_request(cls, params: dict) -> "SearchQueryDTO":
         """Розбір параметрів HTTP-запиту: kind (adventures, monsters,
-        encounters), q, sort, page і фільтри цього виду пошуку.
+        encounters), q, sort, page, brief і фільтри цього виду пошуку.
 
         Значення приводяться до типів полів фільтра; помилка формату —
         ValidationError, тобто відповідь 422, а не збій сценарію.
@@ -88,9 +91,13 @@ class SearchQueryDTO:
         except (TypeError, ValueError):
             reasons.append(f"page: невірне значення {params.get('page')!r}")
             page = Page()
+        brief = str(params.get("brief") or "").lower()
+        if brief not in ("", "0", "1", "false", "true"):
+            reasons.append(f"brief: невірне значення {params.get('brief')!r}")
         if reasons:
             raise ValidationError("search", reasons)
-        return cls(raw_text=str(params.get("q") or ""), filters=filters_type(**values), page=page, sort=sort)
+        return cls(raw_text=str(params.get("q") or ""), filters=filters_type(**values), page=page, sort=sort,
+                   brief=brief in ("1", "true"))
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 14.12.2026 · побудовано з вихідного коду
+станом на 16.12.2026 · побудовано з вихідного коду
 endheader
 
 left to right direction
@@ -207,6 +207,7 @@ RebuildProjectionsHandler --> GraphRepository
 RebuildProjectionsHandler --> "*" SearchIndex : реєстр
 RegisterUserHandler --> "0..1" MetricsSink
 RegisterUserHandler --> PasswordHasher
+RegisterUserHandler --> "0..1" SessionStore
 RegisterUserHandler --> UserRepository
 ReviewAdventureHandler --> ActivityBuffer
 ReviewAdventureHandler --> ActivityRepository

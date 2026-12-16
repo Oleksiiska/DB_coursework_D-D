@@ -538,10 +538,10 @@ VIEWS[""] = {
   },
 };
 
-// Добірки однакові для всіх і змінюються повільно, а запит без тексту по всьому
-// каталогу важкий (підрахунок усіх збігів і теги для фасетів). Тому результат
-// тримаємо 5 хвилин у пам'яті сторінки, а полицю запитуємо, лише коли вона
-// наближається до видимої області
+// Добірки однакові для всіх і змінюються повільно. Полиці потрібна лише перша сторінка,
+// тож вона просить коротку видачу (brief=1): без підрахунку всіх збігів і тегів для фасетів,
+// які роблять запит без тексту по всьому каталогу важким. Результат тримаємо 5 хвилин
+// у пам'яті сторінки, а полицю запитуємо, лише коли вона наближається до видимої області
 const SHELF_TTL_MS = 5 * 60 * 1000;
 const shelfMemo = new Map();
 let shelfObserver = null;
@@ -558,7 +558,7 @@ async function fillShelf(i) {
     let items = shelfFresh(params);
     if (!items) {
       const key = String(new URLSearchParams(params));
-      items = (await api(`/api/search/adventures?${key}`)).items;
+      items = (await api(`/api/search/adventures?${key}&brief=1`)).items;
       shelfMemo.set(key, { at: Date.now(), items });
     }
     if (shelf()) shelf().innerHTML = items.slice(0, 12).map(tomeHTML).join("") || '<div class="muted">Поки порожньо: каталог ще наповнюється.</div>';
@@ -2223,7 +2223,7 @@ async function loadLogLevels() {
       <select class="field" data-logger="${esc(name)}"><option value="">з конфігурації</option>${LOG_LEVELS.map((l) =>
         `<option value="${l}"${data.overrides[name] === l ? " selected" : ""}>${l}</option>`).join("")}</select></label>`).join("");
     $("journal-processes-table").innerHTML = data.processes.map((p) => `<tr><td>${esc(p.process)}<br><span class="muted small">${esc(p.host || "")}</span></td>
-      <td>${p.alive ? '<span class="badge ok">працює</span>' : `<span class="badge empty">${fmt(p.seconds_ago)} с без сигналу</span>`}</td>
+      <td>${(([cls, text]) => `<span class="badge ${cls === "up" ? "ok" : cls === "down" ? "empty" : "idle"}">${esc(text)}</span>`)(processState(p))}</td>
       <td class="small">${Object.entries(p.applied || {}).map(([k, l]) => `${esc(k)}: ${esc(l)}`).join(", ") || '<span class="muted">з конфігурації</span>'}</td></tr>`).join("")
       || '<tr><td colspan="3" class="muted">Жоден процес ще не пише в спільний журнал (LOG_STREAM_URL).</td></tr>';
     $("journal-processes").innerHTML = data.processes.map((p) => `<option value="${esc(p.process)}">`).join("");
@@ -2429,16 +2429,23 @@ function eventsHTML(events) {
 
 // Процеси, що працюють разово (міграції, завантаження CSV, службові засоби): мовчання після
 // завершення — норма, а не відмова, тож вони сірі, а не червоні
-const ONE_SHOT = new Set(["migrate", "csv", "crawler", "storage-check", "drill", "rebuild", "purge", "users", "zones", "failover",
-  "shard-bench", "long-run", "prepare"]);
+const ONE_SHOT = new Set(["migrate", "csv-loader", "crawler", "storage-check", "drill", "rebuild", "purge", "users", "zones",
+  "failover", "shard-bench", "long-run", "prepare"]);
 const ago = (seconds) => (seconds < 120 ? `${fmt(seconds)} с` : seconds < 7200 ? `${fmt(seconds / 60)} хв` : `${fmt1(seconds / 3600)} год`);
+
+// Стан процесу: живий; завершився чи зупинений штатно (сірий); змовк без штатної зупинки — збій чи
+// зависання (червоний). Екземпляри, яких замінив перестворений контейнер, сервер не повертає
+function processState(p) {
+  if (p.alive) return ["up", "живий"];
+  if (ONE_SHOT.has(p.role || p.process)) return ["done", `завершився ${ago(p.seconds_ago)} тому`];
+  if (p.stopped) return ["done", `зупинений ${ago(p.seconds_ago)} тому`];
+  return ["down", `мовчить ${ago(p.seconds_ago)}`];
+}
 
 function processesHTML(list) {
   if (!list.length) return '<p class="muted">Процеси ще не надсилали сигналу живості.</p>';
-  const state = (p) => (p.alive ? ["up", "живий"] : ONE_SHOT.has(p.process) ? ["done", `завершився ${ago(p.seconds_ago)} тому`]
-    : ["down", `мовчить ${ago(p.seconds_ago)}`]);
   return `<div class="procs">${list.map((p) => {
-    const [cls, text] = state(p);
+    const [cls, text] = processState(p);
     return `<div class="proc ${cls}"><i></i><b>${esc(p.process)}</b><small>${esc(text)}${p.host ? ` · ${esc(p.host)}` : ""}</small></div>`;
   }).join("")}</div>`;
 }

@@ -283,6 +283,19 @@ def test_report_measures_detection_and_recovery_against_the_scenario_marks(tmp_p
     assert [e["event"] for e in report["events"]] == ["fault", "repair"]
 
 
+def test_recovery_before_repair_is_reported_from_the_fault() -> None:
+    """Шард із репліками обирає нового первинного сам, до ремонту: звіт каже
+    «відновилося саме через N с після відмови», а не від’ємний час після ремонту."""
+    from tools.drill.__main__ import recovery_note
+
+    assert recovery_note({"recovered_after_fault_seconds": 22.0, "recovered_after_repair_seconds": -30.1}) == \
+        "; відновилося саме, до ремонту — через 22.0 с після відмови"
+    assert recovery_note({"recovered_after_fault_seconds": 40.0, "recovered_after_repair_seconds": 1.5}) == \
+        "; відновлено через 1.5 с після ремонту"
+    assert recovery_note({"recovered_after_fault_seconds": 9.0}) == "; відновлено через 9.0 с після відмови"
+    assert recovery_note({}) == ""
+
+
 # --------------------------------------------------------------------------
 # Міграції схем: файли, контрольні суми, оператори
 # --------------------------------------------------------------------------

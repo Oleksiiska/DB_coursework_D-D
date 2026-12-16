@@ -12,6 +12,13 @@
 Якщо Redis недоступний, найстаріші записи буфера витісняються, а після
 відновлення в журнал потрапляє одне попередження з кількістю втрачених.
 Файл журналу процесу від цього не залежить і містить усі записи.
+
+Той самий потік раз на 2 с позначає процес живим у хеші `logs:processes`
+(час старту й останнього сигналу), а штатна зупинка — позначкою `stopped`.
+Тож сторінка «Система» відрізняє процес, що впав чи завис (сигнал зник без
+позначки), від зупиненого чи заміненого: контейнер, перестворений
+`docker compose up`, дістає нове ім'я вузла, і старий екземпляр, якого
+змінив новий, не показується.
 """
 
 from __future__ import annotations
@@ -73,6 +80,8 @@ class RedisLogHandler(logging.Handler):
         self._thread: threading.Thread | None = None
         self._client: Any = None
         self._last_sync = 0.0
+        self._started = time.time()
+        self._closed = False
 
     # --- logging.Handler ---
 
@@ -93,13 +102,18 @@ class RedisLogHandler(logging.Handler):
             self.handleError(record)
 
     def close(self) -> None:
+        """Штатна зупинка (кінець роботи, SIGTERM від `docker compose stop`):
+        решта буфера — у потік, а в хеш процесів — позначка `stopped`."""
         self._stop.set()
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=2)
-        try:
-            self._flush()
-        except Exception:  # noqa: BLE001
-            pass
+        if not self._closed:
+            self._closed = True
+            for step in (self._flush, self._mark_stopped):
+                try:
+                    step()
+                except Exception:  # noqa: BLE001 — Redis недоступний: позначки не буде, процес однаково завершиться
+                    pass
         super().close()
 
     # --- фоновий потік ---
@@ -160,9 +174,14 @@ class RedisLogHandler(logging.Handler):
         raw = client.hgetall(LEVELS_KEY) or {}
         overrides = {_text(k): _text(v).upper() for k, v in raw.items()}
         self.apply_levels(overrides)
-        client.hset(PROCESSES_KEY, self._process, json.dumps({
-            "host": self._host, "pid": os.getpid(), "seen": time.time(), "applied": dict(sorted(self._applied.items())),
-        }, ensure_ascii=False))
+        client.hset(PROCESSES_KEY, self._process, json.dumps(self._signal(), ensure_ascii=False))
+
+    def _signal(self, **extra: Any) -> dict[str, Any]:
+        return {"host": self._host, "pid": os.getpid(), "started": self._started, "seen": time.time(),
+                "applied": dict(sorted(self._applied.items())), **extra}
+
+    def _mark_stopped(self) -> None:
+        self._connection().hset(PROCESSES_KEY, self._process, json.dumps(self._signal(stopped=True), ensure_ascii=False))
 
     def apply_levels(self, overrides: dict[str, str]) -> None:
         """Рівні з нуля для кожної синхронізації: «root» — кореневий журнал і
@@ -215,17 +234,36 @@ class RedisLogJournal:
             await self._client.hset(LEVELS_KEY, logger, level.upper())
 
     async def processes(self) -> list[dict]:
+        """Процеси з останнім сигналом живості.
+
+        Масштабовані процеси (generator, ingest-worker) мають у назві ім'я
+        вузла: перестворений контейнер з'являється під новою назвою. Екземпляр,
+        що змовк раніше, ніж стартував живий екземпляр тієї самої ролі, —
+        замінений, а не збійний: його не показано, а запис видалено. Змовклий
+        без позначки `stopped` і без заміни — збій (червоний на сторінці)."""
         raw = await self._client.hgetall(PROCESSES_KEY)
         now = time.time()
-        result = []
+        entries = []
         for name, payload in raw.items():
             info = json.loads(payload)
-            age = now - float(info.get("seen", 0))
-            if age > 24 * 3600:
-                await self._client.hdel(PROCESSES_KEY, name)  # процес давно зупинено
+            name = _text(name)
+            host = info.get("host")
+            role = name[: -len(host) - 1] if host and name.endswith(f"-{host}") else name
+            entries.append((name, role, info, now - float(info.get("seen", 0))))
+        alive_since: dict[str, float] = {}  # роль → коли стартував найстаріший живий екземпляр
+        for _, role, info, age in entries:
+            if age <= self.ALIVE_SECONDS and info.get("started") is not None:
+                alive_since[role] = min(alive_since.get(role, now), float(info["started"]))
+        result = []
+        for name, role, info, age in entries:
+            alive = age <= self.ALIVE_SECONDS
+            replaced = not alive and role != name and float(info.get("seen", 0)) <= alive_since.get(role, 0.0)
+            if age > 24 * 3600 or replaced:
+                await self._client.hdel(PROCESSES_KEY, name)  # давно зупинено або замінено новим екземпляром
                 continue
-            result.append({"process": _text(name), "host": info.get("host"), "seconds_ago": round(age, 1),
-                           "alive": age <= self.ALIVE_SECONDS, "applied": info.get("applied", {})})
+            result.append({"process": name, "role": role, "host": info.get("host"), "seconds_ago": round(age, 1),
+                           "alive": alive, "stopped": bool(info.get("stopped")) and not alive,
+                           "applied": info.get("applied", {})})
         return sorted(result, key=lambda p: (not p["alive"], p["process"]))
 
 

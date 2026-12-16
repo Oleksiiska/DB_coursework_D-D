@@ -66,6 +66,58 @@ async def test_cache_hit_skips_storage() -> None:
     assert repository.calls.count("get_many") == 1
 
 
+async def test_identical_concurrent_misses_share_one_engine_call(caplog) -> None:
+    """Лавина однакових запитів на холодний кеш (старт S5) — одне звернення до
+    рушія й сховища; кожен запит отримує власну копію видачі."""
+    import asyncio
+    import logging
+
+    index = FakeSearchIndex(ids=[])
+    index.delay = 0.05
+    repository = InMemoryAdventureRepository()
+    handler = build(index=index, repository=repository)
+    query = SearchQueryDTO(raw_text="dragon lair")
+    with caplog.at_level(logging.INFO, logger="search"):
+        results = await asyncio.gather(*(handler.handle(query) for _ in range(8)))
+    assert len(index.queries) == 1 and repository.calls.count("get_many") == 1
+    assert len({id(r) for r in results}) == 8 and all(not r.cache_hit for r in results)
+    assert sum("спільне звернення" in r.getMessage() for r in caplog.records) == 7
+    await handler.handle(query)
+    assert len(index.queries) == 1  # далі — з кешу
+    await handler.handle(SearchQueryDTO(raw_text="vampire castle"))
+    assert len(index.queries) == 2
+
+
+async def test_engine_failure_reaches_every_waiting_request() -> None:
+    import asyncio
+
+    class Broken(FakeSearchIndex):
+        async def search(self, *args, **kwargs):
+            await asyncio.sleep(0.02)
+            raise ConnectionError("рушій недоступний")
+
+    handler = build(index=Broken())
+    outcomes = await asyncio.gather(*(handler.handle(SearchQueryDTO(raw_text="heist")) for _ in range(3)),
+                                    return_exceptions=True)
+    assert all(isinstance(o, ConnectionError) for o in outcomes)
+    assert handler._inflight == {}
+
+
+async def test_brief_request_reaches_the_engine_and_is_cached_apart() -> None:
+    """Коротка видача (добірки): прапорець доходить до рушія, а кешується
+    окремо від повної видачі з тими самими фільтрами."""
+    index = FakeSearchIndex()
+    handler = build(index=index)
+    brief = SearchQueryDTO.from_request({"is_free": "true", "sort": "rating", "brief": "1"})
+    assert brief.brief and not SearchQueryDTO.from_request({"is_free": "true"}).brief
+    await handler.handle(brief)
+    await handler.handle(SearchQueryDTO.from_request({"is_free": "true", "sort": "rating"}))
+    await handler.handle(brief)
+    assert index.briefs == [True, False]
+    with pytest.raises(ValidationError):
+        SearchQueryDTO.from_request({"brief": "maybe"})
+
+
 async def test_query_is_recorded() -> None:
     """Кожен запит потрапляє в журнал — живить панель моніторингу."""
     metrics = FakeMetricsSink()

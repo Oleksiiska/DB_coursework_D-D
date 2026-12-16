@@ -528,9 +528,28 @@ class MongoCrudRepository(Generic[T]):
         if blocked:
             raise StorageUnavailable(f"{self._collection}: розділ {', '.join(blocked)} недоступний", blocked)
 
+    @staticmethod
+    def is_local_overload(error: BaseException) -> bool:
+        """Тайм-аут ще до відправлення запиту: процес не дочекався вільного
+        з'єднання в пулі (100) або вичерпав межу часу, поки чекав на нього.
+        Розділ при цьому працює — перевантажений сам процес (сотні одночасних
+        запитів, сценарій S5), тож запобіжник розділу не спрацьовує: інакше
+        розділ блокувався б на 5–60 с, а на сторінках з'являлися б відмови зон,
+        яких не було."""
+        from pymongo.errors import ExecutionTimeout, WaitQueueTimeoutError
+
+        if isinstance(error, WaitQueueTimeoutError):
+            return True
+        return isinstance(error, ExecutionTimeout) and "would exceed time limit" in str(error)
+
     def _failed(self, partition: str, error: BaseException) -> None:
-        if self._health is not None:
-            self._health.record_failure(partition, f"{self._collection}: {error}")
+        if self._health is None:
+            return
+        if self.is_local_overload(error):
+            log.warning("%s: розділ %s не отримав запиту — процес перевантажений, запобіжник не спрацьовує: %s",
+                        self._collection, partition, error)
+            return
+        self._health.record_failure(partition, f"{self._collection}: {error}")
 
     def _succeeded(self, partition: str) -> None:
         if self._health is not None:

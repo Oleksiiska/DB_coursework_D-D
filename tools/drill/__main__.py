@@ -446,6 +446,20 @@ def build_report(out: Path, run: str) -> dict[str, Any]:
             "events": [{**e, "offset": round(e["ts"] - started, 1)} for e in events], "probes": probes}
 
 
+def recovery_note(entry: dict[str, Any]) -> str:
+    """Коли операція знову запрацювала. Відновлення до ремонту — справа самої
+    системи (вибори нового первинного, перехід на інший маршрутизатор), і тоді
+    важить час від відмови, а не від’ємний час «після ремонту»."""
+    after_fault = entry.get("recovered_after_fault_seconds")
+    after_repair = entry.get("recovered_after_repair_seconds")
+    if after_repair is not None and after_repair >= 0:
+        return f"; відновлено через {after_repair:.1f} с після ремонту"
+    if after_fault is not None:
+        return (f"; відновилося саме, до ремонту — через {after_fault:.1f} с після відмови" if after_repair is not None
+                else f"; відновлено через {after_fault:.1f} с після відмови")
+    return ""
+
+
 def print_report(report: dict[str, Any]) -> None:
     print(f"\nЗвіт навчальної відмови {report['run']} (початок {report['started_at']})")
     for event in report["events"]:
@@ -459,9 +473,7 @@ def print_report(report: dict[str, Any]) -> None:
             for window in entry["outages"][:3]:
                 end = "триває" if window["end_offset"] is None else f"+{window['end_offset']:.1f}"
                 parts.append(f"+{window['start_offset']:.1f}…{end} с")
-            verdict = "; ".join(parts)
-            if entry.get("recovered_after_repair_seconds") is not None:
-                verdict += f"; відновлено через {entry['recovered_after_repair_seconds']:.1f} с після ремонту"
+            verdict = "; ".join(parts) + recovery_note(entry)
         timed = name.startswith(("mongo.", "postgres.", "api."))
         latency = f" (p50 {entry['p50_ms']} мс)" if timed and entry.get("p50_ms") is not None else ""
         print(f"  {entry['label']:<26} {verdict}{latency}")

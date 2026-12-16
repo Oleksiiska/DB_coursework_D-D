@@ -26,12 +26,19 @@ class RegisterUserHandler:
     Реєстрація відкрита й дає роль user; адміністратора призначає консольний
     засіб tools/users. Логін приводиться до нижнього регістру; пароль одразу
     хешується — відкритий текст не залишає сценарію.
+
+    Невдалі спроби входу за логіном, якого ще не було, після реєстрації
+    скидаються: вони стосувалися неіснуючого облікового запису, а без
+    скидання щойно створений запис лишався б заблокованим до 15 хв (власника
+    чужого логіна це не стосується — зайнятий логін не зареєструвати).
     """
 
-    def __init__(self, users: UserRepository, hasher: PasswordHasher, metrics: MetricsSink | None = None) -> None:
+    def __init__(self, users: UserRepository, hasher: PasswordHasher, metrics: MetricsSink | None = None,
+                 sessions: SessionStore | None = None) -> None:
         self._users = users
         self._hasher = hasher
         self._metrics = metrics
+        self._sessions = sessions
 
     async def handle(self, credentials: CredentialsDTO) -> PrincipalDTO:
         login = User.normalize_login(credentials.login)
@@ -44,6 +51,8 @@ class RegisterUserHandler:
                     role=Role.USER, created_at=datetime.now(timezone.utc))
         if not await self._users.add(user):  # той самий логін зареєстрували одночасно
             raise Conflict(f"логін {login} уже зайнятий")
+        if self._sessions is not None:
+            await self._sessions.reset_failures(login)
         if self._metrics is not None:
             await self._metrics.inc("auth.register")
         log.info("зареєстровано користувача %s", login)

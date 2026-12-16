@@ -106,27 +106,25 @@ if ($changes.Count -gt 0) {
     }
 
     $message = @'
-Zone targeting fix, sequential replica sync, drill readiness
+System page clarity, search under load, stand results of 15-16.12
 
-- zone queries (niche map-reduce, purge by zone, zone counts) bound the
-  zone by its last bucket with $lte instead of $lt of the next bucket:
-  mongos treats the upper bound of a compound shard key range as
-  inclusive, so $lt "0342" also targeted the first chunk of the next
-  zone on another shard (Atlas showed "zone 1 - shard1, shard2");
-  ZoneBounds.last, MongoCrudRepository.zone_condition, unit test over all
-  1024 buckets
-- integration tests: the explain test writes to its own database with a
-  sharded, zoned collection (ZoneLayout); the quality journal is
-  rejected-<host>.jsonl
-- mongo-init adds replica set members one at a time and waits until each
-  new member has copied the data (SECONDARY) before the next: six initial
-  syncs of ~15 GB at once exhausted memory and stopped Docker Desktop
-- replicas on: preflight of Docker memory (10+ GB) and data size (over
-  4 GB: purge generated first, -Force to override)
-- tools.drill ready: replica set scenarios start only when every member
-  is PRIMARY or SECONDARY; drill.ps1/.sh check it first
-- stop -Wipe also resets the replica settings in .env to one member
-- docs/RISKS.md R18: the incident and the safeguards
+- processes: a clean stop (SIGTERM) leaves a stopped mark; an instance of
+  generator or ingest-worker replaced by a recreated container is hidden;
+  silent without the mark stays red; csv-loader counts as a one-shot process
+- cluster inspector asks all members of a replica set at once and takes the
+  first answer: a dead member no longer delays the state by its 2 s timeout
+  (12 false /api/health outages in the stand drill of 16.12)
+- drill report: recovery before the repair is reported from the fault
+  instead of a negative time "after repair"
+- search: identical concurrent cache misses share one engine call (S5 start:
+  44 cold searches took 2-11 s); brief=1 for the home page shelves - no
+  exact count, facets or highlighting
+- partition breaker is not tripped by local pool saturation
+  (WaitQueueTimeoutError, time budget spent before sending)
+- registration resets failed logins of the new login
+- Locust S5: a user whose registration failed retries and stops without a
+  session instead of sending 401s
+- docs/diagrams rebuilt (16.12.2026); docs/RISKS.md R11
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XCwVUPozLGKQfm9Uzxga29

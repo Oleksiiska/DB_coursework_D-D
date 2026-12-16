@@ -60,6 +60,7 @@ import time
 from collections import deque
 
 from locust import HttpUser, LoadTestShape, between, constant, events, task
+from locust.exception import StopUser
 
 log = logging.getLogger("load")
 
@@ -332,14 +333,26 @@ class ActivityUser(HttpUser):
     HOT: dict[str, str | None] = {"id": HOT_ID}
 
     def on_start(self) -> None:
+        """Реєстрація й вхід. Реєстрацію, відхилену перевантаженим сервером
+        (503 на старті, коли сотня користувачів реєструється за секунди),
+        повторюємо; користувач без сеансу зупиняється, а не засипає замір
+        відповідями 401 на кожну дію (прогін 16.12.2026: 5 таких користувачів
+        дали 1 432 із 1 541 збою)."""
         self._liked: set[str] = set()
         self._reviewed: set[str] = set()
         login = f"load-{random.getrandbits(40):010x}"
         password = "load-password-1"
-        self.client.post("/api/auth/register", json={"login": login, "password": password}, name="/api/auth/register")
+        for attempt in range(1, 4):
+            registered = self.client.post("/api/auth/register", json={"login": login, "password": password},
+                                          name="/api/auth/register")
+            if registered.status_code in (200, 201, 409):  # 409 — попередня спроба встигла створити запис
+                break
+            log.warning("S5: реєстрація %s: HTTP %d, спроба %d з 3", login, registered.status_code, attempt)
+            time.sleep(attempt)
         response = self.client.post("/api/auth/login", json={"login": login, "password": password}, name="/api/auth/login")
         if response.status_code != 200:
-            log.warning("S5: вхід %s не вдався: HTTP %d", login, response.status_code)
+            log.warning("S5: вхід %s не вдався: HTTP %d — користувача зупинено", login, response.status_code)
+            raise StopUser()
         if not SEEN["adventures"]:
             found = self.client.get("/api/search/adventures", params={"q": random.choice(POPULAR)},
                                     name="/api/search/adventures")

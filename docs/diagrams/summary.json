@@ -21,7 +21,7 @@
   "relations_by_kind": {
     "association": 14,
     "composition": 54,
-    "dependency": 187,
+    "dependency": 188,
     "generalization": 22,
     "realization": 89,
     "reference": 15,
@@ -118,5 +118,5 @@
     "SyncAnalyticsHandler ..|> SyncAnalyticsUseCase",
     "TailLogsHandler ..|> TailLogsUseCase"
   ],
-  "date": "14.12.2026"
+  "date": "16.12.2026"
 }

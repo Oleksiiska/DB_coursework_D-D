@@ -29,6 +29,18 @@ def test_filters_without_text_use_match_all_and_default_order() -> None:
     assert body["sort"][0] == {"published_year": {"order": "desc", "missing": "_last"}}
 
 
+def test_brief_query_skips_counting_facets_and_highlighting() -> None:
+    """Коротка видача добірок: лише сторінка — рушій не перебирає всіх збігів."""
+    adapter = SearchIndexAdapter(None, "adventures_idx")
+    body = adapter.build_query("", AdventureFilters(is_free=True), Page(), SortOrder.RATING, brief=True)
+    assert body["track_total_hits"] is False and "aggs" not in body and "highlight" not in body
+    assert body["sort"][0] == {"rating_avg": {"order": "desc", "missing": "_last"}}
+    hits = adapter._parse({"hits": {"hits": [{"_id": "a"}, {"_id": "b"}]}})
+    assert (hits.ids, hits.total, hits.tag_counts) == (("a", "b"), 2, {})
+    full = adapter.build_query("", AdventureFilters(is_free=True), Page(), SortOrder.RATING)
+    assert full["track_total_hits"] is True and "aggs" in full
+
+
 def test_monster_and_encounter_indices() -> None:
     monsters = SearchIndexAdapter(None, "monsters_idx").build_query("breath weapon", MonsterFilters(party_level=4),
                                                                     Page(), SortOrder.RELEVANCE)

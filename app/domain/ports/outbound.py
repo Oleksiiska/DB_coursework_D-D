@@ -206,7 +206,10 @@ class SearchIndex(Protocol):
         spec: SearchSpecification,
         page: Page,
         sort: SortOrder = SortOrder.RELEVANCE,
+        brief: bool = False,
     ) -> SearchHits:
+        """brief — лише сторінка: без точного підрахунку всіх збігів, кількостей
+        за тегами й підсвічування; total — кількість документів сторінки."""
         ...
 
     async def index_many(self, documents: Sequence[dict]) -> int:

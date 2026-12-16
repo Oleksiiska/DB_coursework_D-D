@@ -146,23 +146,38 @@ class ClusterInspectorAdapter:
         return sets
 
     async def _status(self, name: str, role: str, hosts: list[str]) -> ReplicaSetStatus:
-        errors = []
-        for host in hosts:
-            try:
-                admin = self._direct.get(host).admin
-                status, config = await asyncio.wait_for(asyncio.gather(
-                    admin.command("replSetGetStatus"), admin.command("replSetGetConfig")), PROBE_SECONDS)
-            except Exception as error:  # noqa: BLE001 — питаємо наступного члена
-                errors.append(f"{host}: {type(error).__name__}")
-                continue
-            parsed = parse_replica_status(name, status, config.get("config"))
-            known = {m.host for m in parsed.members}
-            # вузли з рядка підключення, яких набір не знає, — показати як недоступні
-            missing = tuple(ReplicaMember(host=h, state="DOWN", healthy=False) for h in hosts if h not in known)
-            return ReplicaSetStatus(name=name, members=parsed.members + missing, role=role)
+        """Стан набору зі слів першого члена, що відповів. Члени опитуються
+        одночасно: недоступний вузол (саме його й зупинили в навчальній
+        відмові) не затримує зрізу на свій тайм-аут, бо стан набору знає
+        кожен живий член — з обміну сигналами серцебиття."""
+        async def ask(host: str) -> tuple[dict, dict]:
+            admin = self._direct.get(host).admin
+            return await asyncio.wait_for(asyncio.gather(
+                admin.command("replSetGetStatus"), admin.command("replSetGetConfig")), PROBE_SECONDS)
+
+        asking = {asyncio.ensure_future(ask(host)): host for host in hosts}
+        errors: dict[str, str] = {}
+        pending = set(asking)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    error = task.exception()
+                    if error is not None:  # питаємо решту членів
+                        errors[asking[task]] = f"{asking[task]}: {type(error).__name__}"
+                        continue
+                    status, config = task.result()
+                    parsed = parse_replica_status(name, status, config.get("config"))
+                    known = {m.host for m in parsed.members}
+                    # вузли з рядка підключення, яких набір не знає, — показати як недоступні
+                    missing = tuple(ReplicaMember(host=h, state="DOWN", healthy=False) for h in hosts if h not in known)
+                    return ReplicaSetStatus(name=name, members=parsed.members + missing, role=role)
+        finally:
+            for task in pending:
+                task.cancel()
         return ReplicaSetStatus(name=name, members=tuple(ReplicaMember(host=h, state="DOWN", healthy=False)
-                                                         for h in hosts), error="; ".join(errors) or "немає вузлів",
-                                role=role)
+                                                         for h in hosts),
+                                error="; ".join(errors[h] for h in hosts if h in errors) or "немає вузлів", role=role)
 
     async def replica_sets(self) -> list[ReplicaSetStatus]:
         sets = await self._sets()

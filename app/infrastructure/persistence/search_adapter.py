@@ -127,8 +127,9 @@ class SearchIndexAdapter:
         spec: SearchSpecification,
         page: Page,
         sort: SortOrder = SortOrder.RELEVANCE,
+        brief: bool = False,
     ) -> SearchHits:
-        body = self.build_query(text, spec, page, sort)
+        body = self.build_query(text, spec, page, sort, brief=brief)
         started = time.perf_counter()
         response = await self._client.search(index=self._index_name, **body)
         if log.isEnabledFor(logging.DEBUG):
@@ -136,12 +137,18 @@ class SearchIndexAdapter:
                       json.dumps(body, ensure_ascii=False, default=str))
         return self._parse(response)
 
-    def build_query(self, text: str, spec: SearchSpecification, page: Page, sort: SortOrder) -> dict[str, Any]:
+    def build_query(self, text: str, spec: SearchSpecification, page: Page, sort: SortOrder,
+                    brief: bool = False) -> dict[str, Any]:
         """Тіло запиту (п. 4.6): multi_match best_fields за полями з вагами,
         допуск помилок AUTO:5,8 без зміни першої літери, minimum_should_match «2<75%», фільтри в контексті
         filter, сортування, сторінка з 20 результатів, агрегація terms за
         тегами й підсвічування. Без тексту — match_all із тими самими
-        фільтрами й сортуванням за замовчуванням для виду документа."""
+        фільтрами й сортуванням за замовчуванням для виду документа.
+
+        Коротка видача (brief, добірки) — лише сторінка: без точного підрахунку
+        (track_total_hits false), агрегації й підсвічування. Тоді рушій не
+        перебирає всіх збігів, а сортування за числовим полем пропускає
+        блоки документів, що не потрапляють у першу сторінку."""
         fields = [f"{name}^{weight}" if weight != 1 else name for name, weight in self._definition["text_fields"].items()]
         if text.strip():
             must: dict[str, Any] = {"multi_match": {
@@ -155,16 +162,17 @@ class SearchIndexAdapter:
             "query": {"bool": {"must": [must], "filter": self._build_filter_clause(spec)}},
             "from_": page.offset,
             "size": page.size,
-            "track_total_hits": True,
+            "track_total_hits": not brief,
             "source": False,
-            "highlight": {**self.HIGHLIGHT, "fields": {name: {} for name in self._definition["text_fields"]}},
         }
+        if not brief:
+            body["highlight"] = {**self.HIGHLIGHT, "fields": {name: {} for name in self._definition["text_fields"]}}
         sorting = self._definition["sorts"].get(sort)
         if sorting is None and (sort is not SortOrder.RELEVANCE or not text.strip()):
             sorting = self._definition["default_sort"]
         if sorting is not None:
             body["sort"] = sorting + ["_score"]
-        if self._definition["tag_aggregation"]:
+        if self._definition["tag_aggregation"] and not brief:
             body["aggs"] = {"tags": {"terms": {"field": "tags", "size": self.TAG_BUCKETS}}}
         return body
 
@@ -351,12 +359,12 @@ class SearchIndexAdapter:
 
     def _parse(self, response: Any) -> SearchHits:
         hits = response["hits"]["hits"]
-        total = response["hits"]["total"]
+        total = response["hits"].get("total")  # без підрахунку (коротка видача) рушій його не повертає
         buckets = (response.get("aggregations") or {}).get("tags", {}).get("buckets", [])
         return SearchHits(
             ids=tuple(hit["_id"] for hit in hits),
             snippets={hit["_id"]: self._parse_highlights(hit.get("highlight") or {}) for hit in hits},
-            total=total["value"] if isinstance(total, dict) else int(total),
+            total=len(hits) if total is None else total["value"] if isinstance(total, dict) else int(total),
             tag_counts={bucket["key"]: bucket["doc_count"] for bucket in buckets},
         )
 

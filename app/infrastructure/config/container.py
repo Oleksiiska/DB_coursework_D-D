@@ -787,7 +787,8 @@ class Container:
         view = GetAdventureActivityHandler(adapters.activity, adapters.likes, adapters.activity_buffer)
         buffered = self.buffered_counters
         return dict(
-            register=RegisterUserHandler(adapters.users, adapters.hasher, metrics=adapters.metrics),
+            register=RegisterUserHandler(adapters.users, adapters.hasher, metrics=adapters.metrics,
+                                         sessions=adapters.sessions),
             login=LoginHandler(adapters.users, adapters.hasher, adapters.sessions,
                                ttl_seconds=self._settings.auth_session_ttl_seconds, metrics=adapters.metrics),
             logout=LogoutHandler(adapters.sessions),

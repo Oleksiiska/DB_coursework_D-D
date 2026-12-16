@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import AsyncIterator, Generic, Sequence, TypeVar
@@ -185,13 +186,19 @@ class FakeSearchIndex:
         self._tag_counts = tag_counts or {}
         self.queries: list[str] = []
         self.specs: list[SearchSpecification] = []
+        self.briefs: list[bool] = []
         self.indexed: list[dict] = []
         self.deleted: list[str] = []
+        #: Затримка відповіді рушія — для перевірки одночасних запитів
+        self.delay = 0.0
 
-    async def search(self, text, spec, page, sort=SortOrder.RELEVANCE) -> SearchHits:
+    async def search(self, text, spec, page, sort=SortOrder.RELEVANCE, brief=False) -> SearchHits:
         self.queries.append(text)
         self.specs.append(spec)
-        return SearchHits(ids=self._ids, total=len(self._ids), tag_counts=dict(self._tag_counts))
+        self.briefs.append(brief)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return SearchHits(ids=self._ids, total=len(self._ids), tag_counts={} if brief else dict(self._tag_counts))
 
     async def index_many(self, documents: Sequence[dict]) -> int:
         self.indexed.extend(documents)
@@ -946,7 +953,7 @@ def user_use_cases(adventures=None, buffered: bool = False):
         state.users.users[user_id] = User(user_id=user_id, login=login, password_hash="plain$password123", role=role)
     view = GetAdventureActivityHandler(state.activity, state.likes, state.buffer)
     use_cases = dict(
-        register=RegisterUserHandler(state.users, state.hasher, metrics=state.metrics),
+        register=RegisterUserHandler(state.users, state.hasher, metrics=state.metrics, sessions=state.sessions),
         login=LoginHandler(state.users, state.hasher, state.sessions, metrics=state.metrics),
         logout=LogoutHandler(state.sessions),
         authenticate=AuthenticateHandler(state.sessions),

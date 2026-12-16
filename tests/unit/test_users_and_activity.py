@@ -93,6 +93,17 @@ async def test_failed_logins_are_limited() -> None:
         await cases["login"].handle(CredentialsDTO("nobody", "password123"))
 
 
+async def test_registration_clears_failed_logins_of_a_new_login() -> None:
+    """Спроби входу за логіном, якого ще не було, не блокують щойно
+    зареєстрованого користувача (спершу вхід admin, потім реєстрація)."""
+    cases, state = user_use_cases()
+    for _ in range(5):
+        with pytest.raises(AuthenticationRequired):
+            await cases["login"].handle(CredentialsDTO("dave", "password123"))
+    await cases["register"].handle(CredentialsDTO("dave", "password123"))
+    assert (await cases["login"].handle(CredentialsDTO("dave", "password123"))).user.login == "dave"
+
+
 async def test_require_distinguishes_guest_and_missing_right() -> None:
     cases, _ = user_use_cases()
     with pytest.raises(AuthenticationRequired):

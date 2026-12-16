@@ -382,3 +382,23 @@ def test_zone_condition_keeps_the_query_on_the_zone_shard() -> None:
         assert selected == [k for k in all_keys
                             if (zone.lower is None or k >= zone.lower) and (zone.upper is None or k < zone.upper)]
         assert zone.label == f"{selected[0]}–{selected[-1]}"
+
+
+async def test_pool_saturation_is_not_a_zone_outage() -> None:
+    """Під сотнями одночасних запитів процес не дочікується вільного з'єднання
+    в пулі: запит відмовляє (503), але розділ не блокується — він працює."""
+    from pymongo.errors import ExecutionTimeout, WaitQueueTimeoutError
+
+    repo, collection, health = partitioned(set())
+    adventure = _sample_in_every_zone()[0]
+    saturated = WaitQueueTimeoutError("Timed out while checking out a connection from connection pool. "
+                                      "maxPoolSize: 100, timeout: 3.0")
+    budget = ExecutionTimeout("operation would exceed time limit, remaining timeout:-0.05 <= network round trip time",
+                              50)
+    for error in (saturated, budget):
+        assert MongoCrudRepository.is_storage_failure(error) and MongoCrudRepository.is_local_overload(error)
+        repo._failed(_zone(adventure.adventure_id), error)
+        assert not health.is_blocked(_zone(adventure.adventure_id))
+    assert not MongoCrudRepository.is_local_overload(ConnectionFailure("shard2 unreachable"))
+    repo._failed("zone2", ConnectionFailure("shard2 unreachable"))
+    assert health.is_blocked("zone2")

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import logging
 import time
@@ -84,31 +86,64 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
         self._cache = cache
         self._metrics = metrics
         self._normalizer = normalizer
+        #: Промахи кешу, що зараз виконуються в цьому процесі: ключ → звернення до сховищ
+        self._inflight: dict[str, asyncio.Future] = {}
 
     async def handle(self, query: SearchQueryDTO) -> SearchResultDTO[TCard]:
         """Шаблонний метод: перевірка фільтрів → ключ кешу → кеш → індекс →
         пакетне читання документів → кеш → запис метрики.
 
-        При влучанні в кеш звернень до сховищ немає взагалі. Якщо після
-        нормалізації не лишилося жодного слова й фільтрів не задано,
-        відповідь порожня без звернення до рушія (п. 4.6).
+        При влучанні в кеш звернень до сховищ немає взагалі. Однакові
+        одночасні промахи кешу чекають на одне звернення до сховищ (об'єднання
+        запитів). Якщо після нормалізації не лишилося жодного слова й фільтрів
+        не задано, відповідь порожня без звернення до рушія (п. 4.6).
         """
         started = time.perf_counter()
         self._check_filters(query)
+        shared = False
         if self._normalizer.is_empty(query.raw_text) and query.filters.is_empty():
             result: SearchResultDTO[TCard] = SearchResultDTO(page=query.page.number, page_size=query.page.size)
         else:
             key = self._normalizer.cache_key(self.KIND, query.raw_text, query.filters, query.page, query.sort)
+            if query.brief:
+                key += ":brief"
             cached = await self._from_cache(key)
             if cached is not None:
                 result = cached
                 result.cache_hit = True
             else:
-                result = await self._from_storage(query)
-                if not result.unavailable:
-                    await self._to_cache(key, result)
+                result, shared = await self._load_once(key, query)
         result.latency_ms = round((time.perf_counter() - started) * 1000)
-        await self._record(query, result)
+        await self._record(query, result, shared)
+        return result
+
+    async def _load_once(self, key: str, query: SearchQueryDTO) -> tuple[SearchResultDTO[TCard], bool]:
+        """Промах кешу: перший запит іде до сховищ і кладе видачу в кеш, а
+        однакові запити, що надійшли, поки він виконується, чекають на його
+        результат. Без цього лавина однакових запитів — на старті навантаження
+        чи щойно минув термін кешу — іде в рушій стільки разів, скільки
+        запитів, і кожен із них повільніший (сценарій S5, підрозділ 5.4).
+        Кожен запит отримує власну копію видачі (час відповіді — свій)."""
+        loading = self._inflight.get(key)
+        shared = loading is not None
+        if loading is None:
+            loading = asyncio.ensure_future(self._load(key, query))
+            self._inflight[key] = loading
+
+            def forget(done: asyncio.Future, key: str = key) -> None:
+                if self._inflight.get(key) is done:
+                    del self._inflight[key]
+                if not done.cancelled():
+                    done.exception()  # помилку вже отримали ті, хто чекав
+
+            loading.add_done_callback(forget)
+        result = await asyncio.shield(loading)
+        return copy.copy(result), shared
+
+    async def _load(self, key: str, query: SearchQueryDTO) -> SearchResultDTO[TCard]:
+        result = await self._from_storage(query)
+        if not result.unavailable:
+            await self._to_cache(key, result)
         return result
 
     # --- змінний крок, що визначається підкласами ---
@@ -162,7 +197,7 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
         пакетне читання пропускає (п. 4.4.2).
         """
         text = self._normalizer.search_text(query.raw_text)
-        hits = await self._index.search(text, query.filters, query.page, query.sort)
+        hits = await self._index.search(text, query.filters, query.page, query.sort, brief=query.brief)
         unavailable: list[str] = []
         partitions: list[str] = []
         try:
@@ -185,7 +220,7 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
             unavailable_partitions=partitions,
         )
 
-    async def _record(self, query: SearchQueryDTO, result: SearchResultDTO[TCard]) -> None:
+    async def _record(self, query: SearchQueryDTO, result: SearchResultDTO[TCard], shared: bool = False) -> None:
         """Запис у журнал запитів — живить панель моніторингу."""
         entry = SearchLogEntry.from_result(
             query_id=str(uuid.uuid4()),
@@ -199,9 +234,10 @@ class CachedSearchHandler(ABC, Generic[TEntity, TCard]):
             created_at=datetime.now(timezone.utc),
         )
         log.info(
-            "%s «%s» — %s, %s, %d мс, кеш: %s",
+            "%s «%s» — %s, %s, %d мс, кеш: %s%s",
             self.KIND.plural, query.raw_text, entry.status.value, _results(result.total),
             result.latency_ms, "так" if result.cache_hit else "ні",
+            " (спільне звернення з однаковим запитом)" if shared else "",
         )
         if result.latency_ms > self.SLOW_QUERY_MS:
             log.warning("%s «%s»: запит повільніший за %d мс — %d мс",

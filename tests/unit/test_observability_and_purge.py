@@ -131,6 +131,52 @@ def test_levels_change_on_the_fly_and_return_to_configuration(stream_handler) ->
     assert logging.getLogger("db").level == logging.INFO  # рівень із конфігурації
 
 
+def test_clean_stop_marks_the_process_stopped_once(stream_handler) -> None:
+    handler, client = stream_handler
+    handler._sync_levels()
+    assert "stopped" not in json.loads(client.processes["ingest-worker-a"])
+    handler.close()
+    handler.close()  # atexit і logging.shutdown закривають обробник двічі
+    signal = json.loads(client.processes["ingest-worker-a"])
+    assert signal["stopped"] is True and signal["started"] <= signal["seen"]
+
+
+class _AsyncProcesses:
+    def __init__(self, entries: dict[str, dict]) -> None:
+        self.entries = {name: json.dumps(info) for name, info in entries.items()}
+
+    async def hgetall(self, key):
+        return {name.encode(): value.encode() for name, value in self.entries.items()}
+
+    async def hdel(self, key, name):
+        self.entries.pop(name, None)
+
+
+async def test_replaced_instances_are_hidden_and_silent_ones_stay_visible() -> None:
+    """Перестворений контейнер — нове ім'я вузла: старий екземпляр, що змовк до
+    старту нового, замінено (не показується); змовклий серед живих, які
+    стартували раніше, — збій (червоний); штатно зупинений — сірий."""
+    import time as clock
+
+    from app.infrastructure.observability.log_stream import RedisLogJournal
+
+    now = clock.time()
+    client = _AsyncProcesses({
+        "generator-old": {"host": "old", "started": now - 7200, "seen": now - 3600},          # замінений
+        "generator-new": {"host": "new", "started": now - 600, "seen": now - 1},
+        "ingest-worker-a": {"host": "a", "started": now - 7200, "seen": now - 2},
+        "ingest-worker-b": {"host": "b", "started": now - 7200, "seen": now - 300},           # упав серед живих
+        "ingest-worker-c": {"host": "c", "started": now - 7200, "seen": now - 900, "stopped": True},
+        "csv-loader": {"host": "x", "started": now - 400, "seen": now - 84, "stopped": True},
+    })
+    processes = {p["process"]: p for p in await RedisLogJournal(client).processes()}
+    assert "generator-old" not in processes and "generator-old" not in client.entries
+    assert processes["generator-new"]["alive"] and processes["generator-new"]["role"] == "generator"
+    assert not processes["ingest-worker-b"]["alive"] and not processes["ingest-worker-b"]["stopped"]
+    assert processes["ingest-worker-c"]["stopped"] and processes["ingest-worker-c"]["role"] == "ingest-worker"
+    assert processes["csv-loader"]["stopped"] and processes["csv-loader"]["role"] == "csv-loader"
+
+
 def test_redis_client_records_do_not_feed_back(stream_handler) -> None:
     handler, client = stream_handler
     logging.getLogger("redis.connection").warning("reconnect")

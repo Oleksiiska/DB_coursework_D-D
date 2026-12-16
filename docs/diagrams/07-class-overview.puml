@@ -11,7 +11,7 @@ skinparam HeaderFontSize 10
 hide empty members
 
 header
-станом на 14.12.2026 · побудовано з вихідного коду
+станом на 16.12.2026 · побудовано з вихідного коду
 endheader
 
 skinparam nodesep 18
@@ -75,7 +75,7 @@ interface LikeRepository <<вихідний порт>> #D2EADF {
   +delete_all(): int
 }
 interface SearchIndex <<вихідний порт>> #D2EADF {
-  +search(text, spec, page, sort): SearchHits
+  +search(text, spec, page, sort, brief): SearchHits
   +index_many(documents): int
   +delete(document_id): bool
 }
