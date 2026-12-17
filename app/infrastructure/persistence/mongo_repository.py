@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Generic, Sequence, T
 
 from app.domain.entities import Adventure, Encounter, Monster, PlayerCharacter
 from app.domain.errors import PartialRead, PartialWrite, StorageUnavailable
+from app.domain.services import ShardKeyService
 from app.domain.values import (
     PLAY_TIERS,
     PRIMARY_PARTITION,
@@ -28,9 +29,11 @@ from app.domain.values import (
     NicheStats,
     PurgeCriteria,
     ReadSnapshot,
+    RelocationOutcome,
     SearchSpecification,
     ZoneBounds,
     ZonePartial,
+    zone_partition,
 )
 from app.infrastructure.persistence.orm.mapper import DocumentMapper
 
@@ -48,6 +51,18 @@ def _deadline(seconds: float | None) -> Any:
     import pymongo
 
     return contextlib.nullcontext() if seconds is None else pymongo.timeout(seconds)
+
+
+def _server_host(info: Any) -> str | None:
+    """«вузол:порт» з serverInfo плану explain."""
+    if not isinstance(info, dict) or not info.get("host"):
+        return None
+    return f"{info['host']}:{info['port']}" if info.get("port") else str(info["host"])
+
+
+def _version(document: dict[str, Any]) -> int:
+    """Версія документа (provenance.version) — правило версій запису (п. 4.4)."""
+    return int((document.get("provenance") or {}).get("version") or 0)
 
 
 class MongoCrudRepository(Generic[T]):
@@ -74,6 +89,13 @@ class MongoCrudRepository(Generic[T]):
     шард) і записується паралельно частинами; недоступний розділ не
     зупиняє запису в решту, а ключі його документів повертаються у
     винятку PartialWrite для відкладеного запису (п. 4.4).
+
+    Колекції пригод композиційний корінь передає ще й службу ключа
+    розподілу (`shard_keys`): тоді документи недоступної зони можна
+    тимчасово розмістити в живих зонах (`add_relocated`) — з детермінованим
+    ключем тимчасового розміщення й позначкою `relocated` домашньої зони, — а
+    читання за ключем шукає документ і там, якщо вдома його немає або домашня
+    зона недоступна. Повертає документи додому `return_relocated` (п. 4.4).
     """
 
     #: Поле ключа розподілу в документі
@@ -95,6 +117,10 @@ class MongoCrudRepository(Generic[T]):
     #: недоступним (п. 4.4): без межі маршрутизатор чекав би на вимкнений шард до 20 с
     WRITE_TIMEOUT_SECONDS = 10.0
     READ_TIMEOUT_SECONDS = 3.0
+    #: Позначка тимчасово розміщеного документа: {"zone": домашня зона,
+    #: "home_key": домашній shard_key, "at": час розміщення}; за полем "zone" —
+    #: частковий індекс relocated_zone (лише такі документи, модель ODM)
+    RELOCATED_FIELD = "relocated"
 
     def __init__(
         self,
@@ -105,6 +131,7 @@ class MongoCrudRepository(Generic[T]):
         shard_key_of: Callable[[str], str] | None = None,
         partition_of: Callable[[str], str] | None = None,
         health: Any = None,
+        shard_keys: ShardKeyService | None = None,
     ) -> None:
         self._client = client
         self._collection = collection
@@ -112,6 +139,8 @@ class MongoCrudRepository(Generic[T]):
         self._documents = client[database][collection]
         self._shard_key_of = shard_key_of
         self._partition_of = partition_of
+        #: Служба ключа розподілу — лише колекції з перерозподілом записів (пригоди)
+        self._shard_keys = shard_keys if shard_key_of is not None else None
         #: Запобіжник розділів (PartitionHealth); None — без нього
         self._health = health
         self._reads = itertools.count(1)
@@ -206,8 +235,15 @@ class MongoCrudRepository(Generic[T]):
     # --- читання ---
 
     async def get(self, entity_id: str) -> T | None:
+        """Документ за ключем — точковим запитом на шард його зони. Якщо зона
+        недоступна або документа вдома немає, а колекція знає перерозподіл, —
+        ще й пошук тимчасово розміщеної копії в живих зонах (п. 4.4)."""
         partition = self._partition(entity_id)
-        self._check_blocked((partition,))
+        if self._health is not None and self._health.is_blocked(partition):
+            relocated = await self._find_relocated([entity_id])
+            if relocated:
+                return relocated[0]
+            self._check_blocked((partition,))
         try:
             with _deadline(self.READ_TIMEOUT_SECONDS if self._health is not None else None):
                 document = await self._documents.find_one(self._by_id(entity_id))
@@ -215,10 +251,16 @@ class MongoCrudRepository(Generic[T]):
             if not self.is_storage_failure(error):
                 raise
             self._failed(partition, error)
+            relocated = await self._find_relocated([entity_id])
+            if relocated:
+                return relocated[0]
             raise StorageUnavailable(f"{self._collection}: розділ {partition} недоступний: {error}",
                                      (partition,)) from error
         self._succeeded(partition)
-        return None if document is None else self._mapper.to_entity(document)
+        if document is None:
+            relocated = await self._find_relocated([entity_id])
+            return relocated[0] if relocated else None
+        return self._mapper.to_entity(document)
 
     async def get_many(self, entity_ids: Sequence[str]) -> list[T]:
         """Пакетне читання зі збереженням порядку ключів після пошуку.
@@ -252,8 +294,11 @@ class MongoCrudRepository(Generic[T]):
                     self._succeeded(partition)
                 if log.isEnabledFor(logging.DEBUG):
                     await self._debug_read("get_many", query, len(found), started)
-                by_id = {d["_id"]: d for d in found}
-                return [self._mapper.to_entity(by_id[i]) for i in ids if i in by_id]
+                by_id = {d["_id"]: self._mapper.to_entity(d) for d in found}
+                missing = [i for i in ids if i not in by_id]
+                if missing and self._shard_keys is not None:
+                    by_id.update((self._entity_id(e), e) for e in await self._find_relocated(missing))
+                return [by_id[i] for i in ids if i in by_id]
         return await self._get_many_by_partition(ids, partitions, blocked)
 
     async def _get_many_by_partition(self, ids: list[str], partitions: dict[str, str], blocked: set[str]) -> list[T]:
@@ -276,20 +321,75 @@ class MongoCrudRepository(Generic[T]):
             return documents
 
         outcomes = await asyncio.gather(*(read(p, keys) for p, keys in groups.items()))
-        by_id: dict[str, dict] = {}
+        by_id: dict[str, T] = {}
         failed: dict[str, BaseException] = {}
         for (partition, _), outcome in zip(groups.items(), outcomes):
             if isinstance(outcome, BaseException):
                 failed[partition] = outcome
             else:
-                by_id.update((d["_id"], d) for d in outcome)
-        found = [self._mapper.to_entity(by_id[i]) for i in ids if i in by_id]
-        if not failed:
+                by_id.update((d["_id"], self._mapper.to_entity(d)) for d in outcome)
+        if self._shard_keys is not None:
+            # документи недоступних зон, записані вже під час недоступності, лежать у живих зонах
+            absent = [i for i in ids if i not in by_id]
+            if absent:
+                by_id.update((self._entity_id(e), e) for e in await self._find_relocated(absent))
+        found = [by_id[i] for i in ids if i in by_id]
+        missing = [i for i in ids if partitions[i] in failed and i not in by_id]
+        if not missing:
             return found
-        missing = [i for i in ids if partitions[i] in failed]
-        names = tuple(sorted(failed))
+        names = tuple(sorted({partitions[i] for i in missing}))
         raise PartialRead(f"{self._collection}: недоступні розділи {', '.join(names)}: "
                           f"не прочитано {len(missing)} з {len(ids)}", found, missing, names)
+
+    def _entity_id(self, entity: T) -> str:
+        return str(self._mapper.to_document(entity)["_id"])
+
+    # --- тимчасово розміщені документи (перерозподіл записів, п. 4.4) ---
+
+    def _relocation_keys(self, entity_id: str) -> dict[str, str]:
+        """Розділ → ключ тимчасового розміщення документа в кожній іншій зоні."""
+        assert self._shard_keys is not None and self._shard_key_of is not None
+        keys = self._shard_keys.relocation_keys(self._shard_key_of(entity_id))
+        return {zone_partition(zone): key for zone, key in keys.items()}
+
+    def _blocked(self, partition: str) -> bool:
+        return self._health is not None and self._health.is_blocked(partition)
+
+    async def _find_relocated(self, entity_ids: Sequence[str]) -> list[T]:
+        """Тимчасово розміщені копії документів у живих зонах: точкові запити
+        за детермінованими ключами розміщення, окремо в кожну зону, тож
+        недоступна зона не зупиняє решти. Колекція без перерозподілу — []."""
+        if self._shard_keys is None or not entity_ids:
+            return []
+        groups: dict[str, tuple[list[str], set[str]]] = {}
+        for entity_id in entity_ids:
+            for partition, key in self._relocation_keys(entity_id).items():
+                if self._blocked(partition):
+                    continue
+                ids, keys = groups.setdefault(partition, ([], set()))
+                ids.append(entity_id)
+                keys.add(key)
+
+        async def read(partition: str, ids: list[str], keys: set[str]) -> list[dict]:
+            query = {"_id": {"$in": ids}, self.SHARD_KEY_FIELD: {"$in": sorted(keys)}}
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS):
+                    return await self._documents.find(query).to_list()
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(partition, error)
+                return []
+
+        found = await asyncio.gather(*(read(p, ids, keys) for p, (ids, keys) in groups.items()))
+        best: dict[str, dict] = {}
+        for document in (d for part in found for d in part):
+            known = best.get(document["_id"])
+            if known is None or _version(document) > _version(known):
+                best[document["_id"]] = document
+        # сутність — та сама, що вдома: з домашнім ключем розподілу, без позначки розміщення
+        return [self._mapper.to_entity({**document, self.SHARD_KEY_FIELD: self._shard_key_of(str(document["_id"]))})
+                for document in best.values()]
 
     async def _debug_read(self, operation: str, query: dict[str, Any], count: int, started: float) -> None:
         """Тривалість читання; для шардованої колекції кожне соте — з explain."""
@@ -431,7 +531,38 @@ class MongoCrudRepository(Generic[T]):
 
     async def delete(self, entity_id: str) -> bool:
         result = await self._documents.delete_one(self._by_id(entity_id))
-        return result.deleted_count == 1
+        removed = result.deleted_count == 1
+        if self._shard_keys is not None:
+            removed = await self._delete_relocated([entity_id]) > 0 or removed
+        return removed
+
+    async def _delete_relocated(self, entity_ids: Sequence[str]) -> int:
+        """Тимчасово розміщені копії документів, що видаляються: інакше копія
+        повернулася б додому вже після видалення. Окремо в кожну зону; зону,
+        що не відповідає, пропущено з попередженням (її копія, якщо є, повернеться
+        додому, і видалення доведеться повторити)."""
+        groups: dict[str, set[str]] = {}
+        for entity_id in entity_ids:
+            for partition, key in self._relocation_keys(entity_id).items():
+                groups.setdefault(partition, set()).add(key)
+        removed = 0
+        for partition, keys in sorted(groups.items()):
+            if self._blocked(partition):
+                log.warning("%s: копії перерозподілу в %s не перевірено — розділ недоступний", self._collection, partition)
+                continue
+            try:
+                with _deadline(self.WRITE_TIMEOUT_SECONDS if self._health is not None else None):
+                    result = await self._documents.delete_many({
+                        "_id": {"$in": list(entity_ids)}, self.SHARD_KEY_FIELD: {"$in": sorted(keys)},
+                        self.RELOCATED_FIELD: {"$exists": True}})
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(partition, error)
+                log.warning("%s: копії перерозподілу в %s не видалено: %s", self._collection, partition, error)
+                continue
+            removed += result.deleted_count
+        return removed
 
     async def count(self, spec: SearchSpecification | None = None) -> int:
         query = {} if spec is None or spec.is_empty() else self._build_query(spec)
@@ -513,7 +644,10 @@ class MongoCrudRepository(Generic[T]):
         if not keys:
             return 0
         result = await self._documents.delete_many(self._by_ids(list(keys)))
-        return result.deleted_count
+        removed = result.deleted_count
+        if self._shard_keys is not None:
+            removed += await self._delete_relocated(list(keys))
+        return removed
 
     async def delete_all(self) -> int:
         result = await self._documents.delete_many({})
@@ -650,6 +784,155 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
 
         return dict(await asyncio.gather(*(one(zone) for zone in zones)))
 
+    # --- перерозподіл записів недоступної зони між живими (п. 4.4) ---
+
+    async def add_relocated(self, entities: Sequence[Adventure]) -> RelocationOutcome:
+        """Пригоди недоступних зон — у живі зони: кожна отримує ключ розподілу
+        тимчасового розміщення (той самий кошик відносно початку зони) і позначку
+        домашньої зони. Документи однієї недоступної зони рівномірно діляться між
+        живими (за номером кошика). Частина, яку не вдалося записати, повертається
+        в `failed_keys` — для відкладеного запису, як і без перерозподілу."""
+        if not entities:
+            return RelocationOutcome()
+        if self._shard_keys is None or self._shard_key_of is None:
+            raise RuntimeError(f"{self._collection}: перерозподіл записів не налаштовано")
+        keys = self._shard_keys
+        available = [zone for zone in range(keys.shard_count) if not self._blocked(zone_partition(zone))]
+        now = datetime.now(timezone.utc)
+        groups: dict[str, list[dict]] = {}
+        homes: dict[str, str] = {}
+        failed: list[str] = []
+        for entity in entities:
+            document = self._mapper.to_document(entity)
+            entity_id = str(document["_id"])
+            home_key = self._shard_key_of(entity_id)
+            homes[entity_id] = zone_partition(keys.zone_of_key(home_key))
+            target = keys.relocation_target(home_key, available)
+            if target is None:
+                failed.append(entity_id)
+                continue
+            document[self.SHARD_KEY_FIELD] = keys.relocation_keys(home_key)[target]
+            document[self.RELOCATED_FIELD] = {"zone": homes[entity_id], "home_key": home_key, "at": now}
+            groups.setdefault(zone_partition(target), []).append(document)
+
+        async def write(partition: str, part: list[dict]) -> int | BaseException:
+            try:
+                with _deadline(self.WRITE_TIMEOUT_SECONDS if self._health is not None else None):
+                    saved = await self._write(part)
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(partition, error)
+                return error
+            self._succeeded(partition)
+            return saved
+
+        outcomes = await asyncio.gather(*(write(p, part) for p, part in groups.items()))
+        saved = 0
+        targets: dict[str, str] = {}
+        for (partition, part), outcome in zip(groups.items(), outcomes):
+            ids = [str(document["_id"]) for document in part]
+            if isinstance(outcome, BaseException):
+                failed.extend(ids)
+            else:
+                saved += outcome
+                targets.update((entity_id, partition) for entity_id in ids)
+        if targets:
+            flows: dict[tuple[str, str], int] = {}
+            for entity_id, partition in targets.items():
+                flows[(homes[entity_id], partition)] = flows.get((homes[entity_id], partition), 0) + 1
+            log.info("%s: перерозподіл — %s", self._collection,
+                     ", ".join(f"{home} → {target}: {count}" for (home, target), count in sorted(flows.items())))
+        return RelocationOutcome(saved=saved, targets=targets, failed_keys=tuple(failed),
+                                 partitions=tuple(sorted({homes[entity_id] for entity_id in failed})))
+
+    async def return_relocated(self, zone: ZoneBounds, limit: int) -> int:
+        """Тимчасово розміщені пригоди зони `zone` — додому: порція з живих зон
+        (частковий індекс relocated_zone), запис із домашнім ключем за правилом
+        версій, перевірка, що документи справді вдома, і лише тоді — вилучення
+        копій. Збій посередині лишає документ в обох місцях, а не в жодному:
+        повторний крок повторить запис (ідемпотентний) і доприбирає копії."""
+        if self._shard_keys is None or limit <= 0:
+            return 0
+        home = zone_partition(zone.index)
+        self._check_blocked((home,))
+        marker = f"{self.RELOCATED_FIELD}.zone"
+        documents: list[dict] = []
+        for source in self._shard_keys.zones():
+            if source.index == zone.index or self._blocked(zone_partition(source.index)) or len(documents) >= limit:
+                continue
+            query: dict[str, Any] = {marker: home}
+            condition = self.zone_condition(source.lower, source.upper)
+            if condition:
+                query[self.SHARD_KEY_FIELD] = condition
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS):
+                    documents += await self._documents.find(query).limit(limit - len(documents)).to_list()
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                self._failed(zone_partition(source.index), error)
+        if not documents:
+            return 0
+        homecoming = []
+        for document in documents:
+            copy = {name: value for name, value in document.items() if name != self.RELOCATED_FIELD}
+            copy[self.SHARD_KEY_FIELD] = document[self.RELOCATED_FIELD]["home_key"]
+            homecoming.append(copy)
+        ids = sorted({str(document["_id"]) for document in documents})
+        try:
+            with _deadline(self.WRITE_TIMEOUT_SECONDS):
+                await self._write(homecoming)
+                stored = await self._documents.find(
+                    {"_id": {"$in": ids}, self.SHARD_KEY_FIELD: {"$in": sorted({d[self.SHARD_KEY_FIELD] for d in homecoming})}},
+                    {"_id": 1}).to_list()
+        except Exception as error:
+            if not self.is_storage_failure(error):
+                raise
+            self._failed(home, error)
+            raise StorageUnavailable(f"{self._collection}: {home}: тимчасово розміщені документи не повернуто: {error}",
+                                     (home,)) from error
+        self._succeeded(home)
+        at_home = {str(document["_id"]) for document in stored}
+        moved = [document for document in documents if str(document["_id"]) in at_home]
+        if moved:
+            with _deadline(self.WRITE_TIMEOUT_SECONDS):
+                await self._documents.delete_many({
+                    "_id": {"$in": sorted({str(d["_id"]) for d in moved})},
+                    self.SHARD_KEY_FIELD: {"$in": sorted({d[self.SHARD_KEY_FIELD] for d in moved})},
+                    marker: home})
+        log.info("%s: %d тимчасово розміщених пригод повернуто в %s", self._collection, len(moved), home)
+        return len(moved)
+
+    async def count_relocated(self, zones: Sequence[ZoneBounds]) -> dict[str, int]:
+        """Тимчасово розміщені пригоди в зонах `zones` за домашніми зонами —
+        окремим запитом у кожну зону (частковий індекс relocated_zone), тож
+        недоступна зона не зупиняє решти й просто не входить у підрахунок."""
+        if self._shard_keys is None:
+            return {}
+        marker = f"{self.RELOCATED_FIELD}.zone"
+
+        async def one(zone: ZoneBounds) -> list[dict]:
+            match: dict[str, Any] = {marker: {"$exists": True}}
+            condition = self.zone_condition(zone.lower, zone.upper)
+            if condition:
+                match[self.SHARD_KEY_FIELD] = condition
+            pipeline = [{"$match": match}, {"$group": {"_id": f"${marker}", "n": {"$sum": 1}}}]
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS):
+                    cursor = await self._documents.aggregate(pipeline)
+                    return await cursor.to_list()
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                return []
+
+        counts: dict[str, int] = {}
+        for rows in await asyncio.gather(*(one(zone) for zone in zones)):
+            for row in rows:
+                counts[str(row["_id"])] = counts.get(str(row["_id"]), 0) + int(row["n"])
+        return dict(sorted(counts.items()))
+
     async def count_in_zones(self, bounds: Sequence[tuple[str | None, str | None]]) -> list[int]:
         """Точні кількості за зонами для перевірки рівномірності (розділ 6):
         countDocuments за діапазоном shard_key зони (zone_condition) —
@@ -775,9 +1058,11 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         groups, total = self._niche_groups(documents)
         shards = self._plan_shards(plan)
         shard = ", ".join(shards) if shards else None
-        log.debug("%s.niche_partial зона %d (%s) → %s: %d док., %d груп — %d мс", self._collection,
-                  zone.index + 1, zone.label, shard or "?", total, len(groups), elapsed)
-        return ZonePartial(zone=zone, groups=groups, documents=total, shard=shard, elapsed_ms=elapsed)
+        hosts = self._plan_hosts(plan)
+        host = ", ".join(hosts[name] for name in shards if name in hosts) or None
+        log.debug("%s.niche_partial зона %d (%s) → %s (%s): %d док., %d груп — %d мс", self._collection,
+                  zone.index + 1, zone.label, shard or "?", host or "?", total, len(groups), elapsed)
+        return ZonePartial(zone=zone, groups=groups, documents=total, shard=shard, elapsed_ms=elapsed, host=host)
 
     async def niche_merged(
         self,
@@ -930,15 +1215,20 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
         return await cursor.to_list()
 
     async def _niche_plan(self, pipeline: list[dict[str, Any]]) -> dict:
-        """План запиту без виконання (queryPlanner): на які шарди його надіслано
-        і як маршрутизатор поділив конвеєр. Діагностика не зупиняє запит."""
+        """План запиту без виконання (queryPlanner): на які шарди його надіслано,
+        які вузли їхніх наборів реплік обрав маршрутизатор і як він поділив
+        конвеєр. План запитується з тією самою перевагою читання, що й сам запит
+        (з наборами реплік — вторинні вузли), тож показує, звідки читає аналітика.
+        Діагностика не зупиняє запит."""
         from pymongo.errors import PyMongoError
 
         request: dict[str, Any] = {"aggregate": self._collection, "pipeline": pipeline, "cursor": {}}
         if self._natural_hint:
             request["hint"] = {"$natural": 1}
+        options = {"read_preference": self.analytics_read_preference} if self.analytics_read_preference else {}
         try:
-            return await self._documents.database.command({"explain": request, "verbosity": "queryPlanner"})
+            return await self._documents.database.command({"explain": request, "verbosity": "queryPlanner"},
+                                                          **options)
         except PyMongoError as error:
             log.debug("%s: explain недоступний: %s", self._collection, self._brief(error))
             return {}
@@ -988,6 +1278,26 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
             return tuple(sorted(shards))
         winning = (plan.get("queryPlanner") or {}).get("winningPlan") or {}
         return tuple(sorted(s["shardName"] for s in winning.get("shards") or [] if s.get("shardName")))
+
+    @staticmethod
+    def _plan_hosts(plan: dict) -> dict[str, str]:
+        """Вузол кожного шарда з плану explain («mongo-shard-1b:27018»): поле host
+        розділу шарда, а в однофазному плані — serverInfo вузла."""
+        hosts: dict[str, str] = {}
+        shards = plan.get("shards")
+        if isinstance(shards, dict):
+            for name, part in shards.items():
+                if isinstance(part, dict):
+                    host = part.get("host") or _server_host(part.get("serverInfo"))
+                    if host:
+                        hosts[str(name)] = str(host)
+            return hosts
+        winning = (plan.get("queryPlanner") or {}).get("winningPlan") or {}
+        for part in winning.get("shards") or []:
+            host = part.get("host") or _server_host(part.get("serverInfo"))
+            if part.get("shardName") and host:
+                hosts[str(part["shardName"])] = str(host)
+        return hosts
 
     @staticmethod
     def _stage_names(stages: Sequence[dict] | None) -> tuple[str, ...]:

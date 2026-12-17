@@ -9,12 +9,19 @@ import logging
 import random
 import time
 from collections import defaultdict
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Sequence, TypeVar
 
+from app.domain.errors import StorageUnavailable
 from app.domain.values import DocumentKind
 from app.infrastructure.persistence.orm.graph import NODE_MODELS, AuthorNode, MonsterNode
 
 log = logging.getLogger("db.neo4j")
+
+R = TypeVar("R")
+
+#: Розділ, який називає StorageUnavailable графового сховища: за ним відповідь
+#: 503 пояснює читачеві, що недоступне саме графове сховище (рекомендації, зв'язки)
+GRAPH_PARTITION = "graph"
 
 #: Ідемпотентне оновлення вузлів і ребер пакетом за видом документа. Ребро
 #: до ще не записаного документа створює вузол лише з ідентифікатором, а
@@ -212,6 +219,9 @@ class GraphAdapter:
     DEADLOCK_CODE = "Neo.TransientError.Transaction.DeadlockDetected"
     #: Видалення великими обсягами — частинами у власних транзакціях
     DELETE_CHUNK = 10_000
+    #: Межа часу читання (обходи, OGM): недоступне сховище чи зависле з'єднання —
+    #: відповідь 503 з поясненням, а не очікування драйвера без кінця
+    READ_TIMEOUT_SECONDS = 20.0
 
     def __init__(self, driver: Any, database: str = "neo4j", metrics: Any = None) -> None:
         self._driver = driver
@@ -245,6 +255,41 @@ class GraphAdapter:
         for line in report.getvalue().splitlines():
             log.debug("схема графа: %s", line)
 
+    async def _guarded(self, what: str, operation: Callable[[], Awaitable[R]]) -> R:
+        """Читання з межею часу; збій з'єднання зі сховищем (недоступне, сеанс
+        обірвано, тайм-аут) — StorageUnavailable розділу «graph», тобто відповідь
+        503 зі словами для читача, а не 500. Помилки запиту піднімаються як є."""
+        try:
+            return await asyncio.wait_for(operation(), self.READ_TIMEOUT_SECONDS)
+        except Exception as error:
+            if not self.is_unavailable(error):
+                raise
+            raise StorageUnavailable(f"граф: {what}: {type(error).__name__}: {str(error)[:200]}",
+                                     (GRAPH_PARTITION,)) from error
+
+    @staticmethod
+    def is_unavailable(error: BaseException) -> bool:
+        """Сховище недоступне, а не запит помилковий: немає з'єднання, сеанс
+        обірвано, тайм-аут (зокрема очікування з'єднання з пулу), ім'я вузла не
+        розв'язується. Останнє — звична картина зупиненого контейнера: Docker
+        прибирає його ім'я з DNS мережі, і драйвер кидає ValueError «Cannot
+        resolve address neo4j:7687» з причиною socket.gaierror. Тож перевіряється
+        й ланцюжок причин: драйвер загортає мережеву помилку у власну."""
+        from neo4j.exceptions import DriverError, ServiceUnavailable, SessionExpired
+
+        current: BaseException | None = error
+        for _ in range(6):
+            if current is None:
+                break
+            if isinstance(current, (ServiceUnavailable, SessionExpired, OSError, asyncio.TimeoutError, TimeoutError)):
+                return True
+            if isinstance(current, DriverError) and "Timeout" in type(current).__name__:
+                return True
+            if isinstance(current, ValueError) and "resolve address" in str(current):
+                return True
+            current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+        return False
+
     async def similar_adventures(self, adventure_id: str, limit: int = 10) -> list[str]:
         """Обхід через спільні теги та монстрів із ранжуванням."""
         records = await self._read(SIMILAR_QUERY, id=adventure_id, limit=limit,
@@ -253,24 +298,32 @@ class GraphAdapter:
 
     async def adventures_with_monster(self, monster_id: str, limit: int = 20) -> list[tuple[str, str]]:
         """Пригоди з монстром — обхід ребра FEATURES засобами OGM, перші за ключем."""
-        await self._ogm()
-        started = time.perf_counter()
-        monster = await MonsterNode.nodes.get_or_none(monster_id=monster_id)
-        if monster is None:
-            return []
-        page = await monster.featured_in.order_by("adventure_id").get_item(slice(0, limit))
-        nodes = await page.all()
-        log.debug("OGM: пригоди з монстром %s — %d, %.0f мс", monster_id, len(nodes),
-                  (time.perf_counter() - started) * 1000)
-        return [(node.adventure_id, node.title or node.adventure_id) for node in nodes]
+
+        async def read() -> list[tuple[str, str]]:
+            await self._ogm()
+            started = time.perf_counter()
+            monster = await MonsterNode.nodes.get_or_none(monster_id=monster_id)
+            if monster is None:
+                return []
+            page = await monster.featured_in.order_by("adventure_id").get_item(slice(0, limit))
+            nodes = await page.all()
+            log.debug("OGM: пригоди з монстром %s — %d, %.0f мс", monster_id, len(nodes),
+                      (time.perf_counter() - started) * 1000)
+            return [(node.adventure_id, node.title or node.adventure_id) for node in nodes]
+
+        return await self._guarded("пригоди з монстром", read)
 
     async def co_authors(self, author_id: str) -> list[str]:
         """Співавтори — обхід ребра CO_AUTHOR (без напрямку) засобами OGM."""
-        await self._ogm()
-        author = await AuthorNode.nodes.get_or_none(author_id=author_id)
-        if author is None:
-            return []
-        return sorted({other.author_id for other in await author.co_authors.all()})
+
+        async def read() -> list[str]:
+            await self._ogm()
+            author = await AuthorNode.nodes.get_or_none(author_id=author_id)
+            if author is None:
+                return []
+            return sorted({other.author_id for other in await author.co_authors.all()})
+
+        return await self._guarded("співавтори", read)
 
     async def seen_together(self, monster_id: str, limit: int = 10) -> list[tuple[str, int]]:
         """Обхід на дві ланки через вузли зустрічей, ранжування за
@@ -354,7 +407,7 @@ class GraphAdapter:
 
     async def _run_write(self, kind: str, work: Any) -> Any:
         """Явна транзакція запису з повтором тимчасових помилок рушія."""
-        from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
+        from neo4j.exceptions import TransientError
 
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             try:
@@ -378,8 +431,12 @@ class GraphAdapter:
                 log.warning("граф: %s — %s, повтор %d з %d через %.2f с", kind,
                             "взаємоблокування" if deadlock else error.code, attempt, self.MAX_ATTEMPTS - 1, delay)
                 await asyncio.sleep(delay)
-            except (ServiceUnavailable, SessionExpired) as error:
-                raise ConnectionError(f"граф: {kind}: {error}") from error
+            except Exception as error:
+                # немає з'єднання, сеанс обірвано, ім'я вузла не розв'язується (контейнер
+                # зупинено) — розділ «graph» недоступний; помилка запиту піднімається як є
+                if not self.is_unavailable(error):
+                    raise
+                raise StorageUnavailable(f"граф: {kind}: {error}", (GRAPH_PARTITION,)) from error
         raise AssertionError("недосяжно")
 
     @staticmethod
@@ -458,8 +515,8 @@ class GraphAdapter:
         from neo4j import RoutingControl
 
         started = time.perf_counter()
-        result = await self._driver.execute_query(
+        result = await self._guarded("читання", lambda: self._driver.execute_query(
             query, parameters_=parameters, routing_=RoutingControl.READ, database_=self._database
-        )
+        ))
         log.debug("%s — %.0f мс", " ".join(query.split())[:60], (time.perf_counter() - started) * 1000)
         return list(result.records)

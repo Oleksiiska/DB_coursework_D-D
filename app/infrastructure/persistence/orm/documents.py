@@ -163,11 +163,16 @@ class AdventureDocument(Document):
 
     class Settings:
         name = "adventures"
-        #: Роботи автора за роком, видача за тегом і світом (таблиця 4.7)
+        #: Роботи автора за роком, видача за тегом і світом (таблиця 4.7); частковий
+        #: індекс relocated_zone — лише тимчасово розміщені пригоди недоступної зони
+        #: (п. 4.4): повернення додому й підрахунок знаходять їх без перегляду колекції.
+        #: Поле relocated моделлю не описується — читання його пропускає (extra="ignore")
         indexes = [
             IndexModel([("author_ids", ASCENDING), ("published_year", DESCENDING)]),
             IndexModel([("tags", ASCENDING)]),
             IndexModel([("setting_id", ASCENDING)]),
+            IndexModel([("relocated.zone", ASCENDING)], name="relocated_zone",
+                       partialFilterExpression={"relocated.zone": {"$exists": True}}),
         ]
 
 

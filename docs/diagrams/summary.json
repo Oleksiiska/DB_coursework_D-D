@@ -1,31 +1,31 @@
 {
   "modules": 108,
   "groups": 28,
-  "classes": 411,
+  "classes": 416,
   "classes_by_kind": {
     "adapter": 85,
     "config": 4,
-    "controller": 28,
+    "controller": 29,
     "dto": 66,
     "entity": 19,
     "enum": 14,
     "error": 16,
-    "handler": 41,
-    "inbound": 38,
-    "outbound": 42,
+    "handler": 42,
+    "inbound": 39,
+    "outbound": 43,
     "process": 9,
     "service": 11,
     "spec": 1,
-    "value": 37
+    "value": 38
   },
   "relations_by_kind": {
     "association": 15,
     "composition": 58,
-    "dependency": 222,
+    "dependency": 234,
     "generalization": 23,
-    "realization": 95,
+    "realization": 97,
     "reference": 15,
-    "use": 373
+    "use": 376
   },
   "realizations": [
     "AdventureFilters ..|> SearchSpecification",
@@ -100,6 +100,7 @@
     "QueueAdapter ..|> DeferredQueue",
     "QueueAdapter ..|> EventConsumer",
     "QueueAdapter ..|> EventPublisher",
+    "QueueAdapter ..|> RelocationSwitch",
     "RebuildProjectionsHandler ..|> RebuildProjectionsUseCase",
     "ReconcileDocumentsHandler ..|> ReconcileDocumentsUseCase",
     "RedisActivityBuffer ..|> ActivityBuffer",
@@ -112,6 +113,7 @@
     "RedisSessionStore ..|> SessionStore",
     "RegisterUserHandler ..|> RegisterUserUseCase",
     "ReplicationControlAdapter ..|> ReplicationControl",
+    "ReturnRelocatedHandler ..|> ReturnRelocatedUseCase",
     "ReviewAdventureHandler ..|> ReviewAdventureUseCase",
     "ScryptPasswordHasher ..|> PasswordHasher",
     "SearchIndexAdapter ..|> IndexEraser",

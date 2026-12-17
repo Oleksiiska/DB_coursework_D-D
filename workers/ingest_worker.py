@@ -6,11 +6,11 @@ import asyncio
 import contextlib
 import logging
 import time
-from typing import AsyncIterator
+from typing import AsyncIterator, Sequence
 
-from app.application.ports import CleanDiscardedUseCase, IngestDocumentUseCase
-from app.domain.ports import DeferredQueue, EventConsumer, EventPublisher, StorageHealth
-from app.domain.values import QueuedBatch
+from app.application.ports import CleanDiscardedUseCase, IngestDocumentUseCase, ReturnRelocatedUseCase
+from app.domain.ports import DeferredQueue, EventConsumer, EventPublisher, RelocationSwitch, StorageHealth
+from app.domain.values import PRIMARY_PARTITION, QueuedBatch
 
 log = logging.getLogger("ingest")
 
@@ -33,6 +33,13 @@ class IngestWorker:
     прибирає записи індексу й графа для пригод, чиї відкладені частини
     адміністратор очистив (CleanDiscardedUseCase), — щойно їхні зони доступні.
 
+    Перерозподіл (адміністратор увімкнув RelocationSwitch): пригоди недоступної
+    зони сценарій записує в живі зони, а не повертає для відкладення;
+    накопичені частини недоступних зон фонове завдання повертає в чергу
+    одразу, якщо жива зона є, — і вони теж розміщуються в живих. Те саме
+    завдання раз на такт повертає розміщені пригоди додому, щойно домашня
+    зона доступна (ReturnRelocatedUseCase).
+
     Коректна зупинка (`stop`, SIGTERM від `docker compose stop`): процес
     дописує пакет, який уже обробляє, підтверджує його й виходить; якщо він
     чекав на чергу, виходить одразу — нічого не обірвано посередині.
@@ -46,6 +53,8 @@ class IngestWorker:
     RELEASE_INTERVAL_SECONDS = 1.0
     #: Скільки частин повертати за один такт — не більше, ніж є місця в черзі
     RELEASE_PER_TICK = 10
+    #: Як довго пам'ятати вибір «перерозподіляти»: не читати Redis на кожен пакет
+    RELOCATION_CACHE_SECONDS = 2.0
 
     def __init__(
         self,
@@ -57,6 +66,9 @@ class IngestWorker:
         publisher: EventPublisher | None = None,
         queue_limit: int = 50,
         cleanup: CleanDiscardedUseCase | None = None,
+        relocation: RelocationSwitch | None = None,
+        handback: ReturnRelocatedUseCase | None = None,
+        zones: Sequence[str] = (),
     ) -> None:
         self._consumer = consumer
         self._ingest = ingest
@@ -66,6 +78,11 @@ class IngestWorker:
         self._publisher = publisher
         self._queue_limit = queue_limit
         self._cleanup = cleanup
+        self._relocation = relocation
+        self._handback = handback
+        #: Розділи-зони шардованої колекції (без первинного шарда): куди можна перерозподілити
+        self._zones = tuple(p for p in zones if p != PRIMARY_PARTITION)
+        self._relocating = (False, float("-inf"))
         self._running = False
         self._stopping: asyncio.Event | None = None
         #: Пакет, який зараз обробляється (None — процес чекає на чергу)
@@ -77,7 +94,7 @@ class IngestWorker:
         if self._stopping is None:
             self._stopping = asyncio.Event()
         background = asyncio.create_task(self._release_loop()) \
-            if self._deferred is not None or self._cleanup is not None else None
+            if self._deferred is not None or self._cleanup is not None or self._handback is not None else None
         batches = self._consumer.consume(self.TOPIC, self._batch_size).__aiter__()
         try:
             while self._running:
@@ -132,10 +149,28 @@ class IngestWorker:
         except StopAsyncIteration:
             return None
 
+    async def _relocation_enabled(self) -> bool:
+        """Вибір адміністратора «перерозподіляти» — з Redis не частіше ніж раз на 2 с."""
+        if self._relocation is None:
+            return False
+        value, at = self._relocating
+        if time.monotonic() - at < self.RELOCATION_CACHE_SECONDS:
+            return value
+        try:
+            value = await self._relocation.relocation_enabled(self.TOPIC)
+        except Exception as error:  # noqa: BLE001 — без відповіді Redis лишається попередній вибір
+            log.debug("вибір перерозподілу не прочитано: %s", error)
+        self._relocating = (value, time.monotonic())
+        return value
+
     async def _handle(self, batch: QueuedBatch) -> None:
         origins = sorted({f"{d.get('origin')}:{d.get('kind')}" for d in batch.documents})
         try:
-            report = await self._ingest.handle(batch.documents, ", ".join(origins) or "—")
+            source = ", ".join(origins) or "—"
+            if await self._relocation_enabled():
+                report = await self._ingest.handle(batch.documents, source, relocate=True)
+            else:
+                report = await self._ingest.handle(batch.documents, source)
             if report is not None and report.deferred:
                 await self._defer(batch.batch_id, batch.attempt + 1, report.deferred, report.deferred_partitions)
         except Exception as error:  # noqa: BLE001 — пакет лишається непідтвердженим
@@ -165,6 +200,11 @@ class IngestWorker:
                     await self._cleanup.handle()
                 except Exception as error:  # noqa: BLE001 — прибирання повториться в наступному такті
                     log.debug("проекції очищених пригод не прибрано: %s", error)
+            if self._handback is not None:
+                try:
+                    await self._handback.handle()
+                except Exception as error:  # noqa: BLE001 — повернення повториться в наступному такті
+                    log.warning("тимчасово розміщені пригоди не повернуто додому: %s", error)
 
     async def release_ready(self) -> int:
         """Повертає в чергу частини, чиї розділи доступні: усі готові — якщо
@@ -180,12 +220,15 @@ class IngestWorker:
         released = 0
         probing: set[str] = set()
         now = time.time()
+        relocating = await self._relocation_enabled() and await self._live_zone_exists()
         for entry in entries:
             if released >= room:
                 break
             partitions = list(entry.get("partitions") or [])
             if await self._all(partitions, confirmed=True):
                 pass  # розділи доступні — частина повертається одразу
+            elif relocating and partitions and all(p in self._zones for p in partitions):
+                pass  # перерозподіл: сценарій розмістить документи частини в живих зонах
             elif entry.get("due", 0) <= now and not probing & set(partitions) and await self._all(partitions):
                 probing.update(partitions)  # перевірка: одна частина на розділ
             else:
@@ -195,6 +238,15 @@ class IngestWorker:
         if released:
             log.info("відкладених частин повернуто в чергу: %d", released)
         return released
+
+    async def _live_zone_exists(self) -> bool:
+        """Є зона, до якої можна писати, — інакше перерозподіляти нікуди."""
+        if not self._zones:
+            return False
+        for zone in self._zones:
+            if await self._all([zone]):
+                return True
+        return False
 
     async def _all(self, partitions: list[str], confirmed: bool = False) -> bool:
         if self._health is None:

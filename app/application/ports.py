@@ -162,7 +162,9 @@ class GetLiveStatsUseCase(Protocol):
 
 @runtime_checkable
 class IngestDocumentUseCase(Protocol):
-    async def handle(self, batch: list[dict], source_name: str) -> IngestReport:
+    async def handle(self, batch: list[dict], source_name: str, relocate: bool = False) -> IngestReport:
+        """relocate — пригоди недоступних зон записати в живі зони (перерозподіл,
+        п. 4.4), а не повертати для відкладеного запису."""
         ...
 
 
@@ -205,8 +207,8 @@ class ConfigureShardLayoutUseCase(Protocol):
 @runtime_checkable
 class ManageDeferredUseCase(Protocol):
     """Відкладені частини, коли їх забагато (п. 4.4): стан, вивантаження на
-    диск, повернення з диска, очищення (лише адміністратор; очищення — з
-    правом видаляти дані)."""
+    диск, повернення з диска, очищення, перерозподіл записів недоступної зони
+    між живими (лише адміністратор; очищення — з правом видаляти дані)."""
 
     async def state(self, actor: PrincipalDTO | None) -> DeferredStateDTO:
         ...
@@ -218,6 +220,18 @@ class ManageDeferredUseCase(Protocol):
         ...
 
     async def clear(self, actor: PrincipalDTO | None) -> DeferredActionDTO:
+        ...
+
+    async def relocation(self, enabled: bool, actor: PrincipalDTO | None) -> DeferredActionDTO:
+        ...
+
+
+@runtime_checkable
+class ReturnRelocatedUseCase(Protocol):
+    """Повернення тимчасово розміщених пригод у домашні зони, щойно ті знову
+    доступні (процес запису, раз на такт, п. 4.4)."""
+
+    async def handle(self) -> int:
         ...
 
 

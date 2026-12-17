@@ -188,8 +188,8 @@ class GetSystemStateHandler:
         parts, limit = state.queue.get("deferred_parts") or 0, self._settings.get("deferred_limit")
         if limit and parts > limit:
             problems.append(f"відкладена черга переповнена: {parts} частин ({deferred} документів) при межі {limit} — "
-                            "джерела на паузі; оберіть дію в «Кузні» → «Відкладені документи»: вивантажити на диск "
-                            "або очистити")
+                            "джерела на паузі; оберіть дію в «Кузні» → «Відкладені документи»: вивантажити на диск, "
+                            "очистити або перерозподілити між живими шардами")
         elif deferred:
             problems.append(f"відкладено документів недоступних зон: {deferred}")
         problems.extend(self._load_problems(state))

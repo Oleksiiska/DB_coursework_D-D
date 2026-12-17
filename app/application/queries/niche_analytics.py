@@ -21,7 +21,7 @@ from app.application.dto import (
     dto_to_dict,
 )
 from app.domain.errors import ValidationError
-from app.domain.ports import AdventureRepository, AnalyticsStore, CacheStore
+from app.domain.ports import AdventureRepository, AnalyticsStore, CacheStore, MetricsSink
 from app.domain.services import NicheAggregator, ShardKeyService
 from app.domain.values import CatalogDimension, CatalogScope, NicheOrder, NicheStats, ReadSnapshot, ZoneBounds
 
@@ -49,6 +49,10 @@ class GetNicheAnalyticsHandler:
     вибіркою каталогу, і частки й середні лишаються оцінками за вибіркою.
     Неповний результат не кешується.
 
+    З наборами реплік етап map читає з вторинних вузлів (перевага читання
+    secondaryPreferred), тож запис у первинні не зупиняється: звіт показує
+    вузол кожної зони й скільки пригод шлях запису записав за час підрахунку.
+
     Рушій columnar (етап 16) — той самий запит у стовпцевому сховищі
     аналітики: рядки-проєкції пригод групуються там за готовими стовпцями,
     тож запит триває мілісекунди замість десятків секунд; ціна — сховище
@@ -72,12 +76,15 @@ class GetNicheAnalyticsHandler:
         aggregator: NicheAggregator,
         cache: CacheStore,
         columnar: AnalyticsStore | None = None,
+        metrics: MetricsSink | None = None,
     ) -> None:
         self._adventures = adventures
         self._shard_keys = shard_keys
         self._aggregator = aggregator
         self._cache = cache
         self._columnar = columnar
+        #: Лічильник записаних пригод — щоб показати, що запис не стояв під час підрахунку
+        self._metrics = metrics
         #: Обчислення, що вже виконуються: однакові одночасні запити чекають
         #: на одне обчислення, а не запускають кожен своє
         self._inflight: dict[str, asyncio.Future] = {}
@@ -145,8 +152,19 @@ class GetNicheAnalyticsHandler:
             return {}
         return json.loads(raw) if raw else {"phase": "stopped"}
 
+    async def _written(self) -> int | None:
+        """Скільки пригод записав шлях запису від початку (ingest.saved.adventure)."""
+        if self._metrics is None:
+            return None
+        try:
+            return int((await self._metrics.snapshot()).get("counters", {}).get("ingest.saved.adventure", 0))
+        except Exception as error:  # noqa: BLE001 — лічильник лише супроводжує звіт
+            log.debug("лічильник записаних пригод недоступний: %s", error)
+            return None
+
     async def _compute(self, dimension: CatalogDimension, scope: CatalogScope) -> NicheRunDTO:
         zones = self._shard_keys.zones()
+        written_before = await self._written()
         snapshot = await self._snapshot(zones)
         runs = [ZoneRunDTO(index=zone.index, label=zone.label) for zone in zones]
         groups: dict[str, NicheStats] = {}
@@ -177,6 +195,7 @@ class GetNicheAnalyticsHandler:
             documents += result.documents
             entry.shard, entry.documents, entry.groups, entry.elapsed_ms = (
                 result.shard, result.documents, len(result.groups), result.elapsed_ms)
+            entry.host = result.host
         gather_ms = round((time.perf_counter() - started) * 1000)
 
         run = NicheRunDTO(
@@ -194,6 +213,9 @@ class GetNicheAnalyticsHandler:
             reduce_ms=round(reduce_seconds * 1000, 2),
             gather_ms=gather_ms,
         )
+        written_after = await self._written()
+        if written_before is not None and written_after is not None:
+            run.written_during = max(0, written_after - written_before)
         run.merged = await self._compare(run, dimension, scope, snapshot)
         self._log(run, dimension, scope)
         return run
@@ -268,6 +290,7 @@ class GetNicheAnalyticsHandler:
                   for key, stats in ranked],
             engine=run.engine,
             columnar=run.columnar,
+            written_during=run.written_during,
         )
 
     async def _from_cache(self, key: str) -> NicheRunDTO | None:

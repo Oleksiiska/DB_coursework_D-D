@@ -65,12 +65,23 @@ def read_password(env_name: str | None, ask=getpass.getpass) -> str:
     return first
 
 
-async def run(args: argparse.Namespace, container: Container, ask=getpass.getpass, sessions=None) -> int:
-    from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
+async def user_repository(container: Container):
+    """Те саме сховище облікових записів, що й у застосунку (ACCOUNTS_STORE): у
+    кластері — PostgreSQL, інакше — колекція users документного сховища. Інакше
+    створений тут адміністратор лежав би не там, де його шукає вхід в інтерфейсі."""
+    if container.accounts_in_postgres:
+        users, _ = container.account_repositories()
+        return users
     from app.infrastructure.persistence import MongoUserRepository
 
     await container.connect_documents()
-    users, hasher = MongoUserRepository(), ScryptPasswordHasher()
+    return MongoUserRepository()
+
+
+async def run(args: argparse.Namespace, container: Container, ask=getpass.getpass, sessions=None) -> int:
+    from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
+
+    users, hasher = await user_repository(container), ScryptPasswordHasher()
     if sessions is None:
         sessions = RedisSessionStore(container.redis_text())
     if args.command == "list":

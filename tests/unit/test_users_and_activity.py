@@ -428,6 +428,8 @@ async def test_console_role_and_password_changes_close_sessions(odm_database) ->
     from tools.users.__main__ import parse_args, run
 
     class Container:
+        accounts_in_postgres = False
+
         async def connect_documents(self) -> None:
             return None
 
@@ -443,6 +445,30 @@ async def test_console_role_and_password_changes_close_sessions(odm_database) ->
     code = await run(parse_args(["password", "--login", "bob"]), Container(), ask=lambda _: next(answers),
                      sessions=sessions)
     assert code == 0 and await sessions.resolve(token) is None and (await users.get("u1")).password_hash != "h"
+
+
+async def test_console_creates_admin_in_the_store_the_app_reads() -> None:
+    """ACCOUNTS_STORE=postgres (кластер): засіб пише в те саме сховище, що й вхід
+    застосунку, а не в колекцію users документного сховища."""
+    from tests.unit.fakes import FakeUserRepository
+    from tools.users.__main__ import parse_args, run
+
+    accounts = FakeUserRepository()
+
+    class Container:
+        accounts_in_postgres = True
+
+        def account_repositories(self):
+            return accounts, None
+
+        async def connect_documents(self) -> None:
+            raise AssertionError("облікові записи в PostgreSQL: документне сховище не потрібне")
+
+    answers = iter(["admin-password-1"] * 2)
+    code = await run(parse_args(["create", "--login", "Admin", "--role", "admin"]), Container(),
+                     ask=lambda _: next(answers), sessions=FakeSessionStore())
+    created = await accounts.find_by_login("admin")
+    assert code == 0 and created is not None and created.role is Role.ADMIN
 
 
 async def test_scrypt_hashes_are_salted_and_verified() -> None:

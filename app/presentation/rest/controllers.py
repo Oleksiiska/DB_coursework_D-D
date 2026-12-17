@@ -9,6 +9,7 @@ JSON-сумісними словниками.
 from __future__ import annotations
 
 import logging
+import socket
 from typing import Any
 
 from app.application.dto import (
@@ -335,8 +336,9 @@ class ShardController:
 
 class DeferredController:
     """`GET /api/admin/deferred`, `POST /api/admin/deferred/dump`, `…/restore`,
-    `…/clear` — відкладені частини, коли їх забагато: стан, вивантаження на
-    диск, повернення з диска й очищення (п. 4.4, адміністратор)."""
+    `…/clear`, `…/relocation` — відкладені частини, коли їх забагато: стан,
+    вивантаження на диск, повернення з диска, очищення й перерозподіл записів
+    недоступної зони між живими шардами (п. 4.4, адміністратор)."""
 
     def __init__(self, manage_deferred: ManageDeferredUseCase | None) -> None:
         self._manage_deferred = manage_deferred
@@ -357,6 +359,9 @@ class DeferredController:
 
     async def clear(self, actor: PrincipalDTO | None) -> dict[str, Any]:
         return dto_to_dict(await self._use_case().clear(actor))
+
+    async def relocation(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._use_case().relocation(bool(payload["enabled"]), actor))
 
 
 class SystemController:
@@ -436,9 +441,12 @@ def log_query(params: dict[str, Any]) -> LogQueryDTO:
 
 
 class ErrorTranslator:
-    """Переклад доменних помилок у коди відповіді.
+    """Переклад доменних помилок у коди відповіді й у слова для читача.
 
-    Домен не знає про HTTP, тому відображення живе тут.
+    Домен не знає про HTTP, тому відображення живе тут. Окрім коду й технічних
+    полів (`error`, `detail` — для журналу й засобів), тіло відповіді несе
+    `message`: що сталося, сказане словами для людини, без кодів і назв винятків.
+    Сторінка показує саме його.
     """
 
     MAPPING: dict[str, int] = {
@@ -459,11 +467,54 @@ class ErrorTranslator:
     #: і не відображаються: це помилка даних на боці сервера, а не запиту
     FOREIGN_MODULES: tuple[str, ...] = ("pydantic",)
 
+    #: Збій з'єднання драйвера сховища, який сценарій не переклав у StorageUnavailable,
+    #: — теж стан середовища (503), а не помилка коду (500): сховище не відповідає
+    STORAGE_MODULES: tuple[str, ...] = ("pymongo", "motor", "neo4j", "elastic_transport", "elasticsearch", "redis",
+                                        "asyncpg", "sqlalchemy", "httpx", "httpcore")
+    CONNECTION_ERRORS: frozenset[str] = frozenset({
+        "ServiceUnavailable", "SessionExpired", "ConnectionFailure", "AutoReconnect", "ServerSelectionTimeoutError",
+        "NetworkTimeout", "ExecutionTimeout", "WaitQueueTimeoutError", "ConnectionError", "ConnectionTimeout",
+        "ConnectError", "ConnectTimeout", "ReadTimeout", "PoolTimeout", "TimeoutError", "OperationalError",
+        "InterfaceError", "CannotConnectNowError", "ConnectionDoesNotExistError",
+    })
+
+    #: Що читач бачить замість коду відповіді — за сховищем, яке не відповідає
+    STORAGE_MESSAGES: dict[str, str] = {
+        "graph": "Графове сховище зараз не відповідає, тож рекомендації й зв'язки тимчасово недоступні. "
+                 "Решта сайту працює; спробуйте за хвилину.",
+        "search": "Пошуковий індекс зараз не відповідає, тож пошук тимчасово недоступний. "
+                  "Картки пригод відкриваються за посиланнями; спробуйте за хвилину.",
+        "redis": "Сервіс черги й сеансів зараз не відповідає: вхід і дії користувача тимчасово недоступні, "
+                 "а нові документи чекають. Спробуйте за хвилину.",
+        "postgres": "Сховище облікових записів зараз не відповідає: вхід, лайки й відгуки тимчасово недоступні. "
+                    "Каталог і пошук працюють.",
+        "clickhouse": "Стовпцеве сховище аналітики зараз не відповідає. Той самий звіт можна порахувати "
+                      "через MapReduce на шардах.",
+        "primary": "Довідники (автори, теги, монстри, персонажі) зараз недоступні: первинний шард бази не відповідає. "
+                   "Дані не втрачено — вони з'являться, щойно шард повернеться.",
+        "zone": "Частина каталогу зараз недоступна: шард {zones} не відповідає. Дані не втрачено — "
+                "вони з'являться, щойно шард повернеться; решта каталогу працює.",
+        "mongo": "Документне сховище зараз не відповідає. Спробуйте за хвилину.",
+        "disk": "Тека на диску зараз недоступна (немає місця чи доступу), тож дію не виконано.",
+        "": "Сховище зараз не відповідає, тож дію не виконано. Спробуйте за хвилину.",
+    }
+    #: Решта кодів — коротко й без технічних подробиць
+    STATUS_MESSAGES: dict[int, str] = {
+        401: "Потрібно увійти.",
+        403: "Для цієї дії бракує прав.",
+        404: "Такого запису немає.",
+        409: "Дія суперечить поточному стану.",
+        422: "Перевірте введені дані.",
+        429: "Забагато спроб — зачекайте трохи й повторіть.",
+        500: "Сталася внутрішня помилка. Її записано в журнал; спробуйте ще раз.",
+    }
+
     def to_response(self, error: Exception) -> tuple[int, dict[str, Any]]:
         """Код за найближчим відомим класом помилки в ієрархії; невідома
         помилка — 500 і запис рівня ERROR (таблиця 4.17). Недоступне
         сховище чи його розділ — 503 і попередження: це стан середовища,
-        а не помилка коду (п. 4.4). Клас збігається за назвою лише з
+        а не помилка коду (п. 4.4); так само й збій з'єднання драйвера
+        сховища, якого сценарій не переклав. Клас збігається за назвою лише з
         власних модулів і стандартної бібліотеки: збережений документ, що
         не проходить модель читання (ValidationError pydantic), — невідома
         помилка, а не 422, і потрапляє в журнал."""
@@ -472,7 +523,7 @@ class ErrorTranslator:
                 status = self.MAPPING[cls.__name__]
                 break
         else:
-            status = 500
+            status = 503 if self.is_storage_disconnect(error) else 500
         body: dict[str, Any] = {"error": type(error).__name__, "detail": str(error)}
         reasons = getattr(error, "reasons", None)
         if reasons:
@@ -483,9 +534,114 @@ class ErrorTranslator:
         retry_after = getattr(error, "retry_after_seconds", None)
         if retry_after:
             body["retry_after"] = int(retry_after)
+        body["message"] = self.message(status, error)
         if status == 503:
             log.warning("%s: %s", "ресурс на межі" if type(error).__name__ == "ResourceExhausted"
                         else "сховище недоступне", error)
         elif status >= 500:
             log.error("необроблений виняток у сценарії: %s: %s", type(error).__name__, error, exc_info=error)
         return status, body
+
+    @classmethod
+    def is_storage_disconnect(cls, error: BaseException) -> bool:
+        """Збій з'єднання бібліотеки сховища (чи тайм-аут), а не помилка коду — за
+        самою помилкою або її причинами: драйвер часто загортає мережеву помилку
+        у власну. Ім'я вузла, що не розв'язується (socket.gaierror), — завжди стан
+        середовища: так виглядає зупинений контейнер сховища (neo4j кидає тоді
+        ValueError «Cannot resolve address neo4j:7687» з цією причиною)."""
+        for item in _causes(error):
+            if isinstance(item, socket.gaierror):
+                return True
+            for cls_ in type(item).__mro__:
+                if cls_.__name__ in cls.CONNECTION_ERRORS and (
+                        cls_.__module__.startswith(cls.STORAGE_MODULES) or cls_.__module__ == "builtins"):
+                    return True
+        return False
+
+    def message(self, status: int, error: BaseException) -> str:
+        """Слова для читача: що недоступне й що з цим робити — без кодів."""
+        name = type(error).__name__
+        if status == 503 and name == "ResourceExhausted":
+            seconds = getattr(error, "retry_after_seconds", None)
+            return ("Система зараз розвантажується (бракує пам'яті), тож цю дію тимчасово відхилено"
+                    + (f" — повторіть за {int(seconds)} с." if seconds else "."))
+        if status == 503:
+            component, zones = self._component(error)
+            return self.STORAGE_MESSAGES[component].format(zones=zones)
+        if status == 429:
+            seconds = getattr(error, "retry_after_seconds", None)
+            return (f"Забагато невдалих спроб — повторіть за {max(1, round(int(seconds) / 60))} хв."
+                    if seconds else self.STATUS_MESSAGES[429])
+        if status in (409, 422):
+            reasons = getattr(error, "reasons", None)
+            text = "; ".join(str(r) for r in reasons) if reasons else str(error)
+            return _sentence(text) or self.STATUS_MESSAGES[status]
+        return self.STATUS_MESSAGES.get(status, self.STATUS_MESSAGES[500])
+
+    @staticmethod
+    def _component(error: BaseException) -> tuple[str, str]:
+        """Яке сховище не відповідає: за розділами помилки, за бібліотекою, з якої
+        вона прийшла (разом із причинами), або за текстом повідомлення."""
+        partitions = [str(p) for p in getattr(error, "partitions", None) or ()]
+        zones = sorted(p.replace("zone", "") for p in partitions if p.startswith("zone"))
+        for partition in ("graph", "postgres", "primary"):
+            if partition in partitions:
+                return partition, ""
+        if zones:
+            return "zone", " і ".join(zones)
+        chain = _causes(error)
+        modules = {"neo4j": "graph", "elastic": "search", "redis": "redis", "asyncpg": "postgres",
+                   "sqlalchemy": "postgres", "httpx": "clickhouse", "pymongo": "mongo", "motor": "mongo"}
+
+        def match(module: str) -> str | None:
+            return next((component for prefix, component in modules.items() if module.startswith(prefix)), None)
+
+        # клас помилки з бібліотеки сховища
+        for item in chain:
+            component = match(type(item).__module__)
+            if component:
+                return component, ""
+        # вбудований клас (ValueError, OSError), кинутий усередині бібліотеки сховища:
+        # де його кинуто — найглибший кадр трасування
+        for item in chain:
+            for module in _raised_in(item):
+                component = match(module)
+                if component:
+                    return component, ""
+        text = " ".join(str(item) for item in chain).lower()
+        for keyword, component in (("граф", "graph"), ("neo4j", "graph"), ("clickhouse", "clickhouse"),
+                                   ("redis", "redis"), ("postgres", "postgres"), ("elasticsearch", "search"),
+                                   ("тека", "disk"), ("adventures_idx", "search"), ("індекс", "search"),
+                                   ("mongo", "mongo")):
+            if keyword in text:
+                return component, ""
+        return "", ""
+
+
+def _causes(error: BaseException, depth: int = 6) -> list[BaseException]:
+    """Помилка і її причини — явна (raise … from) і неявна, як їх показує Python."""
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and len(chain) < depth and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return chain
+
+
+def _raised_in(error: BaseException) -> list[str]:
+    """Модулі кадрів трасування помилки — від місця, де її кинуто, назовні."""
+    modules = []
+    tb = error.__traceback__
+    while tb is not None:
+        modules.append(str(tb.tb_frame.f_globals.get("__name__", "")))
+        tb = tb.tb_next
+    return modules[::-1]
+
+
+def _sentence(text: str) -> str:
+    """Повідомлення домену як речення: з великої літери й з крапкою в кінці."""
+    text = text.strip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text.endswith((".", "!", "?", "…")) else text + "."

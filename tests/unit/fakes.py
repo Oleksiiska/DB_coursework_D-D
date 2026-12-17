@@ -22,6 +22,7 @@ from app.domain.values import (
     MergedAggregate,
     QueuedBatch,
     ReadSnapshot,
+    RelocationOutcome,
     SearchHits,
     SearchSpecification,
     SortOrder,
@@ -29,6 +30,7 @@ from app.domain.values import (
     SourceStats,
     ZoneBounds,
     ZonePartial,
+    zone_partition,
 )
 
 T = TypeVar("T")
@@ -126,6 +128,8 @@ class InMemoryAdventureRepository(InMemoryRepository[Adventure]):
         self.failing_zones = set(failing_zones or ())
         self.snapshot_token = snapshot
         self.niche_calls: list[tuple] = []
+        #: Тимчасово розміщені пригоди: ключ → (домашня зона, зона розміщення)
+        self.relocated: dict[str, tuple[str, str]] = {}
         self._keys = ShardKeyService()
         self._aggregator = NicheAggregator()
 
@@ -182,6 +186,46 @@ class InMemoryAdventureRepository(InMemoryRepository[Adventure]):
                 "co_author_ids": sorted({a for w in works for a in w.author_ids} - {author_id}),
             }
         return stats
+
+    # --- перерозподіл (п. 4.4): «зони» — за shard_key; failing_zones недоступні ---
+
+    async def add_relocated(self, entities: Sequence[Adventure]) -> RelocationOutcome:
+        available = [z for z in range(self._keys.shard_count) if z not in self.failing_zones]
+        targets: dict[str, str] = {}
+        failed: list[str] = []
+        homes: set[str] = set()
+        for entity in entities:
+            home_key = self._keys.key_value(entity.adventure_id)
+            target = self._keys.relocation_target(home_key, available)
+            if target is None:
+                failed.append(entity.adventure_id)
+                homes.add(zone_partition(self._keys.zone_of_key(home_key)))
+                continue
+            self._items[entity.adventure_id] = entity
+            self.relocated[entity.adventure_id] = (zone_partition(self._keys.zone_of_key(home_key)),
+                                                   zone_partition(target))
+            targets[entity.adventure_id] = zone_partition(target)
+        return RelocationOutcome(saved=len(targets), targets=targets, failed_keys=tuple(failed),
+                                 partitions=tuple(sorted(homes)))
+
+    async def return_relocated(self, zone: ZoneBounds, limit: int) -> int:
+        home = zone_partition(zone.index)
+        if zone.index in self.failing_zones:
+            from app.domain.errors import StorageUnavailable
+
+            raise StorageUnavailable(f"розділ {home} недоступний", (home,))
+        moved = [key for key, (origin, _) in self.relocated.items() if origin == home][:limit]
+        for key in moved:
+            del self.relocated[key]
+        return len(moved)
+
+    async def count_relocated(self, zones: Sequence[ZoneBounds]) -> dict[str, int]:
+        live = {zone_partition(zone.index) for zone in zones}
+        counts: dict[str, int] = {}
+        for origin, target in self.relocated.values():
+            if target in live:
+                counts[origin] = counts.get(origin, 0) + 1
+        return counts
 
 
 class FakeSearchIndex:
@@ -371,7 +415,7 @@ class FakeGraphRepository:
 
 
 class FakeQueue:
-    """Задовольняє три порти черги: `EventPublisher`, `EventConsumer` і `DeferredQueue`."""
+    """Задовольняє порти черги: `EventPublisher`, `EventConsumer`, `DeferredQueue` і `RelocationSwitch`."""
 
     def __init__(self) -> None:
         self.published: list[dict] = []
@@ -380,6 +424,7 @@ class FakeQueue:
         self.depth = 0
         self.parked: dict[str, dict] = {}
         self.released: list[str] = []
+        self.relocation = False
 
     async def publish(self, topic: str, batch: Sequence[dict]) -> None:
         self.published.extend(batch)
@@ -405,8 +450,8 @@ class FakeQueue:
 
     async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
         entries = sorted(self.parked.values(), key=lambda e: e["due"])[:limit]
-        return [{k: v for k, v in e.items() if k != "documents"} | {"documents_count": len(e["documents"])}
-                for e in entries]
+        return [{k: v for k, v in e.items() if k != "documents"}
+                | {"documents_count": len(e["documents"]), "documents": len(e["documents"])} for e in entries]
 
     async def release(self, topic: str, entry_id: str) -> bool:
         entry = self.parked.pop(entry_id, None)
@@ -418,6 +463,14 @@ class FakeQueue:
 
     async def deferred_depth(self, topic: str) -> tuple[int, int]:
         return len(self.parked), sum(len(e["documents"]) for e in self.parked.values())
+
+    # --- порт RelocationSwitch (перерозподіл, п. 4.4) ---
+
+    async def relocation_enabled(self, topic: str) -> bool:
+        return self.relocation
+
+    async def set_relocation(self, topic: str, enabled: bool) -> None:
+        self.relocation = enabled
 
 
 class FakeDataQualityLog:

@@ -17,6 +17,7 @@ from app.domain.ports import (
     DeferredQueue,
     EventPublisher,
     MetricsSink,
+    RelocationSwitch,
     ResourceMonitor,
 )
 from app.domain.services import MemoryPolicy
@@ -52,6 +53,8 @@ class GetLiveStatsHandler:
     #: Підрахунок за зонами (шард недоступний) — дорожчий: кешується на 3 с
     ZONES_CACHE_KEY = "stats:adventures_by_zone"
     ZONES_CACHE_TTL_SECONDS = 3
+    #: Тимчасово розміщені пригоди (перерозподіл, п. 4.4) — за домашніми зонами, кеш на 3 с
+    RELOCATED_CACHE_KEY = "stats:adventures_relocated"
     #: Спільні ключі конфігурації: цільова швидкість (ConfigureRateUseCase)
     #: і кількість живих екземплярів генератора, яку зберігає сам генератор
     RATE_KEY = "config:generator_rate"
@@ -90,6 +93,7 @@ class GetLiveStatsHandler:
         policy: MemoryPolicy | None = None,
         default_adaptive: bool = True,
         zones: Sequence[ZoneBounds] = (),
+        relocation: RelocationSwitch | None = None,
     ) -> None:
         self._metrics = metrics
         self._cache = cache
@@ -105,6 +109,7 @@ class GetLiveStatsHandler:
         self._policy = policy or MemoryPolicy()
         self._default_adaptive = default_adaptive
         self._zones = tuple(zones)
+        self._relocation = relocation
 
     async def handle(self) -> LiveStatsDTO:
         """Лічильники, швидкості, глибина черги, документи на шардах,
@@ -123,6 +128,8 @@ class GetLiveStatsHandler:
         capacity, basis = self._capacity(governor, rates, queue_depth)
         memory, pressure = await self._memory()
         flag = await self._cache.get(self.ADAPTIVE_KEY)
+        relocation = (await self._relocation.relocation_enabled(self.QUEUE_TOPIC)
+                      if self._relocation is not None else False)
         return LiveStatsDTO(
             generated_at=datetime.now(timezone.utc),
             counters=counters,
@@ -145,6 +152,8 @@ class GetLiveStatsHandler:
             deferred_batches=deferred_batches,
             deferred_documents=deferred_documents,
             deferred_limit=self._queue_limit * DEFERRED_LIMIT_FACTOR,
+            relocation=relocation,
+            relocated=await self._relocated(counters, partitions, relocation),
             shards_stale=stale,
             shards_source=source,
             shards_unavailable=unavailable,
@@ -257,6 +266,29 @@ class GetLiveStatsHandler:
                                                                ensure_ascii=False).encode("utf-8"),
                               self.ZONES_CACHE_TTL_SECONDS)
         return shards, "zones", unavailable, bool(unavailable)
+
+    async def _relocated(self, counters: dict[str, int], partitions: dict[str, dict],
+                         enabled: bool) -> dict[str, int]:
+        """Скільки пригод тимчасово розміщено в живих зонах (перерозподіл, п. 4.4),
+        за домашньою зоною. Рахується в сховищі (частковий індекс) лише тоді, коли
+        перерозподіл увімкнено або лічильники кажуть, що повернуто ще не все."""
+        moved = sum(v for k, v in counters.items() if k.startswith("ingest.zone.relocated."))
+        back = sum(v for k, v in counters.items() if k.startswith("ingest.zone.returned."))
+        if not self._zones or (not enabled and moved <= back):
+            return {}
+        payload = await self._cache.get(self.RELOCATED_CACHE_KEY)
+        if payload is not None:
+            return json.loads(payload)
+        down = {p for p, state in partitions.items() if state.get("state") == "down"}
+        live = [zone for zone in self._zones if zone_partition(zone.index) not in down]
+        try:
+            counts = await self._adventures.count_relocated(live) if live else {}
+        except Exception as error:  # noqa: BLE001 — зведення не зупиняє панелі
+            log.debug("тимчасово розміщені пригоди не пораховано: %s", error)
+            counts = {}
+        await self._cache.set(self.RELOCATED_CACHE_KEY, json.dumps(counts).encode("utf-8"),
+                              self.ZONES_CACHE_TTL_SECONDS)
+        return counts
 
     async def _json_value(self, key: str) -> dict | None:
         payload = await self._cache.get(key)

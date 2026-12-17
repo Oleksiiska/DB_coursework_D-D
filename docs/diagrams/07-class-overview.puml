@@ -29,7 +29,7 @@ interface GetSystemStateUseCase <<вхідний порт>> #E2D8F3 {
   +handle(): SystemStateDTO
 }
 interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3 {
-  +handle(batch, source_name): IngestReport
+  +handle(batch, source_name, relocate): IngestReport
 }
 interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3 {
   +like(adventure_id, actor): ActivityDTO
@@ -131,6 +131,7 @@ IngestWorker --> IngestDocumentUseCase
 LikeAdventureHandler --> ActivityRepository
 LikeAdventureHandler --> AdventureRepository
 LikeAdventureHandler --> LikeRepository
+MongoCrudRepository --> "0..1" ShardKeyService
 SearchController --> "3" SearchUseCase : adventures\nmonsters\nencounters
 SyncAnalyticsHandler --> AnalyticsStore
 SyncAnalyticsHandler --> CacheStore

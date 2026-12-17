@@ -128,7 +128,7 @@ class IngestDocumentHandler:
         self._known_tags: set[str] = set()
         self._reported_tags: set[str] = set()
 
-    async def handle(self, batch: list[dict], source_name: str) -> IngestReport:
+    async def handle(self, batch: list[dict], source_name: str, relocate: bool = False) -> IngestReport:
         """Обробка пакета: групування за видом, валідація, трансформації,
         паралельний запис у сховище, індекс і граф.
 
@@ -137,7 +137,10 @@ class IngestDocumentHandler:
         вище, тож пакет лишається непідтвердженим і надійде повторно.
         Виняток — недоступний розділ документного сховища: документи
         цього розділу повертаються в `report.deferred`, а решта пакета
-        записується (п. 4.4).
+        записується (п. 4.4). З `relocate` (адміністратор увімкнув
+        перерозподіл) пригоди недоступної зони записуються в живі зони з
+        позначкою домашньої і повертаються додому, щойно та відновиться;
+        відкладаються лише ті, яких розмістити не вдалося.
 
         Тривалість етапів (підготовка, запис у кожне сховище, решта)
         потрапляє в рядок журналу пакета й у лічильники панелі (п. 4.8):
@@ -175,12 +178,18 @@ class IngestDocumentHandler:
             if not entities:
                 continue
             saved, indexed, edges, deferred = await self._persist(kind, entities, timing)
+            relocated: dict[str, str] = {}
+            if deferred is not None and relocate and kind is DocumentKind.ADVENTURE:
+                relocated, deferred, moved = await self._relocate(entities, deferred, timing)
+                saved += moved
+                report.relocated += len(relocated)
             report.saved += saved
             report.indexed += indexed
             report.graph_edges += edges
             await self._metrics.inc(f"ingest.saved.{kind.value}", saved)
             if kind is DocumentKind.ADVENTURE:
-                await self._count_zones(entities, set(deferred.failed_keys) if deferred is not None else set())
+                await self._count_zones(entities, set(deferred.failed_keys) if deferred is not None else set(),
+                                        relocated)
             if deferred is not None:
                 keys = set(deferred.failed_keys)
                 report.deferred.extend(originals[key] for key in deferred.failed_keys if key in originals)
@@ -206,9 +215,10 @@ class IngestDocumentHandler:
         })
         stages = report.stage_ms
         log.info("пакет від %s: отримано %d, збережено %d, відхилено %d за %d мс "
-                 "(підготовка %d мс, запис %d мс: mongo %d, es %d, neo4j %d; решта %d мс)%s",
+                 "(підготовка %d мс, запис %d мс: mongo %d, es %d, neo4j %d; решта %d мс)%s%s",
                  source_name, report.received, report.saved, report.rejected, report.duration_ms,
                  stages["prepare"], stages["write"], stages["mongo"], stages["es"], stages["neo4j"], stages["other"],
+                 f"; перерозподілено в живі зони {report.relocated}" if report.relocated else "",
                  f"; відкладено {len(report.deferred)} до відновлення {', '.join(report.deferred_partitions)}"
                  if report.deferred else "")
         if report.received and report.rejected / report.received > self.REJECTED_SHARE_WARNING:
@@ -339,18 +349,55 @@ class IngestDocumentHandler:
         edges = results[-1] if graph_batch else 0
         return saved, indexed, edges, partial
 
-    async def _count_zones(self, adventures: list[Any], deferred: set[str]) -> None:
+    async def _relocate(self, entities: list[Any], partial: PartialWrite,
+                        timing: dict[str, float]) -> tuple[dict[str, str], PartialWrite | None, int]:
+        """Пригоди недоступних зон — у живі зони (перерозподіл, п. 4.4). Повертає
+        ключ → зона розміщення, частковий запис з тими, кого розмістити не
+        вдалося (або None), і скільки записано. Збій самого перерозподілу лишає
+        документи відкладеному запису — як без нього."""
+        keys = set(partial.failed_keys)
+        candidates = [e for e in entities if entity_id(DocumentKind.ADVENTURE, e) in keys]
+        repository: AdventureRepository = self._repositories[DocumentKind.ADVENTURE]  # type: ignore[assignment]
+        started = time.perf_counter()
+        try:
+            outcome = await repository.add_relocated(candidates)
+        except Exception as error:  # noqa: BLE001 — документи підуть у відкладений запис
+            log.warning("перерозподіл %d пригод не вдався — вони відкладаються: %s", len(candidates),
+                        str(error) or type(error).__name__)
+            return {}, partial, 0
+        finally:
+            timing["mongo"] += time.perf_counter() - started
+        rest = [key for key in partial.failed_keys if key not in outcome.targets]
+        if not rest:
+            return outcome.targets, None, outcome.saved
+        partitions = tuple(sorted(set(outcome.partitions) or set(partial.partitions)))
+        remaining = PartialWrite(f"adventures: не розміщено {len(rest)} пригод недоступних зон {', '.join(partitions)}",
+                                 partial.saved, rest, partitions)
+        return outcome.targets, remaining, outcome.saved
+
+    async def _count_zones(self, adventures: list[Any], deferred: set[str],
+                           relocated: Mapping[str, str] | None = None) -> None:
         """Скільки пригод пакета записано й скільки відкладено в кожній зоні —
         лічильники ingest.zone.saved.<зона> і ingest.zone.deferred.<зона>.
         За ними «Кузня» показує, що живі шарди отримують свою частку запису,
-        поки документи недоступної зони відкладаються (п. 4.4)."""
+        поки документи недоступної зони відкладаються (п. 4.4). Перерозподілена
+        пригода рахується в ingest.zone.relocated.<домашня зона> і в записаних
+        зони, куди її розміщено."""
+        relocated = relocated or {}
         counts: dict[str, int] = {}
+
+        def add(name: str) -> None:
+            counts[name] = counts.get(name, 0) + 1
+
         for adventure in adventures:
             key = adventure.shard_key or self._shard_keys.key_value(adventure.adventure_id)
             zone = zone_partition(self._shard_keys.zone_of_key(key))
-            state = "deferred" if adventure.adventure_id in deferred else "saved"
-            name = f"ingest.zone.{state}.{zone}"
-            counts[name] = counts.get(name, 0) + 1
+            target = relocated.get(adventure.adventure_id)
+            if target is not None:
+                add(f"ingest.zone.relocated.{zone}")
+                add(f"ingest.zone.saved.{target}")
+            else:
+                add(f"ingest.zone.{'deferred' if adventure.adventure_id in deferred else 'saved'}.{zone}")
         if counts:
             await self._metrics.inc_many(counts)
 

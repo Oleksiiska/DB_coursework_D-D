@@ -81,6 +81,7 @@ interface LikeRepository <<вихідний порт>> #D2EADF
 interface LogJournal <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
+interface RelocationSwitch <<вихідний порт>> #D2EADF
 interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface SessionStore <<вихідний порт>> #D2EADF
@@ -138,6 +139,7 @@ GetLiveStatsHandler --> "0..1" DeferredQueue
 GetLiveStatsHandler --> EventPublisher
 GetLiveStatsHandler --> "0..1" MemoryPolicy
 GetLiveStatsHandler --> MetricsSink
+GetLiveStatsHandler --> "0..1" RelocationSwitch
 GetLiveStatsHandler --> "0..1" ResourceMonitor
 GetLogLevelsHandler --> LogJournal
 GetMonsterCardHandler --> CacheStore
@@ -146,6 +148,7 @@ GetMonsterCardHandler --> MonsterRepository
 GetNicheAnalyticsHandler --> AdventureRepository
 GetNicheAnalyticsHandler --> "0..1" AnalyticsStore
 GetNicheAnalyticsHandler --> CacheStore
+GetNicheAnalyticsHandler --> "0..1" MetricsSink
 GetNicheAnalyticsHandler --> NicheAggregator
 GetNicheAnalyticsHandler --> ShardKeyService
 GetPlayStatisticsHandler --> CacheStore

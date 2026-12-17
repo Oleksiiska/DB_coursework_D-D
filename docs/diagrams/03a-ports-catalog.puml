@@ -38,6 +38,7 @@ interface IndexEraser <<вихідний порт>> #D2EADF
 interface IndexPresence <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
 interface MonsterRepository <<вихідний порт>> #D2EADF
+interface RelocationSwitch <<вихідний порт>> #D2EADF
 interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface StorageHealth <<вихідний порт>> #D2EADF
@@ -78,6 +79,7 @@ DeferredArchive <|.. QueueAdapter
 DeferredQueue <|.. QueueAdapter
 EventConsumer <|.. QueueAdapter
 EventPublisher <|.. QueueAdapter
+RelocationSwitch <|.. QueueAdapter
 CacheEraser <|.. RedisCacheAdapter
 CacheStore <|.. RedisCacheAdapter
 MetricsSink <|.. RedisMetricsAdapter
@@ -92,7 +94,6 @@ MongoCrudRepository <|-- MongoCharacterRepository
 MongoCrudRepository <|-- MongoEncounterRepository
 MongoCrudRepository <|-- MongoMonsterRepository
 CrudRepository <|-- MonsterRepository
-MongoAdventureRepository -[hidden]-> EventConsumer
 MongoAdventureRepository -[hidden]-> EventPublisher
 MongoAdventureRepository -[hidden]-> GraphEraser
 MongoAdventureRepository -[hidden]-> GraphPresence
@@ -101,6 +102,7 @@ MongoAdventureRepository -[hidden]-> IndexEraser
 MongoAdventureRepository -[hidden]-> IndexPresence
 MongoAdventureRepository -[hidden]-> MetricsSink
 MongoAdventureRepository -[hidden]-> MonsterRepository
+MongoAdventureRepository -[hidden]-> RelocationSwitch
 MongoAdventureRepository -[hidden]-> ResourceMonitor
 MongoAdventureRepository -[hidden]-> SearchIndex
 MongoAdventureRepository -[hidden]-> StorageHealth

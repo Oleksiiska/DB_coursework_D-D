@@ -29,6 +29,7 @@ from app.application.commands import (
     MonitorStorageHandler,
     PurgeDocumentsHandler,
     RegisterUserHandler,
+    ReturnRelocatedHandler,
     ReviewAdventureHandler,
     SyncActivityHandler,
     SyncAnalyticsHandler,
@@ -93,6 +94,7 @@ HANDLERS = {
     ports.RebuildProjectionsUseCase: RebuildProjectionsHandler,
     ports.ManageDeferredUseCase: ManageDeferredHandler,
     ports.CleanDiscardedUseCase: CleanDiscardedHandler,
+    ports.ReturnRelocatedUseCase: ReturnRelocatedHandler,
 }
 
 

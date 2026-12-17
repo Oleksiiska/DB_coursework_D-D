@@ -46,6 +46,7 @@ from app.domain.values import (
     PurgeCriteria,
     QueuedBatch,
     ReadSnapshot,
+    RelocationOutcome,
     Role,
     SearchHits,
     SearchSpecification,
@@ -163,6 +164,26 @@ class AdventureRepository(CrudRepository[Adventure], Protocol):
     ) -> MergedAggregate:
         """Той самий запит однією агрегацією через маршрутизатор, який сам ділить
         конвеєр між шардами й злиттям, — для звірки результату й часу."""
+        ...
+
+    # --- перерозподіл записів недоступної зони (п. 4.4) ---
+
+    async def add_relocated(self, entities: Sequence[Adventure]) -> RelocationOutcome:
+        """Запис пригод, чия зона недоступна, у живі зони: кожна отримує ключ
+        розподілу тимчасового розміщення (ShardKeyService.relocation_keys) і
+        позначку домашньої зони. Читання за ключем знаходить такий документ і
+        поки домашня зона недоступна; повертає його додому `return_relocated`."""
+        ...
+
+    async def return_relocated(self, zone: ZoneBounds, limit: int) -> int:
+        """Повернення до `limit` тимчасово розміщених пригод домашньої зони `zone`
+        у неї: запис із домашнім ключем (правило версій), потім вилучення копій.
+        Скільки повернуто; недоступна домашня зона — StorageUnavailable."""
+        ...
+
+    async def count_relocated(self, zones: Sequence[ZoneBounds]) -> dict[str, int]:
+        """Скільки пригод тимчасово розміщено в зонах `zones`, за домашніми
+        зонами («zone2» → кількість); зона, що не відповіла, пропускається."""
         ...
 
 
@@ -437,7 +458,7 @@ class DeferredQueue(Protocol):
         ...
 
     async def deferred(self, topic: str, limit: int = 50) -> list[dict]:
-        """Відкладені частини в порядку готовності: id, partitions, attempt, due, documents_count."""
+        """Відкладені частини в порядку готовності: id, partitions, attempt, due, documents (кількість)."""
         ...
 
     async def release(self, topic: str, entry_id: str) -> bool:
@@ -446,6 +467,18 @@ class DeferredQueue(Protocol):
 
     async def deferred_depth(self, topic: str) -> tuple[int, int]:
         """Скільки частин і документів чекають відновлення розділів."""
+        ...
+
+
+@runtime_checkable
+class RelocationSwitch(Protocol):
+    """Чи перерозподіляти записи недоступної зони між живими (п. 4.4):
+    вибір адміністратора, спільний для всіх процесів запису."""
+
+    async def relocation_enabled(self, topic: str) -> bool:
+        ...
+
+    async def set_relocation(self, topic: str, enabled: bool) -> None:
         ...
 
 

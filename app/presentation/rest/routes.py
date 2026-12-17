@@ -140,6 +140,13 @@ class DeferredRestoreRequest(BaseModel):
     file: str
 
 
+class RelocationRequest(BaseModel):
+    """Тіло POST /api/admin/deferred/relocation: перерозподіляти записи
+    недоступної зони між живими шардами чи відкладати їх."""
+
+    enabled: bool
+
+
 class LogLevelRequest(BaseModel):
     """Тіло POST /api/logs/level; порожній рівень — рівень із конфігурації."""
 
@@ -231,6 +238,7 @@ class RouteRegistry:
         ("POST", "/api/admin/deferred/dump", "DeferredController → ManageDeferredUseCase (admin)"),
         ("POST", "/api/admin/deferred/restore", "DeferredController → ManageDeferredUseCase (admin)"),
         ("POST", "/api/admin/deferred/clear", "DeferredController → ManageDeferredUseCase (admin)"),
+        ("POST", "/api/admin/deferred/relocation", "DeferredController → ManageDeferredUseCase (admin)"),
         ("GET", "/api/system", "SystemController → GetSystemStateUseCase"),
         ("GET", "/api/health", "SystemController → GetSystemStateUseCase"),
         ("GET", "/api/health/live", "процес API відповідає (перевірка контейнера)"),
@@ -551,6 +559,10 @@ class RouteRegistry:
         @app.post("/api/admin/deferred/clear")
         async def deferred_clear(request: Request) -> dict:
             return await registry._deferred.clear(await actor(request))
+
+        @app.post("/api/admin/deferred/relocation")
+        async def deferred_relocation(body: RelocationRequest, request: Request) -> dict:
+            return await registry._deferred.relocation(body.model_dump(), await actor(request))
 
         # --- стан системи, реплікація, міграції (етапи 16, 21) ---
 

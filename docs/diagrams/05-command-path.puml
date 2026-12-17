@@ -51,6 +51,7 @@ class MonitorStorageHandler <<обробник>> #E2D8F3
 class PurgeDocumentsHandler <<обробник>> #E2D8F3
 class RebuildProjectionsHandler <<обробник>> #E2D8F3
 class RegisterUserHandler <<обробник>> #E2D8F3
+class ReturnRelocatedHandler <<обробник>> #E2D8F3
 class ReviewAdventureHandler <<обробник>> #E2D8F3
 class SyncActivityHandler <<обробник>> #E2D8F3
 class SyncAnalyticsHandler <<обробник>> #E2D8F3
@@ -73,6 +74,7 @@ interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
 interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
 interface RebuildProjectionsUseCase <<вхідний порт>> #E2D8F3
 interface RegisterUserUseCase <<вхідний порт>> #E2D8F3
+interface ReturnRelocatedUseCase <<вхідний порт>> #E2D8F3
 interface ReviewAdventureUseCase <<вхідний порт>> #E2D8F3
 interface SyncActivityUseCase <<вхідний порт>> #E2D8F3
 interface SyncAnalyticsUseCase <<вхідний порт>> #E2D8F3
@@ -103,6 +105,7 @@ interface MigrationSource <<вихідний порт>> #D2EADF
 interface MigrationTarget <<вихідний порт>> #D2EADF
 interface PasswordHasher <<вихідний порт>> #D2EADF
 interface PopularityIndex <<вихідний порт>> #D2EADF
+interface RelocationSwitch <<вихідний порт>> #D2EADF
 interface ReplicationControl <<вихідний порт>> #D2EADF
 interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SchemaMigrator <<вихідний порт>> #D2EADF
@@ -139,6 +142,7 @@ MonitorStorageUseCase <|.. MonitorStorageHandler
 PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
 RebuildProjectionsUseCase <|.. RebuildProjectionsHandler
 RegisterUserUseCase <|.. RegisterUserHandler
+ReturnRelocatedUseCase <|.. ReturnRelocatedHandler
 ReviewAdventureUseCase <|.. ReviewAdventureHandler
 SyncActivityUseCase <|.. SyncActivityHandler
 SyncAnalyticsUseCase <|.. SyncAnalyticsHandler
@@ -202,6 +206,8 @@ IngestWorker --> "0..1" DeferredQueue
 IngestWorker --> EventConsumer
 IngestWorker --> "0..1" EventPublisher
 IngestWorker --> IngestDocumentUseCase
+IngestWorker --> "0..1" RelocationSwitch
+IngestWorker --> "0..1" ReturnRelocatedUseCase
 IngestWorker --> "0..1" StorageHealth
 LikeAdventureHandler --> ActivityBuffer
 LikeAdventureHandler --> ActivityRepository
@@ -214,9 +220,11 @@ LoginHandler --> PasswordHasher
 LoginHandler --> SessionStore
 LoginHandler --> UserRepository
 LogoutHandler --> SessionStore
+ManageDeferredHandler --> "0..1" AdventureRepository
 ManageDeferredHandler --> DeferredArchive
 ManageDeferredHandler --> DeferredQueue
 ManageDeferredHandler --> DeferredSpool
+ManageDeferredHandler --> "0..1" RelocationSwitch
 ManageReplicationHandler --> ReplicationControl
 MigrateDataHandler --> "0..1" MetricsSink
 MigrateDataHandler --> "0..1" MigrateSchemaHandler
@@ -253,6 +261,9 @@ RegisterUserHandler --> "0..1" MetricsSink
 RegisterUserHandler --> PasswordHasher
 RegisterUserHandler --> "0..1" SessionStore
 RegisterUserHandler --> UserRepository
+ReturnRelocatedHandler --> AdventureRepository
+ReturnRelocatedHandler --> "0..1" MetricsSink
+ReturnRelocatedHandler --> StorageHealth
 ReviewAdventureHandler --> ActivityBuffer
 ReviewAdventureHandler --> ActivityRepository
 ReviewAdventureHandler --> AdventureRepository

@@ -37,6 +37,7 @@ class ManageDeferredHandler <<обробник>> #E2D8F3
 class MonitorStorageHandler <<обробник>> #E2D8F3
 class PurgeDocumentsHandler <<обробник>> #E2D8F3
 class RebuildProjectionsHandler <<обробник>> #E2D8F3
+class ReturnRelocatedHandler <<обробник>> #E2D8F3
 interface CleanDiscardedUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureReadRateUseCase <<вхідний порт>> #E2D8F3
@@ -47,8 +48,10 @@ interface ManageDeferredUseCase <<вхідний порт>> #E2D8F3
 interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
 interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
 interface RebuildProjectionsUseCase <<вхідний порт>> #E2D8F3
+interface ReturnRelocatedUseCase <<вхідний порт>> #E2D8F3
 interface ActivityBuffer <<вихідний порт>> #D2EADF
 interface ActivityRepository <<вихідний порт>> #D2EADF
+interface AdventureRepository <<вихідний порт>> #D2EADF
 interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
@@ -65,6 +68,7 @@ interface GraphRepository <<вихідний порт>> #D2EADF
 interface IndexEraser <<вихідний порт>> #D2EADF
 interface LikeRepository <<вихідний порт>> #D2EADF
 interface MetricsSink <<вихідний порт>> #D2EADF
+interface RelocationSwitch <<вихідний порт>> #D2EADF
 interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface ShardLayoutControl <<вихідний порт>> #D2EADF
@@ -87,6 +91,7 @@ ManageDeferredUseCase <|.. ManageDeferredHandler
 MonitorStorageUseCase <|.. MonitorStorageHandler
 PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
 RebuildProjectionsUseCase <|.. RebuildProjectionsHandler
+ReturnRelocatedUseCase <|.. ReturnRelocatedHandler
 AdminController --> ConfigureRateUseCase
 AdminController --> "0..1" ConfigureReadRateUseCase
 AdminDataController --> DeleteDataUseCase
@@ -135,10 +140,14 @@ IngestWorker --> "0..1" DeferredQueue
 IngestWorker --> EventConsumer
 IngestWorker --> "0..1" EventPublisher
 IngestWorker --> IngestDocumentUseCase
+IngestWorker --> "0..1" RelocationSwitch
+IngestWorker --> "0..1" ReturnRelocatedUseCase
 IngestWorker --> "0..1" StorageHealth
+ManageDeferredHandler --> "0..1" AdventureRepository
 ManageDeferredHandler --> DeferredArchive
 ManageDeferredHandler --> DeferredQueue
 ManageDeferredHandler --> DeferredSpool
+ManageDeferredHandler --> "0..1" RelocationSwitch
 MonitorStorageHandler --> CacheStore
 MonitorStorageHandler --> StorageInspector
 PurgeDocumentsHandler --> "0..1" ActivityRepository
@@ -158,6 +167,9 @@ RebuildProjectionsHandler --> "*" CrudRepository : реєстр
 RebuildProjectionsHandler --> "*" DocumentEraser : реєстр
 RebuildProjectionsHandler --> GraphRepository
 RebuildProjectionsHandler --> "*" SearchIndex : реєстр
+ReturnRelocatedHandler --> AdventureRepository
+ReturnRelocatedHandler --> "0..1" MetricsSink
+ReturnRelocatedHandler --> StorageHealth
 ShardController --> ConfigureShardLayoutUseCase
 StorageCheck --> CrudRepository : [Adventure]
 StorageCheck --> ShardKeyService

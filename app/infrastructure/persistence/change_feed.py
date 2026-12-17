@@ -9,13 +9,20 @@
 Ціна узгодженості: поки шард недоступний, mongos не може гарантувати порядок
 і потік стоїть (стовпцеве сховище відстає, але нічого не губить); з
 наборами реплік по три вузли втрата одного вузла потоку не зупиняє.
+
+Перерозподіл записів недоступної зони (п. 4.4) переносить пригоду двічі:
+у живу зону, а потім — додому (запис удома, вилучення копії). Вилучення
+копії — не видалення пригоди: його ключ документа (documentKey) несе
+shard_key копії, а не домашній, і якщо вдома пригода вже є, видалення
+пропускається; інакше стовпцеве сховище поставило б надгробок пригоді,
+яка нікуди не зникала.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from app.domain.values import ChangeBatch, cluster_position
 
@@ -30,10 +37,26 @@ class MongoChangeFeed:
 
     OPERATIONS = ("insert", "update", "replace", "delete")
 
-    def __init__(self, database: Any, collection: str, mapper: Any) -> None:
+    def __init__(self, database: Any, collection: str, mapper: Any,
+                 shard_key_of: Callable[[str], str] | None = None) -> None:
         self._database = database
         self._collection = collection
         self._mapper = mapper
+        #: Домашній shard_key за ключем пригоди — щоб розпізнати вилучення
+        #: тимчасово розміщеної копії (перерозподіл, п. 4.4); None — без перевірки
+        self._shard_key_of = shard_key_of
+
+    async def _moved_home(self, document_key: dict) -> bool:
+        """Вилучено тимчасово розміщену копію, а пригода вже вдома: shard_key
+        ключа документа не домашній, і вдома документ є."""
+        if self._shard_key_of is None or "shard_key" not in document_key:
+            return False
+        entity_id = str(document_key.get("_id"))
+        home_key = self._shard_key_of(entity_id)
+        if document_key["shard_key"] == home_key:
+            return False
+        found = await self._database[self._collection].find_one({"_id": entity_id, "shard_key": home_key}, {"_id": 1})
+        return found is not None
 
     async def position(self) -> int | None:
         """Час кластера з відповіді маршрутизатора (operationTime)."""
@@ -84,8 +107,11 @@ class MongoChangeFeed:
                 break
             stamp = change.get("clusterTime")
             position = cluster_position(stamp.time, stamp.inc) if stamp is not None else position
-            key = str((change.get("documentKey") or {}).get("_id"))
+            document_key = change.get("documentKey") or {}
+            key = str(document_key.get("_id"))
             if change["operationType"] == "delete":
+                if await self._moved_home(document_key):
+                    continue  # копію перерозподілу вилучено після повернення пригоди додому
                 upserts.pop(key, None)
                 deletes[key] = position
             else:

@@ -3,8 +3,9 @@
 #   ./scripts/drill.sh СЦЕНАРІЙ [--shard N] [--server A|B|C|D] [--kill | --crash] [--baseline С] [--down С]
 #                               [--recover С] [--promote-after С] [--squeeze ЧАСТКА] [--keep-probes]
 # Сценарії (R — ризик у docs/RISKS.md):
-#   shard (R2), shard-primary (R1), config-primary (R3), network (R1), step-down (R1),
-#   server (R21) — останні п'ять потребують наборів реплік (./scripts/replicas.sh on);
+#   shard (R2), shard-primary (R1), shard-majority (R1: 2 з 3 вузлів шарда — більшості немає),
+#   config-primary (R3), network (R1), step-down (R1),
+#   server (R21) — усі, крім shard, потребують наборів реплік (./scripts/replicas.sh on);
 #   mongos (R4), postgres-primary (R5), postgres-standby (R6), clickhouse (R7),
 #   elasticsearch (R8), neo4j (R9), redis (R10), api, ingest-worker, generator, reader (R11),
 #   memory (R18) — межу пам'яті Redis знижено під поточний зріз: джерела стають на паузу, а не падають.
@@ -34,7 +35,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$scenario" in
-  shard|shard-primary|config-primary|network|step-down|server|mongos|postgres-primary|postgres-standby|clickhouse|\
+  shard|shard-primary|shard-majority|config-primary|network|step-down|server|mongos|postgres-primary|postgres-standby|clickhouse|\
   elasticsearch|neo4j|redis|api|ingest-worker|generator|reader|memory) ;;
   *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac
@@ -74,7 +75,7 @@ server_nodes() {
 
 replicated=0
 if [ "${MONGO_REPLICAS:-}" = 3 ] || grep -Eq '^\s*MONGO_REPLICAS\s*=\s*3\s*$' .env 2>/dev/null; then replicated=1; fi
-case "$scenario" in shard-primary|config-primary|network|step-down|server)
+case "$scenario" in shard-primary|shard-majority|config-primary|network|step-down|server)
   [ "$replicated" = 1 ] || { echo "Сценарій $scenario потребує наборів реплік по 3 вузли: ./scripts/replicas.sh on" >&2; exit 2; }
   # вузол, що ще копіює дані первинного, не голосує: відмова первинного лишила б набір без більшості
   if ! ready="$(tool ready --members 3 2>&1)"; then
@@ -89,6 +90,13 @@ case "$scenario" in
   shard) targets=("mongo-shard-$shard"); [ "$replicated" = 1 ] && targets+=("mongo-shard-${shard}b" "mongo-shard-${shard}c")
          note="усі вузли шарда $shard (${targets[*]})" ;;
   shard-primary|network) targets=("$(primary_of "shard$shard")"); note="первинний вузол shard$shard (${targets[0]})" ;;
+  shard-majority)
+    # первинний і ще один вузол набору: лишається один із трьох — менше за більшість (2)
+    primary="$(primary_of "shard$shard")"
+    for n in "mongo-shard-$shard" "mongo-shard-${shard}b" "mongo-shard-${shard}c"; do
+      [ "$n" = "$primary" ] || { targets=("$primary" "$n"); break; }
+    done
+    note="2 з 3 вузлів shard$shard (${targets[*]}): більшості немає — первинного не буде" ;;
   config-primary) targets=("$(primary_of cfg)"); note="первинний вузол сервера конфігурації (${targets[0]})" ;;
   step-down) note="планова поступка первинного вузла shard$shard" ;;
   server) read -r -a targets <<< "$(server_nodes "$server")"

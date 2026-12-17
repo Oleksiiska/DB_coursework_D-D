@@ -382,6 +382,9 @@ class MonsterCardDTO:
     #: (monster_id, назва, кількість спільних боїв) — група запитів 8
     seen_together: list[tuple[str, str, int]] = field(default_factory=list)
     snippets: list[Snippet] = field(default_factory=list)
+    #: Пояснення, якщо зв'язки з графа зараз недоступні (графове сховище не
+    #: відповідає): картка показує решту даних, а такий стан не кешується
+    links_unavailable: str | None = None
 
     @classmethod
     def from_entity(cls, entity, snippets: list[Snippet] | None = None) -> "MonsterCardDTO":
@@ -495,6 +498,8 @@ class AuthorCardDTO:
     adventures: list[AdventureCardDTO] = field(default_factory=list)
     #: Співавтори: пари (author_id, ім'я)
     co_authors: list[tuple[str, str]] = field(default_factory=list)
+    #: Пояснення, якщо співавторів із графа зараз не отримано (не кешується)
+    links_unavailable: str | None = None
 
 
 @dataclass(slots=True)
@@ -564,6 +569,8 @@ class ZoneRunDTO:
     groups: int = 0
     elapsed_ms: int = 0
     error: str | None = None
+    #: Вузол набору реплік шарда, з якого читав етап map (з наборами реплік — вторинний)
+    host: str | None = None
 
 
 @dataclass(slots=True)
@@ -667,6 +674,9 @@ class NicheRunDTO:
     merged: MergedRunDTO = field(default_factory=MergedRunDTO)
     engine: str = "mapreduce"
     columnar: ColumnarRunDTO | None = None
+    #: Скільки пригод шлях запису записав, поки зони рахували (за лічильником
+    #: ingest.saved.adventure): аналітика не зупиняє запису; None — невідомо
+    written_during: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -701,6 +711,7 @@ class NicheReportDTO:
     rows: list[NicheRowDTO] = field(default_factory=list)
     engine: str = "mapreduce"
     columnar: ColumnarRunDTO | None = None
+    written_during: int | None = None
 
 
 @dataclass(slots=True)
@@ -722,6 +733,8 @@ class IngestReport:
     #: черги, — для відкладеного запису (п. 4.4)
     deferred: list[dict] = field(default_factory=list)
     deferred_partitions: tuple[str, ...] = ()
+    #: Пригоди недоступних зон, тимчасово записані в живі зони (перерозподіл, п. 4.4)
+    relocated: int = 0
 
     @property
     def throughput(self) -> float:
@@ -786,8 +799,12 @@ class LiveStatsDTO:
     shards_source: str = "collstats"
     shards_unavailable: list[str] = field(default_factory=list)
     #: Межа відкладених частин: понад неї — переповнення, джерела на паузі, а
-    #: адміністратор обирає дію (вивантажити на диск чи очистити, п. 4.4)
+    #: адміністратор обирає дію (вивантажити на диск, очистити чи перерозподілити, п. 4.4)
     deferred_limit: int = 150
+    #: Перерозподіл записів недоступної зони між живими: чи увімкнено й скільки
+    #: пригод тимчасово розміщено в живих зонах — за домашньою зоною («zone2» → N)
+    relocation: bool = False
+    relocated: dict[str, int] = field(default_factory=dict)
     #: Регулятор швидкості генератора (п. 4.8): чи увімкнено, останнє рішення
     #: (ефективна швидкість, режим, причина) і межа запису — скільки сховища
     #: встигають записати; basis — звідки межа: регулятор чи насичена черга
@@ -1234,12 +1251,18 @@ class DeferredStateDTO:
     spool: str = ""
     spool_error: str | None = None
     discarded_pending: int = 0
+    #: Чи перерозподіляються записи недоступної зони між живими, і скільки пригод
+    #: зараз тимчасово розміщено в живих зонах — за домашньою зоною («zone2» → N)
+    relocation: bool = False
+    relocated: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
 class DeferredActionDTO:
     """Підсумок дії з відкладеним: dump — вивантаження на диск, restore —
-    повернення з диска, clear — очищення.
+    повернення з диска, clear — очищення, relocate / keep — увімкнення й
+    вимкнення перерозподілу записів недоступної зони між живими (для relocate
+    `parts` і `documents` — відкладене, яке перерозподіл допише в живі зони).
 
     `skipped` — частини, яких дія не торкнулася: при вивантаженні й очищенні їх
     тим часом повернув у чергу процес запису, при поверненні вони вже чекали.

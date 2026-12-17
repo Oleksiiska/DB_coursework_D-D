@@ -46,20 +46,39 @@ const SYSTEM_PHRASES = { "Dungeons & Dragons": "за D&D", Pathfinder: "за Pat
 const REF = { settings: {}, systems: [] };
 
 // ---------------------------------------------------------------- мережа
+// Помилку сторінка показує словами для людини, без кодів відповіді й назв винятків: текст дає
+// сервер (поле message, ErrorTranslator), а без нього — загальне речення за кодом. Технічні
+// подробиці (detail) лишаються у властивостях помилки — для консолі розробника
+const FAILURE_TEXT = {
+  0: "Сервер зараз не відповідає. Перевірте, чи запущено систему, і спробуйте ще раз.",
+  401: "Потрібно увійти.", 403: "Для цієї дії бракує прав.", 404: "Такого запису немає.",
+  409: "Дія суперечить поточному стану.", 422: "Перевірте введені дані.", 429: "Забагато спроб — зачекайте трохи й повторіть.",
+  502: "Сервер зараз не відповідає. Спробуйте за хвилину.", 503: "Частина системи зараз не відповідає. Спробуйте за хвилину.",
+  504: "Сервер не відповів вчасно. Спробуйте ще раз.",
+};
+const failureText = (status) => FAILURE_TEXT[status] || (status >= 500
+  ? "Сталася внутрішня помилка. Її записано в журнал; спробуйте ще раз." : "Запит не виконано. Спробуйте ще раз.");
+
 async function api(url, options) {
   let response;
   try {
     response = await fetch(url, options);
   } catch {
-    throw Object.assign(new Error("сервер не відповідає"), { status: 0 });
+    throw Object.assign(new Error(failureText(0)), { status: 0 });
   }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const reasons = body.reasons ? body.reasons.join("; ") : body.detail || response.statusText;
-    throw Object.assign(new Error(`${response.status}: ${reasons}`), { status: response.status });
+    const message = typeof body.message === "string" && body.message ? body.message : failureText(response.status);
+    throw Object.assign(new Error(message), { status: response.status, detail: body.detail, partitions: body.partitions || [] });
   }
   return body;
 }
+
+// Блок «Схожі пригоди»: недоступне сховище сервер називає сам (503 — «Графове сховище зараз
+// не відповідає…»); на будь-яку іншу збійну відповідь — що саме не вдалося, а не загальне речення
+const similarFailure = (error) => (error.status >= 500 && error.status !== 503
+  ? "Схожі пригоди зараз не підібрано: сталася внутрішня помилка, її записано в журнал. Решта сторінки працює — спробуйте оновити її за хвилину."
+  : error.message);
 
 const jsonBody = (data, method = "POST") => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
 
@@ -158,7 +177,7 @@ const RIGHTS = [
   { group: "play", perm: "download", label: "Завантажувати пригоди", where: "сторінка пригоди → «Завантажити»" },
   { group: "delete", perm: "moderate_reviews", label: "Видаляти чужі відгуки", where: "сторінка пригоди → «Видалити» біля відгуку" },
   { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ, очищати відкладені документи", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних» і «Відкладені документи» → «Очистити»" },
-  { group: "operate", perm: "configure", label: "Міняти швидкість генерації (і регулятор «адаптивно»), швидкість фонового читання й кількість шардів, вивантажувати відкладені документи на диск і повертати їх, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість», «Фонове читання», «Шарди: де лежать дані» і «Відкладені документи»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
+  { group: "operate", perm: "configure", label: "Міняти швидкість генерації (і регулятор «адаптивно»), швидкість фонового читання й кількість шардів, вивантажувати відкладені документи на диск і повертати їх, перерозподіляти записи недоступної зони між живими шардами, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість», «Фонове читання», «Шарди: де лежать дані» і «Відкладені документи»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
   { group: "operate", perm: "view_journal", label: "Читати журнал подій і міняти його рівні", where: "Кузня → «Сервісне вікно: журнал подій»" },
 ];
 const ADMIN_COMMAND = "scripts\\users.ps1 create --login admin --role admin";
@@ -374,8 +393,8 @@ const emptyState = (title, text) => `<div class="slab empty-state"><h3>${esc(tit
 const errorState = (error) => (error.status === 404
   ? emptyState("Такого запису немає", 'Можливо, посилання застаріло або в адресі помилка. Поверніться назад чи почніть <a href="#/">з каталогу пригод</a>.')
   : error.status === 503
-    ? emptyState("Частина сховища тимчасово недоступна", `Запис лежить на шарді, який зараз не відповідає. Дані не втрачено: щойно шард повернеться, картка відкриється. <span class="muted small">${esc(error.message)}</span>`)
-    : emptyState("Не вдалося отримати дані", `Причина: ${esc(error.message)}. Спробуйте ще раз за хвилину; якщо помилка повторюється, перевірте, чи запущено процес api.`));
+    ? emptyState("Частина системи тимчасово недоступна", esc(error.message))
+    : emptyState("Не вдалося отримати дані", `${esc(error.message)} Якщо повторюється, перевірте, чи запущено систему.`));
 // Видача без документів недоступної зони шарда (п. 4.4): решта показується, а не помилка на всю сторінку
 const partialNotice = (result) => (result.unavailable
   ? `<div class="notice warn">Не показано ${fmt(result.unavailable)} зі знайденого на цій сторінці: ${esc((result.unavailable_partitions || []).map((p) => partitionLabel(p, true)).join(", "))} тимчасово недоступна. Видача стане повною, щойно шард повернеться.</div>`
@@ -738,7 +757,7 @@ VIEWS.adventure = {
       $("adv-similar").innerHTML = items.length ? items.map((r) => `<a href="#/adventure/${enc(r.adventure_id)}" title="${esc(r.reason || "")}">
         <b>${esc(r.title)}</b><span>${esc(shared(r))}</span></a>`).join("")
         : '<div class="muted">Схожих пригод поки немає.</div>';
-    }).catch((error) => ($("adv-similar").innerHTML = `<div class="error small">${esc(error.message)}</div>`));
+    }).catch((error) => ($("adv-similar").innerHTML = `<div class="notice warn small">${esc(similarFailure(error))}</div>`));
     api(`/api/adventures/${enc(a.adventure_id)}/chain?level_from=1&level_to=20`).then((items) => {
       if (items.length < 2) return;
       $("adv-chain-box").hidden = false;
@@ -908,7 +927,8 @@ VIEWS.author = {
         <section class="section"><div class="section-head"><h2>Роботи</h2>${a.adventures.length < a.adventures_count
           ? `<span class="muted small">${fmt(a.adventures.length)} найновіших із ${fmt(a.adventures_count)}</span>` : ""}</div>
           ${a.adventures.length ? `<div class="grid">${a.adventures.map(tomeHTML).join("")}</div>` : '<div class="muted">Робіт у каталозі немає.</div>'}</section>
-        ${a.co_authors.length ? `<section class="section"><h2>Співавтори</h2><div class="chips">${a.co_authors.map(([id, name]) => `<a class="chip" href="#/author/${enc(id)}">${esc(name)}</a>`).join("")}</div></section>` : ""}`;
+        ${a.links_unavailable ? `<section class="section"><h2>Співавтори</h2><div class="notice warn small">${esc(a.links_unavailable)}</div></section>`
+          : a.co_authors.length ? `<section class="section"><h2>Співавтори</h2><div class="chips">${a.co_authors.map(([id, name]) => `<a class="chip" href="#/author/${enc(id)}">${esc(name)}</a>`).join("")}</div></section>` : ""}`;
     } catch (error) {
       box.innerHTML = errorState(error);
     }
@@ -1062,10 +1082,12 @@ VIEWS.monster = {
             ${m.environment.length ? `<section class="section"><h2>Середовище</h2><div class="chips">${m.environment.map((e) =>
               `<a class="chip" href="#/bestiary?environment=${enc(e)}">${esc(ENVIRONMENTS[e] || e)}</a>`).join("")}</div></section>` : ""}
             ${m.lore ? `<section class="section prose"><h2>Опис</h2><p>${esc(m.lore)}</p></section>` : ""}
-            <section class="section"><h2>Трапляються разом</h2>${m.seen_together.length ? `<div class="reco">${m.seen_together.map(([id, name, n]) =>
+            <section class="section"><h2>Трапляються разом</h2>${m.links_unavailable ? `<div class="notice warn small">${esc(m.links_unavailable)}</div>`
+              : m.seen_together.length ? `<div class="reco">${m.seen_together.map(([id, name, n]) =>
               `<a href="#/monster/${enc(id)}"><b>${esc(name)}</b><span>${fmt(n)} ${plural(n, "спільний бій", "спільні бої", "спільних боїв")}</span></a>`).join("")}</div>`
               : '<p class="muted">У записаних боях цей монстр не траплявся разом з іншими.</p>'}</section>
-            <section class="section"><h2>Пригоди з цим монстром</h2>${m.appears_in.length ? `<div class="reco">${m.appears_in.map(([id, title]) =>
+            <section class="section"><h2>Пригоди з цим монстром</h2>${m.links_unavailable ? '<p class="muted small">Перелік зʼявиться, щойно графове сховище відповість.</p>'
+              : m.appears_in.length ? `<div class="reco">${m.appears_in.map(([id, title]) =>
               `<a href="#/adventure/${enc(id)}"><b>${esc(title)}</b><span></span></a>`).join("")}</div>` : '<p class="muted">Пригод із цим монстром поки немає.</p>'}</section>
           </div>
         </div>`;
@@ -1372,8 +1394,9 @@ async function loadAtlas(params, refresh) {
   if (refresh) params.set("refresh", "true");
   try {
     const report = await api(`/api/analytics/niches?${params}`);
+    const roles = report.engine === "columnar" ? {} : await nodeRoles();
     if (seq !== atlas.seq || !$("atlas-run")) return;
-    renderAtlas(report);
+    renderAtlas(report, roles);
   } catch (error) {
     if (seq !== atlas.seq || !$("atlas-run")) return;
     const other = new URLSearchParams(params);
@@ -1408,8 +1431,45 @@ function columnarRunHTML(r) {
     </div>`;
 }
 
-function renderAtlas(r) {
+// Ролі вузлів наборів реплік зі сторінки «Система»: за ними «Атлас» показує, що етап map читав з вторинного
+// вузла шарда, поки первинний приймав запис (етап 21). Без стану системи — лише назва вузла
+async function nodeRoles() {
+  try {
+    const roles = {};
+    for (const set of (await api("/api/system")).replica_sets || []) {
+      for (const m of set.members || []) {
+        roles[m.host] = m.state;
+        roles[String(m.host).split(":")[0]] = m.state;
+      }
+    }
+    return roles;
+  } catch {
+    return {};
+  }
+}
+
+const NODE_ROLES = { PRIMARY: "первинний", SECONDARY: "вторинний" };
+
+function nodeLine(host, roles) {
+  if (!host) return "";
+  const hosts = String(host).split(", ");
+  const states = hosts.map((h) => roles[h] || roles[h.split(":")[0]]);
+  const label = states.map((s) => NODE_ROLES[s] || (s ? s.toLowerCase() : "")).filter(Boolean).join(", ");
+  const primary = states.includes("PRIMARY") && !states.includes("SECONDARY");
+  return `<div class="s mr-node${primary ? " primary" : ""}">вузол ${esc(hosts.map((h) => h.split(":")[0]).join(", "))}${label ? ` · ${esc(label)}` : ""}</div>`;
+}
+
+function renderAtlas(r, roles = {}) {
   const zones = r.zones || [];
+  const role = (z) => (z.host ? roles[z.host] || roles[String(z.host).split(":")[0]] : null);
+  const fromSecondary = zones.filter((z) => !z.error && role(z) === "SECONDARY").length;
+  const written = r.written_during == null ? ""
+    : ` Поки шарди рахували, шлях запису записав ${fmt(r.written_during)} ${plural(r.written_during, "пригоду", "пригоди", "пригод")}${r.snapshot
+      ? " — у звіт вони не потрапили, бо всі зони читаються на одному знімку" : ""}.`;
+  const replicasNote = fromSecondary
+    ? `<p class="mr-note mr-replicas"><b>Етап map читав з вторинних вузлів</b> (зон: ${fromSecondary} з ${zones.length}), а запис іде в первинні:
+        аналітика не забирає ресурсу в запису й не зупиняє його.${written}</p>`
+    : written && !r.cache_hit ? `<p class="mr-note mr-replicas">${written.trim()}</p>` : "";
   if ($("atlas-chart-title")) $("atlas-chart-title").textContent = r.engine === "columnar" ? "Верхні ніші" : "Внесок шардів у верхні ніші";
   const answered = zones.filter((z) => !z.error).length;
   const speedup = r.map_max_ms ? r.map_sum_ms / r.map_max_ms : null;
@@ -1429,8 +1489,9 @@ function renderAtlas(r) {
           <div class="v">${z.error ? "недоступна" : esc(z.shard || "один вузол")}</div>
           ${z.error ? `<div class="s warn">${esc(z.error)}</div>`
             : `<div class="s">${fmt(z.documents)} ${plural(z.documents, "пригода", "пригоди", "пригод")} → ${fmt(z.groups)} ${plural(z.groups, "група", "групи", "груп")}</div>
-               <div class="s hot">${ms(z.elapsed_ms)} на шарді</div>`}
+               <div class="s hot">${ms(z.elapsed_ms)} на шарді</div>${nodeLine(z.host, roles)}`}
         </div>`).join("")}</div>
+      ${replicasNote}
       <div class="mr-arrow" aria-hidden="true">↓ назад передаються лише часткові агрегати груп, а не документи ↓</div>
       <div class="tablet key mr-reduce">
         <div class="l">reduce у застосунку</div>
@@ -1838,9 +1899,16 @@ function storageHTML(st) {
 
 function zonesHTML(s) {
   const states = Object.entries(s.partitions || {});
+  const relocating = (p) => s.relocation && p !== "primary";
   const lines = states.map(([p, st]) => st.state === "down"
-    ? `<div class="notice warn"><b>${esc(partitionLabel(p))} недоступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}: її документи відкладаються й будуть записані, щойно шард повернеться; запис у решту зон триває. <span class="muted small">${esc(st.error || "")}</span></div>`
+    ? `<div class="notice warn"><b>${esc(partitionLabel(p))} недоступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}: ${relocating(p)
+      ? "її нові документи перерозподіляються між живими шардами й повернуться додому, щойно шард відновиться; записане на шард раніше недоступне до його повернення"
+      : "її документи відкладаються й будуть записані, щойно шард повернеться"}; запис у решту зон триває. <span class="muted small">${esc(st.error || "")}</span></div>`
     : `<div class="notice ok"><b>${esc(partitionLabel(p))} знову доступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}.</div>`);
+  const hosted = Object.entries(s.relocated || {}).filter(([, n]) => n > 0);
+  if (hosted.length) lines.push(`<div class="notice">Тимчасово в живих шардах: ${hosted.map(([p, n]) => `${fmt(n)} ${plural(n, "пригода", "пригоди", "пригод")} — ${esc(partitionLabel(p, true))}`).join("; ")}.
+    Пошук і картки бачать їх уже зараз; додому вони повернуться самі, щойно зона стане доступна.</div>`);
+  if (s.relocation && !hosted.length && !states.some(([, st]) => st.state === "down")) lines.push('<div class="muted small">Перерозподіл увімкнено: якщо шард стане недоступним, його нові документи писатимуться в живі шарди, а не відкладатимуться.</div>');
   if (s.deferred_batches) lines.push(`<div class="notice${s.deferred_batches > s.deferred_limit ? " warn" : ""}">Відкладено ${fmt(s.deferred_documents)} документів (${fmt(s.deferred_batches)} частин пакетів при межі ${fmt(s.deferred_limit)}) — чекають відновлення зони.${s.deferred_batches > s.deferred_limit ? ' <b>Межу перевищено: джерела на паузі.</b> <a href="#/forge?panel=deferred">Оберіть дію</a>' : ""}</div>`);
   if (s.shards_source === "zones") {
     lines.push(`<div class="muted small">Підрахунок за зонами: $collStats іде на всі шарди й зараз відмовляє, тож живі шарди пораховано окремими запитами лише в їхні зони (раз на 3 с)${(s.shards_unavailable || []).length ? `; для недоступного (${esc(s.shards_unavailable.join(", "))}) — останнє відоме значення` : ""}.</div>`);
@@ -1908,11 +1976,13 @@ function syncChart() {
 }
 
 const sumBy = (object, prefix) => Object.entries(object || {}).filter(([k]) => k.startsWith(prefix)).reduce((a, [, v]) => a + v, 0);
-// Запис і відкладення за зонами, середнє за 5 с (лічильники ingest.zone.saved|deferred.zone<N>, п. 4.4):
-// шард з індексом i (за назвою) обслуговує зону i + 1; один вузол без шардування — сума всіх зон
+// Запис, відкладення й перерозподіл за зонами, середнє за 5 с (лічильники ingest.zone.saved|deferred|relocated|returned.zone<N>,
+// п. 4.4): шард з індексом i (за назвою) обслуговує зону i + 1; один вузол без шардування — сума всіх зон.
+// saved живої зони включає й пригоди недоступної, перерозподілені в неї; relocated — скільки пригод зони пішло в живі,
+// returned — скільки тимчасово розміщених повертається в неї
 function zoneFlow(rates, index) {
   const pick = (state) => (index == null ? sumBy(rates, `ingest.zone.${state}.`) : rates[`ingest.zone.${state}.zone${index + 1}`] || 0);
-  return { saved: pick("saved"), deferred: pick("deferred") };
+  return { saved: pick("saved"), deferred: pick("deferred"), relocated: pick("relocated"), returned: pick("returned") };
 }
 
 function zoneLabels(count) {
@@ -1961,14 +2031,15 @@ function onStats(s) {
 }
 
 // Сповіщення на всіх сторінках: відкладена черга переповнена (п. 4.4) — джерела стоять на паузі,
-// і адміністратор має обрати дію: вивантажити відкладене на диск чи очистити
+// і адміністратор має обрати дію: вивантажити відкладене на диск, очистити чи перерозподілити між живими шардами
 function renderAlertBar(s) {
   const bar = $("alert-bar");
   if (!bar) return;
   const overflow = s.deferred_limit && s.deferred_batches > s.deferred_limit;
   const html = overflow
     ? `<span class="msg"><b>Відкладена черга переповнена:</b> ${fmt(s.deferred_batches)} частин (${fmt(s.deferred_documents)} документів) при межі ${fmt(s.deferred_limit)} —
-        зона шарда довго недоступна, тож джерела стоять на паузі, щоб не переповнити пам'ять Redis.</span>
+        зона шарда довго недоступна, тож джерела стоять на паузі, щоб не переповнити пам'ять Redis. Відкладене можна вивантажити на диск,
+        очистити або перерозподілити між живими шардами.</span>
         ${can("configure") ? '<a class="rune small" href="#/forge?panel=deferred">Обрати дію</a>' : '<span class="muted">Дію обирає адміністратор у «Кузні».</span>'}`
     : "";
   if (bar.dataset.html === html) return;
@@ -2028,12 +2099,18 @@ function renderForge(s) {
   const labels = zoneLabels(names.length);
   const max = Math.max(1, ...names.map((n) => s.shards[n]));
   const down = new Set(s.shards_unavailable || []);
+  const hosted = s.relocated || {};
   $("shards").innerHTML = names.length ? names.map((n, i) => {
     const flow = zoneFlow(r, names.length > 1 ? i : null);
+    const away = names.length > 1 ? hosted[`zone${i + 1}`] || 0 : 0;
+    const others = names.filter((_, j) => j !== i && !down.has(names[j])).join(" і ");
     const note = down.has(n)
-      ? `<small class="warn">недоступний${flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)} док/с` : ""}</small>`
-      : flow.saved >= 0.5 || flow.deferred >= 0.5
-        ? `<small>+${fmt(flow.saved)} док/с${flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)}` : ""}</small>` : "";
+      ? `<small class="warn">недоступний${flow.relocated >= 0.5 ? ` · перерозподіляється ${fmt(flow.relocated)} док/с${others ? ` у ${esc(others)}` : ""}`
+          : flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)} док/с` : ""}</small>${away ? `<small class="relocate">тимчасово в живих шардах: ${fmt(away)}</small>` : ""}`
+      : flow.saved >= 0.5 || flow.deferred >= 0.5 || flow.returned >= 0.5 || away
+        ? `<small>+${fmt(flow.saved)} док/с${flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)}` : ""}</small>${flow.returned >= 0.5
+          ? `<small class="relocate">повертається додому ${fmt(flow.returned)} док/с${away ? `, ще ${fmt(away)}` : ""}</small>`
+          : away ? `<small class="relocate">чекають повернення додому: ${fmt(away)}</small>` : ""}` : "";
     return `<div class="shard${down.has(n) ? " down" : ""}"><div class="sname">${esc(n)}<small>${names.length > 1 ? labels[i] : "один вузол"}</small></div>
       <div class="crucible"><i style="width:${((s.shards[n] / max) * 100).toFixed(1)}%"></i></div><div class="num">${fmt(s.shards[n])}${note}</div></div>`;
   }).join("")
@@ -2271,7 +2348,7 @@ function wirePurgePanel() {
 
 // ---------------------------------------------------------------- відкладені документи (п. 4.4)
 // Документи недоступної зони чекають у Redis окремими частинами. Понад межу (3 × межа черги) джерела стають на паузу,
-// а адміністратор обирає дію: вивантажити частини на диск (повернути — пізніше) або очистити. Панель опитує сервер
+// а адміністратор обирає дію: вивантажити частини на диск (повернути — пізніше), очистити або перерозподілити записи між живими шардами. Панель опитує сервер
 // кожні 3 с, поки «Кузня» відкрита
 const DEFERRED_POLL_MS = 3000;
 const deferredPanel = { timer: null, busy: false, state: null };
@@ -2285,7 +2362,8 @@ function deferredPanelHTML() {
   return `<section class="slab section" id="deferred-panel"><h2>Відкладені документи: коли зона довго недоступна</h2>
     <p class="muted small">Поки шард недоступний, документи його зони чекають у Redis окремими частинами, а запис у решту зон триває; щойно шард
       повернеться, процес запису допише їх сам. Якщо шард не повертається довго, частин стає більше за межу (утричі більше за межу черги) —
-      джерела стають на паузу, щоб не переповнити пам'ять Redis, і тут адміністратор обирає, що робити з накопиченим.</p>
+      джерела стають на паузу, щоб не переповнити пам'ять Redis, і тут адміністратор обирає, що робити з накопиченим: вивантажити на диск,
+      очистити або перерозподілити записи між живими шардами.</p>
     ${can("configure") ? `<div id="deferred-body">${loading}</div>` : lockNote("Керувати відкладеними документами")}</section>`;
 }
 
@@ -2294,12 +2372,17 @@ const bytesOrDash = (n) => (n ? bytes(n) : "0 КіБ");
 function deferredBodyHTML(st) {
   const zones = (st.partitions || []).map((row) => `<li>${esc(partitionLabel(row.partition))}: ${fmt(row.parts)} ${plural(row.parts, "частина", "частини", "частин")},
       ${fmt(row.documents)} док.${row.oldest ? `, найдавніша з ${esc(new Date(row.oldest).toLocaleTimeString("uk-UA"))}` : ""}</li>`).join("");
-  const state = st.overflow
+  const state = (st.overflow
     ? `<span class="badge warn">переповнено: ${fmt(st.parts)} з ${fmt(st.limit)} частин</span><b>Джерела на паузі — оберіть дію нижче.</b>`
     : st.parts
       ? `<span class="badge idle">${fmt(st.parts)} з ${fmt(st.limit)} частин</span><span class="muted small">межу не перевищено: джерела пишуть далі</span>`
-      : '<span class="badge ok">відкладеного немає</span>';
+      : '<span class="badge ok">відкладеного немає</span>')
+    + (st.relocation ? '<span class="badge ok">перерозподіл увімкнено</span>' : "");
   const none = !st.parts || deferredPanel.busy;
+  const hosted = Object.entries(st.relocated || {}).filter(([, n]) => n > 0);
+  const relocatedLine = hosted.length
+    ? `<p class="relocated">Зараз тимчасово в живих шардах: ${hosted.map(([p, n]) => `${esc(partitionLabel(p, true))} — ${fmt(n)} ${plural(n, "пригода", "пригоди", "пригод")}`).join("; ")}.</p>`
+    : "";
   const files = (st.files || []).map((f) => `<tr><td><code>${esc(f.name)}</code></td><td>${esc(new Date(f.created_at).toLocaleString("uk-UA"))}</td>
       <td class="num">${fmt(f.parts)}</td><td class="num">${fmt(f.documents)}</td><td class="num">${bytesOrDash(f.size_bytes)}</td>
       <td>${esc((f.partitions || []).map((p) => partitionLabel(p, true)).join(", ") || "—")}</td>
@@ -2319,10 +2402,15 @@ function deferredBodyHTML(st) {
           Пригоди з цих частин уже є в пошуковому індексі й графі (запис пише туди весь пакет), тож їх звідти буде прибрано, щойно зона повернеться.</p>
         ${can("delete_data") ? `<button class="rune small danger" type="button" data-deferred="clear"${none ? " disabled" : ""}>Очистити</button>`
           : '<p class="rate-note lock">Очищати може лише роль із правом видаляти дані.</p>'}</div>
-      <div class="deferred-card muted-card"><h3>Перерозподілити між живими шардами — ні</h3>
-        <p class="small">MongoDB передає діапазон зони іншому шарду лише перенесенням фрагментів, а переносить їх сам шард-донор: поки він недоступний,
-          перерозподіл неможливий. Від втрати шарда захищає набір реплік: <code>scripts\\replicas.ps1 on</code> — тоді відмова вузла шарда означає
-          вибори нового первинного за ~10 с, а не недоступну зону.</p></div>
+      <div class="deferred-card${st.relocation ? " on" : ""}"><h3>Перерозподілити між живими шардами</h3>
+        <p class="small">Нові пригоди недоступної зони записуються в живі шарди — порівну між ними, з позначкою домашньої зони, — а накопичене
+          відкладене дописується туди ж, тож джерела не стоять. Пошук і картки бачать ці пригоди одразу; щойно шард повернеться, процес запису сам
+          перенесе їх додому. Те, що вже лежить на недоступному шарді, перенести не можна (фрагменти віддає лише сам шард) — воно відкриється
+          з його поверненням, а від цього захищають репліки: <code>scripts\\replicas.ps1 on</code>.</p>
+        ${relocatedLine}
+        ${st.relocation
+          ? `<button class="ghost small" type="button" data-deferred="keep"${deferredPanel.busy ? " disabled" : ""}>Вимкнути: знову відкладати</button>`
+          : `<button class="rune small" type="button" data-deferred="relocate"${deferredPanel.busy ? " disabled" : ""}>Увімкнути перерозподіл</button>`}</div>
     </div>
     <p class="small" id="deferred-result" aria-live="polite"></p>
     <h3 class="deferred-files-title">Файли на диску</h3>
@@ -2363,6 +2451,10 @@ const DEFERRED_DONE = {
   clear: (r) => `Очищено: частин ${fmt(r.parts)}, документів ${fmt(r.documents)}.`
     + (r.skipped ? ` Тим часом повернулися в чергу й будуть записані: ${fmt(r.skipped)}.` : "")
     + ` Пригод, які приберуться з індексу й графа після відновлення зони: ${fmt(r.discarded_keys)}.`,
+  relocate: (r) => "Перерозподіл увімкнено: нові документи недоступних зон пишуться в живі шарди."
+    + (r.parts ? ` Накопичене (${fmt(r.parts)} ${plural(r.parts, "частина", "частини", "частин")}, ${fmt(r.documents)} док.) процес запису допише туди ж за кілька секунд.` : "")
+    + " Додому вони повернуться самі, щойно шард відновиться.",
+  keep: () => "Перерозподіл вимкнено: документи недоступних зон знову відкладаються. Уже перерозподілені повернуться додому, щойно їхні зони стануть доступні.",
 };
 
 async function runDeferred(action, file) {
@@ -2370,6 +2462,8 @@ async function runDeferred(action, file) {
   const downZones = Object.entries((live.last || {}).partitions || {}).filter(([, v]) => v.state === "down").map(([p]) => p);
   if (action === "clear" && !confirm(`Очистити ${fmt(st.documents)} відкладених документів (${fmt(st.parts)} частин)? У MongoDB вони вже не потраплять — це втрата даних, її не скасувати.`)) return;
   if (action === "dump" && !confirm(`Вивантажити ${fmt(st.parts)} частин (${fmt(st.documents)} документів) з Redis у файл на диску? Повернути їх можна кнопкою «Повернути».`)) return;
+  if (action === "relocate" && !confirm("Увімкнути перерозподіл? Нові документи недоступної зони писатимуться в живі шарди (з позначкою домашньої зони), "
+    + "накопичене відкладене — теж. Коли шард повернеться, система сама перенесе їх додому.")) return;
   if (action === "restore") {
     const info = (st.files || []).find((f) => f.name === file) || {};
     const blocked = (info.partitions || []).filter((p) => downZones.includes(p));
@@ -2382,7 +2476,8 @@ async function runDeferred(action, file) {
   try {
     const result = action === "restore" ? await api("/api/admin/deferred/restore", jsonBody({ file }))
       : action === "clear" ? await api("/api/admin/deferred/clear", jsonBody({}))
-        : await api("/api/admin/deferred/dump", jsonBody({}));
+        : action === "relocate" || action === "keep" ? await api("/api/admin/deferred/relocation", jsonBody({ enabled: action === "relocate" }))
+          : await api("/api/admin/deferred/dump", jsonBody({}));
     deferredPanel.busy = false;
     renderDeferred(result.state || st);
     $("deferred-result").innerHTML = DEFERRED_DONE[action](result);
@@ -2622,6 +2717,7 @@ const SYNC_PHASES = { backfill: "початкове завантаження", s
 const DRILLS = [
   ["shard", "R2", "Шард цілком", "зона шарда недоступна; решта зон пишеться, документи зони відкладаються й дописуються після повернення", ""],
   ["shard-primary -Kill", "R1", "Первинний вузол шарда", "вибори ~10 с: запис у зону на мить чекає, читання триває з вторинного; підтверджені записи цілі", "потрібні репліки"],
+  ["shard-majority -Kill", "R1", "2 з 3 вузлів шарда", "більшості немає — первинного не буде: запис у зону відкладається й дописується після повернення, читання й «Атлас» — з вторинного, що лишився", "потрібні репліки"],
   ["network", "R1", "Первинний без мережі", "ізольований вузол сам стає вторинним, більшість обирає новий; після повернення він наздоганяє", "потрібні репліки"],
   ["step-down", "R1", "Планове перемикання", "кнопка «Поступитися» нижче — те саме без зупинки контейнера", "потрібні репліки"],
   ["config-primary", "R3", "Первинний сервера конфігурації", "маршрутизація триває з кешу mongos; зміни зон чекають на вибори", "потрібні репліки"],

@@ -599,7 +599,9 @@ class ZonePartial:
 
     `groups` — агрегат за ключем групи (порожній рядок — значення не вказано),
     `documents` — скільки пригод зони потрапило в запит, `shard` — шард, на
-    який маршрутизатор надіслав запит (за планом explain).
+    який маршрутизатор надіслав запит (за планом explain), `host` — вузол
+    набору реплік цього шарда, обраний за перевагою читання аналітики (з
+    наборами реплік — вторинний, тож запит не займає первинного, що приймає запис).
     """
 
     zone: ZoneBounds
@@ -607,6 +609,7 @@ class ZonePartial:
     documents: int = 0
     shard: str | None = None
     elapsed_ms: int = 0
+    host: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -695,6 +698,22 @@ class SpoolFile:
     documents: int
     size_bytes: int
     created_at: datetime
+    partitions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RelocationOutcome:
+    """Підсумок перерозподілу: документи недоступних зон записано в живі (п. 4.4).
+
+    `targets` — ключ документа → зона, куди його тимчасово розміщено;
+    `failed_keys` — документи, яких не вдалося розмістити (живої зони немає або
+    й вона впала), і `partitions` — їхні домашні зони: ці документи йдуть у
+    відкладений запис, як і без перерозподілу.
+    """
+
+    saved: int = 0
+    targets: dict[str, str] = field(default_factory=dict)
+    failed_keys: tuple[str, ...] = ()
     partitions: tuple[str, ...] = ()
 
 

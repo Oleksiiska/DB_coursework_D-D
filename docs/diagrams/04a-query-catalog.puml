@@ -90,6 +90,7 @@ GetMonsterCardHandler --> MonsterRepository
 GetNicheAnalyticsHandler --> AdventureRepository
 GetNicheAnalyticsHandler --> "0..1" AnalyticsStore
 GetNicheAnalyticsHandler --> CacheStore
+GetNicheAnalyticsHandler --> "0..1" MetricsSink
 GetNicheAnalyticsHandler --> NicheAggregator
 GetNicheAnalyticsHandler --> ShardKeyService
 GetPlayStatisticsHandler --> CacheStore

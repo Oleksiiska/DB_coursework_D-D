@@ -100,6 +100,7 @@ m_infrastructure_observability <-- m_infrastructure_messaging
 m_domain_values <-- m_infrastructure_observability
 m_domain_entities <-- m_infrastructure_persistence
 m_domain_errors <-- m_infrastructure_persistence
+m_domain_services <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_persistence
 m_infrastructure_observability <-- m_infrastructure_persistence
 m_domain_values <-- m_infrastructure_sources

@@ -24,6 +24,9 @@
       shard            R2  шард цілком (усі вузли набору): зона недоступна, решта працює,
                            документи зони відкладаються й дописуються після повернення
       shard-primary    R1  первинний вузол шарда -Shard (потрібні репліки): вибори ~10 с
+      shard-majority   R1  2 з 3 вузлів шарда -Shard — первинний і один вторинний (потрібні
+                           репліки): більшості немає, первинного не буде; запис у зону
+                           відкладається, читання зони — з вторинного, що лишився
       config-primary   R3  первинний вузол сервера конфігурації (потрібні репліки)
       network          R1  первинний вузол шарда відокремлено від мережі (потрібні репліки)
       step-down        R1  планове перемикання: первинний поступається (потрібні репліки)
@@ -46,7 +49,7 @@
 .PARAMETER Scenario
     Назва сценарію з переліку вище.
 .PARAMETER Shard
-    Номер шарда для shard, shard-primary, network, step-down: 1, 2 або 3 (типово 2).
+    Номер шарда для shard, shard-primary, shard-majority, network, step-down: 1, 2 або 3 (типово 2).
 .PARAMETER Kill
     docker kill замість docker stop — аварійна зупинка без завершення роботи процесу.
 .PARAMETER Crash
@@ -69,7 +72,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('shard', 'shard-primary', 'config-primary', 'network', 'step-down', 'server', 'mongos',
+    [ValidateSet('shard', 'shard-primary', 'shard-majority', 'config-primary', 'network', 'step-down', 'server', 'mongos',
                  'postgres-primary', 'postgres-standby', 'clickhouse', 'elasticsearch', 'neo4j', 'redis', 'api',
                  'ingest-worker', 'generator', 'reader', 'memory')]
     [string]$Scenario,
@@ -199,7 +202,7 @@ function Get-NetworkName([string]$Container) {
 }
 
 $replicated = (Get-Setting 'MONGO_REPLICAS' '1') -eq '3'
-if ($Scenario -in @('shard-primary', 'config-primary', 'network', 'step-down', 'server')) {
+if ($Scenario -in @('shard-primary', 'shard-majority', 'config-primary', 'network', 'step-down', 'server')) {
     if (-not $replicated) {
         Write-Host "Сценарій $Scenario потребує наборів реплік по 3 вузли: scripts\replicas.ps1 on" -ForegroundColor Red
         exit 2
@@ -226,6 +229,14 @@ switch ($Scenario) {
         $note = "усі вузли шарда $Shard ($($targets -join ', '))"
     }
     'shard-primary' { $targets = @(Get-Primary $shardSet); $note = "первинний вузол $shardSet ($($targets[0]))" }
+    'shard-majority' {
+        # первинний і ще один вузол набору: лишається один із трьох — менше за більшість (2)
+        $primary = Get-Primary $shardSet
+        $other = @("mongo-shard-$Shard", "mongo-shard-${Shard}b", "mongo-shard-${Shard}c") |
+            Where-Object { $_ -ne $primary } | Select-Object -First 1
+        $targets = @($primary, $other)
+        $note = "2 з 3 вузлів $shardSet ($($targets -join ', ')): більшості немає — первинного не буде"
+    }
     'config-primary' { $targets = @(Get-Primary 'cfg'); $note = "первинний вузол сервера конфігурації ($($targets[0]))" }
     'network' { $targets = @(Get-Primary $shardSet); $note = "первинний вузол $shardSet ($($targets[0])) без мережі" }
     'step-down' { $note = "планова поступка первинного вузла $shardSet" }
@@ -323,6 +334,9 @@ try {
         }
         if ($Scenario -eq 'memory') {
             Write-Host 'Джерела мають стати на паузу (банер у «Кузні», «Що зараз не так»); підвищення швидкості — відмова 503.' -ForegroundColor Yellow
+        }
+        if ($Scenario -eq 'shard-majority') {
+            Write-Host "У наборі $shardSet лишився один вузол із трьох: первинного немає (сторінка «Система»), запис у зону шарда $Shard відкладається, картки й «Атлас» читають з вторинного." -ForegroundColor Yellow
         }
         Wait-Seconds $DownSeconds
     }

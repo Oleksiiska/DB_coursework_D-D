@@ -75,6 +75,40 @@ class ShardKeyService:
         трьох шардах) — без повторного хешування ідентифікатора."""
         return int(key_value) * self.shard_count // self.BUCKETS
 
+    def _zone_lows(self) -> list[int]:
+        """Перший кошик кожної зони й за ними — BUCKETS (кінець останньої)."""
+        return [-(-i * self.BUCKETS // self.shard_count) for i in range(self.shard_count)] + [self.BUCKETS]
+
+    def relocation_keys(self, key_value: str) -> dict[int, str]:
+        """Ключі тимчасового розміщення документа з кошиком `key_value` в інших
+        зонах (п. 4.4, перерозподіл записів недоступної зони): зона j отримує
+        кошик з тим самим зміщенням від свого початку, що й домашній кошик —
+        від початку домашньої зони (за модулем розміру зони j).
+
+        Ключ детермінований: читання знаходить тимчасово розміщений документ за
+        одним ідентифікатором, без окремого реєстру переміщень, а повторний запис
+        того самого документа потрапляє в той самий кошик і не дублює його."""
+        bucket = int(key_value)
+        home = self.zone_of_key(key_value)
+        lows = self._zone_lows()
+        offset = bucket - lows[home]
+        keys: dict[int, str] = {}
+        for zone in range(self.shard_count):
+            if zone != home:
+                size = lows[zone + 1] - lows[zone]
+                keys[zone] = f"{lows[zone] + offset % size:04d}"
+        return keys
+
+    def relocation_target(self, key_value: str, available: Iterable[int]) -> int | None:
+        """Зона тимчасового розміщення серед доступних, крім домашньої: за
+        номером кошика, тож документи недоступної зони рівномірно діляться між
+        живими зонами. None — живої зони, крім домашньої, немає."""
+        home = self.zone_of_key(key_value)
+        options = sorted({zone for zone in available if zone != home and 0 <= zone < self.shard_count})
+        if not options:
+            return None
+        return options[int(key_value) % len(options)]
+
     def zone_bounds(self) -> list[tuple[str | None, str | None]]:
         """Межі зон [нижня, верхня) як значення shard_key.
 

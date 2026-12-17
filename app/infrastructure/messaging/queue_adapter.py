@@ -62,8 +62,8 @@ return 1
 
 
 class QueueAdapter:
-    """Реалізує чотири порти: `EventPublisher`, `EventConsumer`, `DeferredQueue`
-    і `DeferredArchive`.
+    """Реалізує п'ять портів: `EventPublisher`, `EventConsumer`, `DeferredQueue`,
+    `DeferredArchive` і `RelocationSwitch`.
 
     Один адаптер — вузькі контракти: джерела бачать лише публікацію,
     процес запису — читання й відкладення. Запис потоку — один пакет документів;
@@ -78,7 +78,9 @@ class QueueAdapter:
     чекають поза потоком (п. 4.4): упорядкована множина з часом готовності
     як вагою, тексти документів і опис частини — у двох хешах. Ключі
     документів, які адміністратор відкинув (очищення відкладеного), чекають
-    прибирання проекцій у множині DISCARDED_KEY.
+    прибирання проекцій у множині DISCARDED_KEY. Вибір адміністратора
+    «перерозподіляти записи недоступної зони між живими» — рядок RELOCATION_KEY,
+    спільний для всіх процесів запису.
     """
 
     TOPIC_DOCUMENTS = "documents"
@@ -88,6 +90,7 @@ class QueueAdapter:
     DEFERRED_PAYLOAD_KEY = "queue:{}:deferred:payload"
     DEFERRED_META_KEY = "queue:{}:deferred:meta"
     DISCARDED_KEY = "queue:{}:discarded"
+    RELOCATION_KEY = "queue:{}:relocate"
     CLAIM_IDLE_MS = 60_000
     #: Як часто шукати завислі пакети, якщо нових немає
     CLAIM_INTERVAL_SECONDS = 5.0
@@ -292,6 +295,17 @@ class QueueAdapter:
 
     async def discarded_count(self, topic: str) -> int:
         return int(await self._client.scard(self.DISCARDED_KEY.format(topic)))
+
+    # --- порт RelocationSwitch (перерозподіл записів недоступної зони, п. 4.4) ---
+
+    async def relocation_enabled(self, topic: str) -> bool:
+        return _text(await self._client.get(self.RELOCATION_KEY.format(topic)) or b"") == "1"
+
+    async def set_relocation(self, topic: str, enabled: bool) -> None:
+        if enabled:
+            await self._client.set(self.RELOCATION_KEY.format(topic), "1")
+        else:
+            await self._client.delete(self.RELOCATION_KEY.format(topic))
 
     async def _ensure_group(self, stream: str) -> None:
         """Група споживачів читає потік від початку: пакети, опубліковані до

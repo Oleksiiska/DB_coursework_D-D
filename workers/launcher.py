@@ -73,7 +73,9 @@ async def build(name: str, container: Container):
         await container.ensure_storage(adapters)
         return IngestWorker(adapters.consumer, container.ingest_handler(adapters), batch_size=settings.batch_size,
                             deferred=adapters.deferred, health=adapters.health, publisher=adapters.publisher,
-                            queue_limit=settings.queue_limit, cleanup=container.clean_discarded_handler(adapters))
+                            queue_limit=settings.queue_limit, cleanup=container.clean_discarded_handler(adapters),
+                            relocation=adapters.archive, handback=container.return_relocated_handler(adapters),
+                            zones=container.partitions())
     if name == "migrate":
         await container.connect_documents()
         data = container.migrate_data_handler()

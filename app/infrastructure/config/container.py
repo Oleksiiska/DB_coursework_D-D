@@ -37,6 +37,7 @@ from app.application.commands import (
     MonitorStorageHandler,
     PurgeDocumentsHandler,
     RegisterUserHandler,
+    ReturnRelocatedHandler,
     ReviewAdventureHandler,
     SyncActivityHandler,
     SyncAnalyticsHandler,
@@ -599,11 +600,14 @@ class Container:
 
     def graph_driver(self) -> Any:
         """Асинхронний драйвер графового сховища; автентифікацію в локальному
-        стенді вимкнено (таблиця 4.8)."""
+        стенді вимкнено (таблиця 4.8). Межі часу короткі: недоступне сховище —
+        відповідь за секунди (5 с на з'єднання, до 3 с повторів читання), а не
+        за 30 с повторів драйвера, поки читач дивиться на порожню сторінку."""
         if self._graph is None:
             from neo4j import AsyncGraphDatabase
 
-            self._graph = AsyncGraphDatabase.driver(self._settings.graph_uri, auth=None)
+            self._graph = AsyncGraphDatabase.driver(self._settings.graph_uri, auth=None, connection_timeout=5.0,
+                                                    max_transaction_retry_time=3.0)
         return self._graph
 
     # --- адаптери ---
@@ -627,6 +631,8 @@ class Container:
                 shard_key_of=keys.key_value if sharded else None,
                 partition_of=(lambda entity_id: zone_partition(keys.shard_for(entity_id))) if sharded else None,
                 health=self.partition_health() if guarded else None,
+                # перерозподіл записів недоступної зони між живими (п. 4.4) — лише для пригод
+                shard_keys=keys if kind is DocumentKind.ADVENTURE else None,
             )
             repository.analytics_read_preference = self.analytics_read_preference()
             if not guarded:
@@ -827,13 +833,15 @@ class Container:
             play_statistics=GetPlayStatisticsHandler(
                 adapters.monsters, adapters.characters, adapters.encounters, adapters.cache),
             niche_analytics=GetNicheAnalyticsHandler(
-                adapters.adventures, s["shard_keys"], s["niche_aggregator"], adapters.cache, adapters.analytics),
+                adapters.adventures, s["shard_keys"], s["niche_aggregator"], adapters.cache, adapters.analytics,
+                metrics=adapters.metrics),
             live_stats=GetLiveStatsHandler(
                 adapters.metrics, adapters.cache, adapters.publisher, adapters.adventures,
                 queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate,
                 deferred=adapters.deferred, partitions=self.partitions(),
                 monitor=self.resource_monitor(), policy=self.memory_policy(),
-                default_adaptive=bool(self._settings.generator_adaptive), zones=s["shard_keys"].zones()),
+                default_adaptive=bool(self._settings.generator_adaptive), zones=s["shard_keys"].zones(),
+                relocation=adapters.archive),
             ingest=self.ingest_handler(adapters),
             configure_rate=ConfigureRateHandler(adapters.cache, default_rate=self._settings.default_rate,
                                                 monitor=self.resource_monitor(), policy=self.memory_policy(),
@@ -903,9 +911,17 @@ class Container:
         return FileDeferredSpool(self._settings.spool_dir)
 
     def manage_deferred_handler(self, adapters: Adapters) -> ManageDeferredHandler:
-        """Дії адміністратора з відкладеним: черга Redis і тека файлів на диску."""
+        """Дії адміністратора з відкладеним: черга Redis, тека файлів на диску й
+        перемикач перерозподілу записів недоступної зони між живими шардами."""
         queue = adapters.archive or self.queue()
-        return ManageDeferredHandler(queue, adapters.deferred, self.deferred_spool(), limit=self.deferred_limit)
+        return ManageDeferredHandler(queue, adapters.deferred, self.deferred_spool(), limit=self.deferred_limit,
+                                     relocation=queue, adventures=adapters.adventures,
+                                     zones=self._services["shard_keys"].zones())
+
+    def return_relocated_handler(self, adapters: Adapters) -> ReturnRelocatedHandler:
+        """Повернення тимчасово розміщених пригод у домашні зони (процес запису)."""
+        return ReturnRelocatedHandler(adapters.adventures, self.partition_health(),
+                                      self._services["shard_keys"].zones(), metrics=adapters.metrics)
 
     def clean_discarded_handler(self, adapters: Adapters) -> CleanDiscardedHandler:
         """Прибирання проекцій очищених відкладених пригод (процес запису)."""
@@ -962,7 +978,7 @@ class Container:
 
     def change_feed(self) -> MongoChangeFeed:
         return MongoChangeFeed(self.documents_database(), AdventureDocument.Settings.name,
-                               OdmDocumentMapper(AdventureDocument))
+                               OdmDocumentMapper(AdventureDocument), shard_key_of=self.shard_keys().key_value)
 
     def sync_analytics_handler(self) -> SyncAnalyticsHandler:
         """Процес analytics-sync: потік змін пригод у стовпцеве сховище."""

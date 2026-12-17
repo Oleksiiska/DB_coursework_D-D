@@ -11,7 +11,7 @@ from app.application.commands.activity import (
 from app.application.commands.configure_log_level import ConfigureLogLevelHandler
 from app.application.commands.configure_rate import ConfigureRateHandler, ConfigureReadRateHandler
 from app.application.commands.configure_shards import ConfigureShardLayoutHandler
-from app.application.commands.deferred import CleanDiscardedHandler, ManageDeferredHandler
+from app.application.commands.deferred import CleanDiscardedHandler, ManageDeferredHandler, ReturnRelocatedHandler
 from app.application.commands.ingest_document import IngestDocumentHandler
 from app.application.commands.migrations import MigrateDataHandler, MigrateSchemaHandler, first_accounts_migration
 from app.application.commands.monitor_storage import MonitorStorageHandler
@@ -40,6 +40,7 @@ __all__ = [
     "PurgeDocumentsHandler",
     "RebuildProjectionsHandler",
     "RegisterUserHandler",
+    "ReturnRelocatedHandler",
     "ReviewAdventureHandler",
     "SyncActivityHandler",
     "SyncAnalyticsHandler",

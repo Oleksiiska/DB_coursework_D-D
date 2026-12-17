@@ -15,7 +15,7 @@ from app.application.dto import (
     dto_to_dict,
 )
 from app.domain.entities import Author
-from app.domain.errors import EntityNotFound
+from app.domain.errors import EntityNotFound, StorageUnavailable
 from app.domain.ports import (
     AdventureRepository,
     CacheStore,
@@ -26,6 +26,11 @@ from app.domain.ports import (
 )
 
 log = logging.getLogger("api")
+
+#: Що бачить читач, коли графове сховище не відповідає: картка відкривається,
+#: а замість зв'язків — пояснення (такий стан не кешується)
+GRAPH_UNAVAILABLE = ("Зв'язки з графового сховища зараз недоступні: воно не відповідає. "
+                     "Решта картки — з документного сховища; зв'язки з'являться, щойно граф повернеться.")
 
 
 async def _cached(
@@ -43,6 +48,8 @@ async def _cached(
     if payload is not None:
         return dto_from_dict(card_type, json.loads(payload))
     card = await build()
+    if getattr(card, "links_unavailable", None):
+        return card  # неповна картка (граф недоступний) не кешується: інакше 10 хв без зв'язків
     try:
         await cache.set(key, json.dumps(dto_to_dict(card), ensure_ascii=False).encode("utf-8"), ttl)
     except Exception as error:  # noqa: BLE001
@@ -91,8 +98,13 @@ class GetMonsterCardHandler:
             if monster is None:
                 raise EntityNotFound("monster", monster_id)
             card = MonsterCardDTO.from_entity(monster)
-            card.appears_in = await self._graph.adventures_with_monster(monster_id, self.APPEARS_IN_LIMIT)
-            together = await self._graph.seen_together(monster_id, self.SEEN_TOGETHER_LIMIT)
+            try:
+                card.appears_in = await self._graph.adventures_with_monster(monster_id, self.APPEARS_IN_LIMIT)
+                together = await self._graph.seen_together(monster_id, self.SEEN_TOGETHER_LIMIT)
+            except StorageUnavailable as error:
+                log.warning("картка монстра %s без зв'язків з графа: %s", monster_id, error)
+                card.links_unavailable = GRAPH_UNAVAILABLE
+                return card
             names = {m.monster_id: m.name for m in await self._repository.get_many([m for m, _ in together])}
             card.seen_together = [(other, names.get(other, other), count) for other, count in together]
             return card
@@ -147,7 +159,12 @@ class GetAuthorCardHandler:
             if author is None:
                 raise EntityNotFound("author", author_id)
             works = await self._adventures.find_by_author(author_id, self.WORKS_LIMIT)
-            co_ids = await self._graph.co_authors(author_id)
+            unavailable = None
+            try:
+                co_ids = await self._graph.co_authors(author_id)
+            except StorageUnavailable as error:
+                log.warning("картка автора %s без співавторів з графа: %s", author_id, error)
+                co_ids, unavailable = [], GRAPH_UNAVAILABLE
             names = {a.author_id: a.name for a in await self._authors.get_many(co_ids)}
             return AuthorCardDTO(
                 author_id=author.author_id,
@@ -161,6 +178,7 @@ class GetAuthorCardHandler:
                 origin=author.provenance.origin.value,
                 adventures=[AdventureCardDTO.from_entity(work) for work in works],
                 co_authors=[(co, names.get(co, co)) for co in co_ids],
+                links_unavailable=unavailable,
             )
 
         return await _cached(self._cache, f"card:author:{author_id}", self.CACHE_TTL_SECONDS, AuthorCardDTO, build)
