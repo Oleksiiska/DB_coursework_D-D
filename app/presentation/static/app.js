@@ -157,8 +157,8 @@ const RIGHTS = [
   { group: "play", perm: "review", label: "Оцінювати й писати відгуки (свій можна змінити й видалити)", where: "сторінка пригоди → «Відгуки гравців системи»" },
   { group: "play", perm: "download", label: "Завантажувати пригоди", where: "сторінка пригоди → «Завантажити»" },
   { group: "delete", perm: "moderate_reviews", label: "Видаляти чужі відгуки", where: "сторінка пригоди → «Видалити» біля відгуку" },
-  { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних»" },
-  { group: "operate", perm: "configure", label: "Міняти швидкість генерації (і регулятор «адаптивно»), швидкість фонового читання й кількість шардів, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість», «Фонове читання» і «Шарди: де лежать дані»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
+  { group: "delete", perm: "delete_data", label: "Видаляти пригоди й інші дані з усіх сховищ, очищати відкладені документи", where: "сторінка пригоди → «Видалити пригоду»; Кузня → «Видалення даних» і «Відкладені документи» → «Очистити»" },
+  { group: "operate", perm: "configure", label: "Міняти швидкість генерації (і регулятор «адаптивно»), швидкість фонового читання й кількість шардів, вивантажувати відкладені документи на диск і повертати їх, перемикати репліки, запускати міграції", where: "Кузня → «Цільова швидкість», «Фонове читання», «Шарди: де лежать дані» і «Відкладені документи»; Система → «Поступитися», «Підвищити standby», «Міграції»" },
   { group: "operate", perm: "view_journal", label: "Читати журнал подій і міняти його рівні", where: "Кузня → «Сервісне вікно: журнал подій»" },
 ];
 const ADMIN_COMMAND = "scripts\\users.ps1 create --login admin --role admin";
@@ -449,8 +449,12 @@ function go(hash) {
 }
 
 // ================================================================ ПРИГОДИ
-const ADVENTURE_FILTERS = ["q", "players", "level", "max_duration_hours", "system", "is_free", "setting_id", "difficulty",
-  "publication_language", "year_from", "year_to", "tags"];
+const ADVENTURE_FILTERS = ["q", "players", "level", "max_duration_hours", "min_duration_hours", "system", "is_free", "setting_id",
+  "difficulty", "publication_language", "year_from", "year_to", "tags"];
+// Порядок видачі пригод: тривалість — в обидва боки, тож зміна межі «до N год» міняє й першу сторінку
+const ADVENTURE_SORTS = [["rating", "за оцінкою"], ["reviews", "за кількістю відгуків"], ["year", "за роком"],
+  ["duration", "коротші спершу"], ["duration_desc", "довші спершу"],
+  ["likes", "за лайками гравців"], ["downloads", "за завантаженнями"]];
 const SHELVES = [
   { title: "Для першої гри", note: "пригоди для персонажів 1-го рівня з найвищими оцінками", params: { level: "1", sort: "rating" } },
   { title: "Безкоштовні й найкраще оцінені", note: "можна завантажити й провести вже сьогодні", params: { is_free: "true", sort: "rating" } },
@@ -468,7 +472,8 @@ function partyForm(params) {
   const settings = Object.values(REF.settings);
   const opt = (name, values, empty) => `<select class="field" name="${name}"><option value="">${empty}</option>${values.map(([v, l]) =>
     `<option value="${esc(v)}"${params.get(name) === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
-  const advanced = ["is_free", "setting_id", "difficulty", "publication_language", "year_from", "year_to", "tags", "sort"].some((k) => params.get(k));
+  const advanced = ["is_free", "setting_id", "difficulty", "publication_language", "min_duration_hours", "year_from", "year_to", "tags", "sort"]
+    .some((k) => params.get(k));
   return `<form class="slab party" id="party" autocomplete="off">
     <p class="sentence">Шукаємо пригоду для ${sel("players", players)} ${sel("level", levels)} ${sel("max_duration_hours", durations)} ${sel("system", systems)}.</p>
     <div class="quest">
@@ -480,11 +485,11 @@ function partyForm(params) {
         <label class="lab">Ігровий світ${opt("setting_id", settings.map((s) => [s.setting_id, s.name]), "будь-який")}</label>
         <label class="lab">Складність${opt("difficulty", ["1", "2", "3", "4", "5"].map((d) => [d, `${d} з 5`]), "будь-яка")}</label>
         <label class="lab">Мова видання${opt("publication_language", LANGUAGES.map((l) => [l, l]), "будь-яка")}</label>
+        <label class="lab">Тривалість від, год<input class="field" type="number" name="min_duration_hours" min="0.5" max="200" step="0.5" value="${esc(params.get("min_duration_hours") || "")}"></label>
         <label class="lab">Рік від<input class="field" type="number" name="year_from" min="1974" max="2100" value="${esc(params.get("year_from") || "")}"></label>
         <label class="lab">Рік до<input class="field" type="number" name="year_to" min="1974" max="2100" value="${esc(params.get("year_to") || "")}"></label>
         <label class="lab">Теги через кому<input class="field" name="tags" value="${esc(params.getAll("tags").join(", "))}" placeholder="horror, one-shot"></label>
-        <label class="lab">Порядок${opt("sort", [["rating", "за оцінкою"], ["reviews", "за кількістю відгуків"], ["year", "за роком"], ["duration", "за тривалістю"],
-          ["likes", "за лайками гравців"], ["downloads", "за завантаженнями"]], "за релевантністю")}</label>
+        <label class="lab">Порядок${opt("sort", ADVENTURE_SORTS, "за релевантністю")}</label>
         <label class="check" style="align-self:end;padding-bottom:10px"><input type="checkbox" name="is_free" value="true"${params.get("is_free") === "true" ? " checked" : ""}>лише безкоштовні</label>
       </div>
     </details>
@@ -603,8 +608,7 @@ async function runAdventureSearch(params) {
     const activeTags = new Set(params.getAll("tags"));
     const tagChips = Object.entries(result.tag_counts || {}).slice(0, 24)
       .map(([tag, count]) => `<button class="chip${activeTags.has(tag) ? " on" : ""}" type="button" data-tag="${esc(tag)}">${esc(tag)}<b>${fmt(count)}</b></button>`).join("");
-    const sortOptions = [["", "за релевантністю"], ["rating", "за оцінкою"], ["reviews", "за відгуками"], ["year", "за роком"], ["duration", "за тривалістю"],
-      ["likes", "за лайками"], ["downloads", "за завантаженнями"]];
+    const sortOptions = [["", "за релевантністю"], ...ADVENTURE_SORTS];
     const word = plural(result.total, "пригоду", "пригоди", "пригод");
     box.innerHTML = `
       <div class="results-bar">
@@ -1563,7 +1567,7 @@ VIEWS.forge = {
         <div id="zones-health"></div>
         <div id="shards"><div class="muted small">Даних ще немає.</div></div>
         <div class="dbline">Усього в колекції: <b id="db-total">0</b><br>Приріст за даними БД: <b id="db-rate">0 док/с</b><br>
-          Відхилення шардів від середнього: <b id="db-dev">—</b><br><span class="muted small">Підрахунок $collStats, кешується на 1 с.</span></div></section>
+          Відхилення шардів від середнього: <b id="db-dev">—</b><br><span class="muted small" id="db-source">Підрахунок $collStats, кешується на 1 с.</span></div></section>
     </div>
     ${readerPanelHTML()}
     ${shardsPanelHTML()}
@@ -1577,6 +1581,7 @@ VIEWS.forge = {
       </div>
       <div class="legend" id="pipe-legend"></div>
       <div class="chartbox"><canvas id="pipe-chart" aria-label="Тривалість запису пакета в кожне сховище, мілісекунд"></canvas></div></section>
+    ${deferredPanelHTML()}
     <section class="slab section"><h2>Дії гравців системи</h2>
       <p class="muted small">Лайки, відгуки й завантаження: загалом і за секунду (середнє за 5 с). Лічильники пишуться окремо від документів
         пригод; поля популярності в пошуковому індексі оновлюються пакетом раз на 2 с.</p>
@@ -1628,8 +1633,15 @@ VIEWS.forge = {
     main.querySelectorAll("[data-login]").forEach((b) => b.addEventListener("click", () => openAuth("login", "Керування доступне адміністратору.")));
     wirePurgePanel();
     stopShardsPolling();
-    leaveView = stopShardsPolling;
-    if (can("configure")) loadShards();
+    stopDeferredPolling();
+    leaveView = () => {
+      stopShardsPolling();
+      stopDeferredPolling();
+    };
+    if (can("configure")) {
+      loadShards();
+      loadDeferred();
+    }
     const panel = t.params.get("panel");
     if (panel) $(`${panel}-panel`)?.scrollIntoView({ block: "start", behavior: "smooth" });
     api("/api/rate").then((r) => { showRate(r.documents_per_second); showRateState(r); }).catch(() => {});
@@ -1829,8 +1841,12 @@ function zonesHTML(s) {
   const lines = states.map(([p, st]) => st.state === "down"
     ? `<div class="notice warn"><b>${esc(partitionLabel(p))} недоступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}: її документи відкладаються й будуть записані, щойно шард повернеться; запис у решту зон триває. <span class="muted small">${esc(st.error || "")}</span></div>`
     : `<div class="notice ok"><b>${esc(partitionLabel(p))} знову доступна</b> з ${esc(new Date(st.since).toLocaleTimeString("uk-UA"))}.</div>`);
-  if (s.deferred_batches) lines.push(`<div class="notice">Відкладено ${fmt(s.deferred_documents)} документів (${fmt(s.deferred_batches)} частин пакетів) — чекають відновлення зони.</div>`);
-  if (s.shards_stale) lines.push('<div class="muted small">Кількість на шардах — з останнього вдалого підрахунку: зараз підрахунок недоступний.</div>');
+  if (s.deferred_batches) lines.push(`<div class="notice${s.deferred_batches > s.deferred_limit ? " warn" : ""}">Відкладено ${fmt(s.deferred_documents)} документів (${fmt(s.deferred_batches)} частин пакетів при межі ${fmt(s.deferred_limit)}) — чекають відновлення зони.${s.deferred_batches > s.deferred_limit ? ' <b>Межу перевищено: джерела на паузі.</b> <a href="#/forge?panel=deferred">Оберіть дію</a>' : ""}</div>`);
+  if (s.shards_source === "zones") {
+    lines.push(`<div class="muted small">Підрахунок за зонами: $collStats іде на всі шарди й зараз відмовляє, тож живі шарди пораховано окремими запитами лише в їхні зони (раз на 3 с)${(s.shards_unavailable || []).length ? `; для недоступного (${esc(s.shards_unavailable.join(", "))}) — останнє відоме значення` : ""}.</div>`);
+  } else if (s.shards_stale) {
+    lines.push('<div class="muted small">Кількість на шардах — з останнього вдалого підрахунку: зараз підрахунок недоступний.</div>');
+  }
   return lines.join("");
 }
 
@@ -1892,6 +1908,13 @@ function syncChart() {
 }
 
 const sumBy = (object, prefix) => Object.entries(object || {}).filter(([k]) => k.startsWith(prefix)).reduce((a, [, v]) => a + v, 0);
+// Запис і відкладення за зонами, середнє за 5 с (лічильники ingest.zone.saved|deferred.zone<N>, п. 4.4):
+// шард з індексом i (за назвою) обслуговує зону i + 1; один вузол без шардування — сума всіх зон
+function zoneFlow(rates, index) {
+  const pick = (state) => (index == null ? sumBy(rates, `ingest.zone.${state}.`) : rates[`ingest.zone.${state}.zone${index + 1}`] || 0);
+  return { saved: pick("saved"), deferred: pick("deferred") };
+}
+
 function zoneLabels(count) {
   const lows = Array.from({ length: count }, (_, i) => Math.ceil((i * 1024) / count));
   return lows.map((low, i) => `ключі ${String(low).padStart(4, "0")}–${String((lows[i + 1] ?? 1024) - 1).padStart(4, "0")}`);
@@ -1933,7 +1956,25 @@ function onStats(s) {
   indicator.classList.remove("off", "beat");
   void indicator.offsetWidth;
   indicator.classList.add("beat");
+  renderAlertBar(s);
   if (current.section === "forge" && $("k-saved")) renderForge(s);
+}
+
+// Сповіщення на всіх сторінках: відкладена черга переповнена (п. 4.4) — джерела стоять на паузі,
+// і адміністратор має обрати дію: вивантажити відкладене на диск чи очистити
+function renderAlertBar(s) {
+  const bar = $("alert-bar");
+  if (!bar) return;
+  const overflow = s.deferred_limit && s.deferred_batches > s.deferred_limit;
+  const html = overflow
+    ? `<span class="msg"><b>Відкладена черга переповнена:</b> ${fmt(s.deferred_batches)} частин (${fmt(s.deferred_documents)} документів) при межі ${fmt(s.deferred_limit)} —
+        зона шарда довго недоступна, тож джерела стоять на паузі, щоб не переповнити пам'ять Redis.</span>
+        ${can("configure") ? '<a class="rune small" href="#/forge?panel=deferred">Обрати дію</a>' : '<span class="muted">Дію обирає адміністратор у «Кузні».</span>'}`
+    : "";
+  if (bar.dataset.html === html) return;
+  bar.dataset.html = html;
+  bar.innerHTML = html;
+  bar.hidden = !overflow;
 }
 
 function renderForge(s) {
@@ -1986,10 +2027,21 @@ function renderForge(s) {
   const names = Object.keys(s.shards || {}).sort();
   const labels = zoneLabels(names.length);
   const max = Math.max(1, ...names.map((n) => s.shards[n]));
-  $("shards").innerHTML = names.length ? names.map((n, i) => `<div class="shard"><div class="sname">${esc(n)}<small>${names.length > 1 ? labels[i] : "один вузол"}</small></div>
-      <div class="crucible"><i style="width:${((s.shards[n] / max) * 100).toFixed(1)}%"></i></div><div class="num">${fmt(s.shards[n])}</div></div>`).join("")
+  const down = new Set(s.shards_unavailable || []);
+  $("shards").innerHTML = names.length ? names.map((n, i) => {
+    const flow = zoneFlow(r, names.length > 1 ? i : null);
+    const note = down.has(n)
+      ? `<small class="warn">недоступний${flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)} док/с` : ""}</small>`
+      : flow.saved >= 0.5 || flow.deferred >= 0.5
+        ? `<small>+${fmt(flow.saved)} док/с${flow.deferred >= 0.5 ? ` · відкладається ${fmt(flow.deferred)}` : ""}</small>` : "";
+    return `<div class="shard${down.has(n) ? " down" : ""}"><div class="sname">${esc(n)}<small>${names.length > 1 ? labels[i] : "один вузол"}</small></div>
+      <div class="crucible"><i style="width:${((s.shards[n] / max) * 100).toFixed(1)}%"></i></div><div class="num">${fmt(s.shards[n])}${note}</div></div>`;
+  }).join("")
     : '<div class="muted small">Даних ще немає.</div>';
   $("db-total").textContent = fmt(s.adventures_total);
+  $("db-source").textContent = s.shards_source === "zones"
+    ? "Підрахунок за зонами живих шардів (countDocuments за діапазоном shard_key), кешується на 3 с."
+    : "Підрахунок $collStats, кешується на 1 с.";
   $("db-rate").textContent = `${fmt(s.dbRate)} док/с`;
   const mean = s.adventures_total / Math.max(1, names.length);
   const deviation = names.length > 1 && mean > 0 ? Math.max(...names.map((n) => Math.abs(s.shards[n] - mean) / mean)) : null;
@@ -2006,7 +2058,7 @@ function renderForge(s) {
   $("p-retries").textContent = fmt((c["graph.retries.deadlock"] || 0) + (c["graph.retries.transient"] || 0));
   $("p-retries-s").textContent = `з них через взаємоблокування ${fmt(c["graph.retries.deadlock"] || 0)}`;
   $("p-deferred").textContent = fmt(s.deferred_documents || 0);
-  $("p-deferred-s").textContent = `частин пакетів ${fmt(s.deferred_batches || 0)}; документів відкладено всього ${fmt(sumBy(c, "ingest.deferred."))}`;
+  $("p-deferred-s").textContent = `частин пакетів ${fmt(s.deferred_batches || 0)} з межі ${fmt(s.deferred_limit)}; документів відкладено всього ${fmt(sumBy(c, "ingest.deferred."))}`;
   $("p-deferred-s").className = s.deferred_batches ? "s warn" : "s";
   $("pipe-legend").innerHTML = PIPE_STAGES.map(([key, label, color]) =>
     `<span><i style="border-color:${color}"></i>${label} <b>${ms(p[key])}</b></span>`).join("");
@@ -2215,6 +2267,130 @@ function wirePurgePanel() {
     }
     planned = null;
   });
+}
+
+// ---------------------------------------------------------------- відкладені документи (п. 4.4)
+// Документи недоступної зони чекають у Redis окремими частинами. Понад межу (3 × межа черги) джерела стають на паузу,
+// а адміністратор обирає дію: вивантажити частини на диск (повернути — пізніше) або очистити. Панель опитує сервер
+// кожні 3 с, поки «Кузня» відкрита
+const DEFERRED_POLL_MS = 3000;
+const deferredPanel = { timer: null, busy: false, state: null };
+
+function stopDeferredPolling() {
+  clearTimeout(deferredPanel.timer);
+  deferredPanel.timer = null;
+}
+
+function deferredPanelHTML() {
+  return `<section class="slab section" id="deferred-panel"><h2>Відкладені документи: коли зона довго недоступна</h2>
+    <p class="muted small">Поки шард недоступний, документи його зони чекають у Redis окремими частинами, а запис у решту зон триває; щойно шард
+      повернеться, процес запису допише їх сам. Якщо шард не повертається довго, частин стає більше за межу (утричі більше за межу черги) —
+      джерела стають на паузу, щоб не переповнити пам'ять Redis, і тут адміністратор обирає, що робити з накопиченим.</p>
+    ${can("configure") ? `<div id="deferred-body">${loading}</div>` : lockNote("Керувати відкладеними документами")}</section>`;
+}
+
+const bytesOrDash = (n) => (n ? bytes(n) : "0 КіБ");
+
+function deferredBodyHTML(st) {
+  const zones = (st.partitions || []).map((row) => `<li>${esc(partitionLabel(row.partition))}: ${fmt(row.parts)} ${plural(row.parts, "частина", "частини", "частин")},
+      ${fmt(row.documents)} док.${row.oldest ? `, найдавніша з ${esc(new Date(row.oldest).toLocaleTimeString("uk-UA"))}` : ""}</li>`).join("");
+  const state = st.overflow
+    ? `<span class="badge warn">переповнено: ${fmt(st.parts)} з ${fmt(st.limit)} частин</span><b>Джерела на паузі — оберіть дію нижче.</b>`
+    : st.parts
+      ? `<span class="badge idle">${fmt(st.parts)} з ${fmt(st.limit)} частин</span><span class="muted small">межу не перевищено: джерела пишуть далі</span>`
+      : '<span class="badge ok">відкладеного немає</span>';
+  const none = !st.parts || deferredPanel.busy;
+  const files = (st.files || []).map((f) => `<tr><td><code>${esc(f.name)}</code></td><td>${esc(new Date(f.created_at).toLocaleString("uk-UA"))}</td>
+      <td class="num">${fmt(f.parts)}</td><td class="num">${fmt(f.documents)}</td><td class="num">${bytesOrDash(f.size_bytes)}</td>
+      <td>${esc((f.partitions || []).map((p) => partitionLabel(p, true)).join(", ") || "—")}</td>
+      <td><button class="ghost small" type="button" data-restore="${esc(f.name)}"${deferredPanel.busy ? " disabled" : ""}>Повернути</button></td></tr>`).join("");
+  return `<div class="shards-status">${state}<span class="muted small">документів: ${fmt(st.documents)}</span></div>
+    ${zones ? `<ul class="deferred-zones">${zones}</ul>` : ""}
+    ${st.discarded_pending ? `<div class="notice">Очищено раніше: ${fmt(st.discarded_pending)} ${plural(st.discarded_pending, "пригода чекає", "пригоди чекають", "пригод чекають")}
+      прибирання з пошукового індексу й графа — воно відбудеться саме, щойно їхні зони стануть доступні.</div>` : ""}
+    <div class="deferred-actions">
+      <div class="deferred-card"><h3>Вивантажити на диск</h3>
+        <p class="small">Частини переносяться з пам'яті Redis у файл JSON Lines у теці <code>${esc(st.spool)}</code> (на комп'ютері — тека <code>spool</code>
+          проєкту). Черга звільняється, і джерела знову пишуть у доступні зони. Документи недоступної зони нікуди не зникають: вони у файлі,
+          а «Повернути» нижче кладе їх назад — процес запису допише їх, щойно зона повернеться.</p>
+        <button class="rune small" type="button" data-deferred="dump"${none ? " disabled" : ""}>Вивантажити${st.parts ? ` ${fmt(st.parts)} ${plural(st.parts, "частину", "частини", "частин")}` : ""}</button></div>
+      <div class="deferred-card"><h3>Очистити</h3>
+        <p class="small">Частини видаляються: у MongoDB ці документи вже не потраплять — це втрата даних, тому потрібне право видаляти дані.
+          Пригоди з цих частин уже є в пошуковому індексі й графі (запис пише туди весь пакет), тож їх звідти буде прибрано, щойно зона повернеться.</p>
+        ${can("delete_data") ? `<button class="rune small danger" type="button" data-deferred="clear"${none ? " disabled" : ""}>Очистити</button>`
+          : '<p class="rate-note lock">Очищати може лише роль із правом видаляти дані.</p>'}</div>
+      <div class="deferred-card muted-card"><h3>Перерозподілити між живими шардами — ні</h3>
+        <p class="small">MongoDB передає діапазон зони іншому шарду лише перенесенням фрагментів, а переносить їх сам шард-донор: поки він недоступний,
+          перерозподіл неможливий. Від втрати шарда захищає набір реплік: <code>scripts\\replicas.ps1 on</code> — тоді відмова вузла шарда означає
+          вибори нового первинного за ~10 с, а не недоступну зону.</p></div>
+    </div>
+    <p class="small" id="deferred-result" aria-live="polite"></p>
+    <h3 class="deferred-files-title">Файли на диску</h3>
+    ${st.spool_error ? `<p class="error small">${esc(st.spool_error)}</p>` : ""}
+    ${files ? `<div class="table-scroll"><table><thead><tr><th>Файл</th><th>Створено</th><th class="num">Частин</th><th class="num">Документів</th>
+      <th class="num">Розмір</th><th>Зони</th><th></th></tr></thead><tbody>${files}</tbody></table></div>`
+      : '<p class="muted small">Вивантажених файлів немає.</p>'}`;
+}
+
+function renderDeferred(state) {
+  deferredPanel.state = state;
+  const body = $("deferred-body");
+  if (!body) return;
+  const result = $("deferred-result")?.innerHTML || "";
+  body.innerHTML = deferredBodyHTML(state);
+  if (result && $("deferred-result")) $("deferred-result").innerHTML = result;
+  body.querySelectorAll("[data-deferred]").forEach((button) => button.addEventListener("click", () => runDeferred(button.dataset.deferred)));
+  body.querySelectorAll("[data-restore]").forEach((button) => button.addEventListener("click", () => runDeferred("restore", button.dataset.restore)));
+}
+
+async function loadDeferred() {
+  stopDeferredPolling();
+  try {
+    if (!deferredPanel.busy) renderDeferred(await api("/api/admin/deferred"));
+  } catch (error) {
+    if ($("deferred-body")) $("deferred-body").innerHTML = `<p class="error">Стан відкладеного недоступний: ${esc(error.message)}</p>`;
+  }
+  if ($("deferred-body")) deferredPanel.timer = setTimeout(loadDeferred, DEFERRED_POLL_MS);
+}
+
+const DEFERRED_DONE = {
+  dump: (r) => `Вивантажено у файл <code>${esc(r.file)}</code>: частин ${fmt(r.parts)}, документів ${fmt(r.documents)}.`
+    + (r.skipped ? ` Частин, що тим часом самі повернулися в чергу (у файл не потрапили): ${fmt(r.skipped)}.` : "")
+    + " Джерела знову пишуть у доступні зони.",
+  restore: (r) => `Повернуто з <code>${esc(r.file)}</code>: частин ${fmt(r.parts)}, документів ${fmt(r.documents)}.`
+    + (r.skipped ? ` Уже чекали в Redis (не продубльовано): ${fmt(r.skipped)}.` : "")
+    + " Процес запису допише їх, щойно їхні зони доступні; файл позначено як повернений.",
+  clear: (r) => `Очищено: частин ${fmt(r.parts)}, документів ${fmt(r.documents)}.`
+    + (r.skipped ? ` Тим часом повернулися в чергу й будуть записані: ${fmt(r.skipped)}.` : "")
+    + ` Пригод, які приберуться з індексу й графа після відновлення зони: ${fmt(r.discarded_keys)}.`,
+};
+
+async function runDeferred(action, file) {
+  const st = deferredPanel.state || {};
+  const downZones = Object.entries((live.last || {}).partitions || {}).filter(([, v]) => v.state === "down").map(([p]) => p);
+  if (action === "clear" && !confirm(`Очистити ${fmt(st.documents)} відкладених документів (${fmt(st.parts)} частин)? У MongoDB вони вже не потраплять — це втрата даних, її не скасувати.`)) return;
+  if (action === "dump" && !confirm(`Вивантажити ${fmt(st.parts)} частин (${fmt(st.documents)} документів) з Redis у файл на диску? Повернути їх можна кнопкою «Повернути».`)) return;
+  if (action === "restore") {
+    const info = (st.files || []).find((f) => f.name === file) || {};
+    const blocked = (info.partitions || []).filter((p) => downZones.includes(p));
+    const warning = blocked.length ? ` Увага: ${blocked.map((p) => partitionLabel(p, true)).join(", ")} досі недоступна — частини знову чекатимуть у Redis і можуть знову переповнити відкладене.` : "";
+    if (!confirm(`Повернути ${fmt(info.documents)} документів із файла ${file} у відкладене? Процес запису допише їх, щойно їхні зони стануть доступні.${warning}`)) return;
+  }
+  deferredPanel.busy = true;
+  renderDeferred(st);
+  $("deferred-result").innerHTML = '<span class="muted">Виконується…</span>';
+  try {
+    const result = action === "restore" ? await api("/api/admin/deferred/restore", jsonBody({ file }))
+      : action === "clear" ? await api("/api/admin/deferred/clear", jsonBody({}))
+        : await api("/api/admin/deferred/dump", jsonBody({}));
+    deferredPanel.busy = false;
+    renderDeferred(result.state || st);
+    $("deferred-result").innerHTML = DEFERRED_DONE[action](result);
+  } catch (error) {
+    deferredPanel.busy = false;
+    renderDeferred(st);
+    $("deferred-result").innerHTML = `<span class="error">Не виконано: ${esc(error.message)}</span>`;
+  }
 }
 
 // ================================================================ ЖУРНАЛ (сервісне вікно)

@@ -47,6 +47,9 @@ class PurgeDocumentsHandler:
     TOPIC = "documents"
     CACHE_PREFIXES = ("search:", "card:", "rec:", "stats:", "analytics:")
     DEFERRED_PREFIX = "queue:documents:deferred"
+    #: Ключі очищених відкладених пригод, що чекають прибирання проекцій: після
+    #: повного видалення прибирати нічого
+    DISCARDED_PREFIX = "queue:documents:discarded"
     #: Буфер і множини змін активності (блок K) — лише при повному видаленні
     ACTIVITY_PREFIX = "activity:"
     #: Поля, без яких не обійтися після видалення пакета: зв'язки пригод —
@@ -159,3 +162,4 @@ class PurgeDocumentsHandler:
             report.likes_deleted = await self._likes.delete_all()
         report.cache_deleted += await self._cache.delete_prefix(self.ACTIVITY_PREFIX)
         report.deferred_deleted = await self._cache.delete_prefix(self.DEFERRED_PREFIX)
+        await self._cache.delete_prefix(self.DISCARDED_PREFIX)

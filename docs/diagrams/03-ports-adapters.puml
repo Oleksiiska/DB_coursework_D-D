@@ -26,7 +26,9 @@ interface CharacterRepository <<вихідний порт>> #D2EADF
 interface ClusterInspector <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredArchive <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DeferredSpool <<вихідний порт>> #D2EADF
 interface DocumentEraser <<вихідний порт>> #D2EADF
 interface DocumentSource <<вихідний порт>> #D2EADF
 interface EncounterRepository <<вихідний порт>> #D2EADF
@@ -57,6 +59,7 @@ interface StorageInspector <<вихідний порт>> #D2EADF
 interface UserRepository <<вихідний порт>> #D2EADF
 class RedisSessionStore <<адаптер>> #E1E1E1
 class ScryptPasswordHasher <<адаптер>> #E1E1E1
+class FileDeferredSpool <<адаптер>> #E1E1E1
 class QueueAdapter <<адаптер>> #E1E1E1
 class FileDataQualityLog <<адаптер>> #E1E1E1
 class MemoryProbeAdapter <<адаптер>> #E1E1E1
@@ -102,6 +105,7 @@ ClusterInspector <|.. ClusterInspectorAdapter
 DocumentSource <|.. CrawlerSource
 DocumentSource <|.. CsvSource
 DataQualityLog <|.. FileDataQualityLog
+DeferredSpool <|.. FileDeferredSpool
 DocumentSource <|.. GeneratorSource
 GraphEraser <|.. GraphAdapter
 GraphPresence <|.. GraphAdapter
@@ -129,6 +133,7 @@ ActivityRepository <|.. PostgresActivityRepository
 LikeRepository <|.. PostgresLikeRepository
 SchemaMigrator <|.. PostgresSchemaMigrator
 UserRepository <|.. PostgresUserRepository
+DeferredArchive <|.. QueueAdapter
 DeferredQueue <|.. QueueAdapter
 EventConsumer <|.. QueueAdapter
 EventPublisher <|.. QueueAdapter

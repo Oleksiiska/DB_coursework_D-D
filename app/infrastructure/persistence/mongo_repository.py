@@ -582,8 +582,10 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
             query["$or"] = [{"price.amount": None}, {"price.amount": 0}]
         elif spec.is_free is False:
             query["price.amount"] = {"$gt": 0}
-        if spec.max_duration_hours is not None:
-            query["duration_hours"] = {"$lte": spec.max_duration_hours}
+        hours = {k: v for k, v in (("$gte", spec.min_duration_hours), ("$lte", spec.max_duration_hours))
+                 if v is not None}
+        if hours:
+            query["duration_hours"] = hours
         years = {k: v for k, v in (("$gte", spec.year_from), ("$lte", spec.year_to)) if v is not None}
         if years:
             query["published_year"] = years
@@ -625,6 +627,28 @@ class MongoAdventureRepository(MongoCrudRepository[Adventure]):
             raise
         counts = {str(d.get("shard") or d.get("host") or "mongo"): int(d.get("count", 0)) for d in documents}
         return dict(sorted(counts.items()))
+
+    async def count_by_zone(self, zones: Sequence[ZoneBounds]) -> dict[int, int | None]:
+        """Кількість документів кожної зони окремим запитом за діапазоном
+        shard_key (zone_condition): маршрутизатор спрямовує його лише на шард
+        зони, тож вимкнений шард не зупиняє підрахунку решти. Зони рахуються
+        паралельно, кожна — з межею часу; недоступна — None."""
+
+        async def one(zone: ZoneBounds) -> tuple[int, int | None]:
+            condition = self.zone_condition(zone.lower, zone.upper)
+            try:
+                with _deadline(self.READ_TIMEOUT_SECONDS):
+                    count = await self._documents.count_documents(
+                        {self.SHARD_KEY_FIELD: condition} if condition else {})
+            except Exception as error:
+                if not self.is_storage_failure(error):
+                    raise
+                log.debug("%s: зона %d (%s) не порахована: %s", self._collection, zone.index + 1, zone.label,
+                          self._brief(error))
+                return zone.index, None
+            return zone.index, int(count)
+
+        return dict(await asyncio.gather(*(one(zone) for zone in zones)))
 
     async def count_in_zones(self, bounds: Sequence[tuple[str | None, str | None]]) -> list[int]:
         """Точні кількості за зонами для перевірки рівномірності (розділ 6):

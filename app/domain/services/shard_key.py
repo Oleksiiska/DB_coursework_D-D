@@ -70,6 +70,11 @@ class ShardKeyService:
     def shard_for(self, entity_id: str) -> int:
         return self.shard_key(entity_id).shard_index
 
+    def zone_of_key(self, key_value: str) -> int:
+        """Індекс зони за вже обчисленим значенням shard_key («0517» → 1 при
+        трьох шардах) — без повторного хешування ідентифікатора."""
+        return int(key_value) * self.shard_count // self.BUCKETS
+
     def zone_bounds(self) -> list[tuple[str | None, str | None]]:
         """Межі зон [нижня, верхня) як значення shard_key.
 

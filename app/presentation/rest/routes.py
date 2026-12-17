@@ -24,6 +24,7 @@ from app.presentation.rest.controllers import (
     AnalyticsController,
     AuthController,
     CardController,
+    DeferredController,
     ErrorTranslator,
     LogController,
     MigrationController,
@@ -133,6 +134,12 @@ class ShardsRequest(BaseModel):
     shards: int
 
 
+class DeferredRestoreRequest(BaseModel):
+    """Тіло POST /api/admin/deferred/restore: ім'я файла з переліку вивантажених."""
+
+    file: str
+
+
 class LogLevelRequest(BaseModel):
     """Тіло POST /api/logs/level; порожній рівень — рівень із конфігурації."""
 
@@ -220,6 +227,10 @@ class RouteRegistry:
         ("POST", "/api/admin/purge", "AdminDataController → DeleteDataUseCase (admin)"),
         ("GET", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
         ("POST", "/api/admin/shards", "ShardController → ConfigureShardLayoutUseCase (admin)"),
+        ("GET", "/api/admin/deferred", "DeferredController → ManageDeferredUseCase (admin)"),
+        ("POST", "/api/admin/deferred/dump", "DeferredController → ManageDeferredUseCase (admin)"),
+        ("POST", "/api/admin/deferred/restore", "DeferredController → ManageDeferredUseCase (admin)"),
+        ("POST", "/api/admin/deferred/clear", "DeferredController → ManageDeferredUseCase (admin)"),
         ("GET", "/api/system", "SystemController → GetSystemStateUseCase"),
         ("GET", "/api/health", "SystemController → GetSystemStateUseCase"),
         ("GET", "/api/health/live", "процес API відповідає (перевірка контейнера)"),
@@ -244,6 +255,7 @@ class RouteRegistry:
         self._activity: ActivityController | None = None
         self._admin_data: AdminDataController | None = None
         self._shards: ShardController | None = None
+        self._deferred: DeferredController | None = None
         self._system: SystemController | None = None
         self._migrations: MigrationController | None = None
         self._errors = ErrorTranslator()
@@ -265,6 +277,7 @@ class RouteRegistry:
                                             use_cases.download)
         self._admin_data = AdminDataController(use_cases.delete_data)
         self._shards = ShardController(use_cases.configure_shards)
+        self._deferred = DeferredController(getattr(use_cases, "manage_deferred", None))
         self._system = SystemController(use_cases.system_state, use_cases.replication)
         self._migrations = MigrationController(use_cases.migrate_data)
 
@@ -281,7 +294,8 @@ class RouteRegistry:
         async def search(
             kind: Literal["adventures", "monsters", "encounters"],
             q: str = "",
-            sort: Literal["relevance", "rating", "reviews", "year", "duration", "likes", "downloads"] = "relevance",
+            sort: Literal["relevance", "rating", "reviews", "year", "duration", "duration_desc", "likes",
+                          "downloads"] = "relevance",
             page: int = Query(1, ge=1),
             level: int | None = Query(None, ge=1, le=20),
             players: int | None = Query(None, ge=1, le=12),
@@ -291,6 +305,7 @@ class RouteRegistry:
             setting_id: str | None = None,
             is_free: bool | None = None,
             max_duration_hours: float | None = Query(None, gt=0),
+            min_duration_hours: float | None = Query(None, gt=0),
             publication_language: str | None = None,
             year_from: int | None = None,
             year_to: int | None = None,
@@ -307,7 +322,8 @@ class RouteRegistry:
             params = {
                 "q": q, "sort": sort, "page": page, "level": level, "players": players, "system": system,
                 "difficulty": difficulty, "tags": tags, "setting_id": setting_id, "is_free": is_free,
-                "max_duration_hours": max_duration_hours, "publication_language": publication_language,
+                "max_duration_hours": max_duration_hours, "min_duration_hours": min_duration_hours,
+                "publication_language": publication_language,
                 "year_from": year_from, "year_to": year_to, "challenge_min": challenge_min,
                 "challenge_max": challenge_max, "party_level": party_level, "creature_type": creature_type,
                 "environment": environment, "command": command, "min_rounds": min_rounds,
@@ -519,6 +535,22 @@ class RouteRegistry:
         @app.post("/api/admin/shards")
         async def set_shards(body: ShardsRequest, request: Request) -> dict:
             return await registry._shards.assign(body.model_dump(), await actor(request))
+
+        @app.get("/api/admin/deferred")
+        async def deferred_state(request: Request) -> dict:
+            return await registry._deferred.state(await actor(request))
+
+        @app.post("/api/admin/deferred/dump")
+        async def deferred_dump(request: Request) -> dict:
+            return await registry._deferred.dump(await actor(request))
+
+        @app.post("/api/admin/deferred/restore")
+        async def deferred_restore(body: DeferredRestoreRequest, request: Request) -> dict:
+            return await registry._deferred.restore(body.model_dump(), await actor(request))
+
+        @app.post("/api/admin/deferred/clear")
+        async def deferred_clear(request: Request) -> dict:
+            return await registry._deferred.clear(await actor(request))
 
         # --- стан системи, реплікація, міграції (етапи 16, 21) ---
 

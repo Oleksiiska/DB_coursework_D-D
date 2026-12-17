@@ -71,6 +71,8 @@ x-app: &app
   volumes:
     - ./logs:/app/logs
     - ./config:/app/config:ro
+    # файли відкладених частин, які адміністратор вивантажив на диск (п. 4.4)
+    - ./spool:/app/spool
 
 x-app-env: &app-env
   # два маршрутизатори: драйвер розподіляє запити між ними й переходить на
@@ -91,6 +93,8 @@ x-app-env: &app-env
   LOG_STREAM_URL: redis://redis:6379
   QUEUE_LIMIT: "50"
   DEFAULT_RATE: "100"
+  # куди «Кузня» вивантажує відкладені частини, коли їх понад 3 × QUEUE_LIMIT
+  SPOOL_DIR: /app/spool
   # через скільки мс непідтверджений пакет забирає інший процес запису (п. 4.4);
   # для показу відмови шарда можна зменшити: QUEUE_CLAIM_IDLE_MS=10000
   QUEUE_CLAIM_IDLE_MS: ${QUEUE_CLAIM_IDLE_MS:-60000}
@@ -571,7 +575,12 @@ services:
     command: ["ingest"]
     restart: on-failure
     mem_limit: ${INGEST_MEM_LIMIT:-1536m}
-    environment: *app-env
+    # коректна зупинка: після SIGTERM процес дописує й підтверджує пакет, який
+    # уже обробляє (до 25 с), і лише потім виходить; SIGKILL — через 30 с
+    stop_grace_period: 30s
+    environment:
+      <<: *app-env
+      SHUTDOWN_GRACE_SECONDS: "25"
     depends_on: *all-stores
 
   # Фонове читання з бази (×N, шедоу-режим, методичні вказівки п. 3): повзунок

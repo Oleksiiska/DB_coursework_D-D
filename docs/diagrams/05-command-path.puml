@@ -27,10 +27,12 @@ class ActivityController <<контролер>> #F1E0C0
 class AdminController <<контролер>> #F1E0C0
 class AdminDataController <<контролер>> #F1E0C0
 class AuthController <<контролер>> #F1E0C0
+class DeferredController <<контролер>> #F1E0C0
 class LogController <<контролер>> #F1E0C0
 class MigrationController <<контролер>> #F1E0C0
 class ShardController <<контролер>> #F1E0C0
 class SystemController <<контролер>> #F1E0C0
+class CleanDiscardedHandler <<обробник>> #E2D8F3
 class ConfigureLogLevelHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
 class ConfigureReadRateHandler <<обробник>> #E2D8F3
@@ -41,6 +43,7 @@ class IngestDocumentHandler <<обробник>> #E2D8F3
 class LikeAdventureHandler <<обробник>> #E2D8F3
 class LoginHandler <<обробник>> #E2D8F3
 class LogoutHandler <<обробник>> #E2D8F3
+class ManageDeferredHandler <<обробник>> #E2D8F3
 class ManageReplicationHandler <<обробник>> #E2D8F3
 class MigrateDataHandler <<обробник>> #E2D8F3
 class MigrateSchemaHandler <<обробник>> #E2D8F3
@@ -51,6 +54,7 @@ class RegisterUserHandler <<обробник>> #E2D8F3
 class ReviewAdventureHandler <<обробник>> #E2D8F3
 class SyncActivityHandler <<обробник>> #E2D8F3
 class SyncAnalyticsHandler <<обробник>> #E2D8F3
+interface CleanDiscardedUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureLogLevelUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureReadRateUseCase <<вхідний порт>> #E2D8F3
@@ -61,6 +65,7 @@ interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
 interface LikeAdventureUseCase <<вхідний порт>> #E2D8F3
 interface LoginUseCase <<вхідний порт>> #E2D8F3
 interface LogoutUseCase <<вхідний порт>> #E2D8F3
+interface ManageDeferredUseCase <<вхідний порт>> #E2D8F3
 interface ManageReplicationUseCase <<вхідний порт>> #E2D8F3
 interface MigrateDataUseCase <<вхідний порт>> #E2D8F3
 interface MigrateSchemaUseCase <<вхідний порт>> #E2D8F3
@@ -80,7 +85,9 @@ interface CacheStore <<вихідний порт>> #D2EADF
 interface ChangeFeed <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredArchive <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DeferredSpool <<вихідний порт>> #D2EADF
 interface DocumentEraser <<вихідний порт>> #D2EADF
 interface DocumentSource <<вихідний порт>> #D2EADF
 interface EventConsumer <<вихідний порт>> #D2EADF
@@ -113,6 +120,7 @@ class RateGovernor <<служба>> #D2EADF
 class ShadowReadPlanner <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
+CleanDiscardedUseCase <|.. CleanDiscardedHandler
 ConfigureLogLevelUseCase <|.. ConfigureLogLevelHandler
 ConfigureRateUseCase <|.. ConfigureRateHandler
 ConfigureReadRateUseCase <|.. ConfigureReadRateHandler
@@ -123,6 +131,7 @@ IngestDocumentUseCase <|.. IngestDocumentHandler
 LikeAdventureUseCase <|.. LikeAdventureHandler
 LoginUseCase <|.. LoginHandler
 LogoutUseCase <|.. LogoutHandler
+ManageDeferredUseCase <|.. ManageDeferredHandler
 ManageReplicationUseCase <|.. ManageReplicationHandler
 MigrateDataUseCase <|.. MigrateDataHandler
 MigrateSchemaUseCase <|.. MigrateSchemaHandler
@@ -143,6 +152,10 @@ AnalyticsSyncWorker --> SyncAnalyticsUseCase
 AuthController --> LoginUseCase
 AuthController --> LogoutUseCase
 AuthController --> RegisterUserUseCase
+CleanDiscardedHandler --> CrudRepository : [Adventure]
+CleanDiscardedHandler --> DeferredArchive
+CleanDiscardedHandler --> GraphEraser
+CleanDiscardedHandler --> IndexEraser
 ConfigureLogLevelHandler --> LogJournal
 ConfigureRateHandler --> CacheStore
 ConfigureRateHandler --> "0..1" MemoryPolicy
@@ -161,6 +174,7 @@ CsvLoader --> EventPublisher
 CsvLoader --> "0..1" MemoryPolicy
 CsvLoader --> MetricsSink
 CsvLoader --> "0..1" ResourceMonitor
+DeferredController --> "0..1" ManageDeferredUseCase
 DeleteDataHandler --> PurgeDocumentsUseCase
 DownloadAdventureHandler --> ActivityBuffer
 DownloadAdventureHandler --> ActivityRepository
@@ -183,6 +197,7 @@ IngestDocumentHandler --> MetricsSink
 IngestDocumentHandler --> "*" SearchIndex : реєстр
 IngestDocumentHandler --> ShardKeyService
 IngestDocumentHandler --> VocabularyNormalizer
+IngestWorker --> "0..1" CleanDiscardedUseCase
 IngestWorker --> "0..1" DeferredQueue
 IngestWorker --> EventConsumer
 IngestWorker --> "0..1" EventPublisher
@@ -199,6 +214,9 @@ LoginHandler --> PasswordHasher
 LoginHandler --> SessionStore
 LoginHandler --> UserRepository
 LogoutHandler --> SessionStore
+ManageDeferredHandler --> DeferredArchive
+ManageDeferredHandler --> DeferredQueue
+ManageDeferredHandler --> DeferredSpool
 ManageReplicationHandler --> ReplicationControl
 MigrateDataHandler --> "0..1" MetricsSink
 MigrateDataHandler --> "0..1" MigrateSchemaHandler

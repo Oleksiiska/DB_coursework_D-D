@@ -23,6 +23,8 @@ from app.application.dto import (
     CampaignQueryDTO,
     CharacterCardDTO,
     CredentialsDTO,
+    DeferredActionDTO,
+    DeferredStateDTO,
     DownloadDTO,
     IngestReport,
     LiveStatsDTO,
@@ -197,6 +199,34 @@ class ConfigureShardLayoutUseCase(Protocol):
         ...
 
     async def handle(self, shards: int, actor: PrincipalDTO | None) -> ShardLayoutDTO:
+        ...
+
+
+@runtime_checkable
+class ManageDeferredUseCase(Protocol):
+    """Відкладені частини, коли їх забагато (п. 4.4): стан, вивантаження на
+    диск, повернення з диска, очищення (лише адміністратор; очищення — з
+    правом видаляти дані)."""
+
+    async def state(self, actor: PrincipalDTO | None) -> DeferredStateDTO:
+        ...
+
+    async def dump(self, actor: PrincipalDTO | None) -> DeferredActionDTO:
+        ...
+
+    async def restore(self, name: str, actor: PrincipalDTO | None) -> DeferredActionDTO:
+        ...
+
+    async def clear(self, actor: PrincipalDTO | None) -> DeferredActionDTO:
+        ...
+
+
+@runtime_checkable
+class CleanDiscardedUseCase(Protocol):
+    """Прибирання записів індексу й графа для очищених відкладених пригод —
+    порціями, щойно їхні розділи доступні (процес запису, п. 4.4)."""
+
+    async def handle(self, limit: int = 500) -> int:
         ...
 
 
@@ -457,6 +487,7 @@ QUERY_GROUP_COVERAGE: dict[int, tuple[type, ...]] = {
 
 __all__ = [
     "AuthenticateUseCase",
+    "CleanDiscardedUseCase",
     "GetSystemStateUseCase",
     "ManageReplicationUseCase",
     "MigrateDataUseCase",
@@ -482,6 +513,7 @@ __all__ = [
     "LikeAdventureUseCase",
     "LoginUseCase",
     "LogoutUseCase",
+    "ManageDeferredUseCase",
     "MonitorStorageUseCase",
     "PurgeDocumentsUseCase",
     "QUERY_GROUP_COVERAGE",

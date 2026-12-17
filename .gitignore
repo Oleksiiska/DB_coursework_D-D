@@ -4,6 +4,9 @@ data/raw/
 data/csv/
 logs/*
 !logs/.gitkeep
+# відкладені частини, вивантажені адміністратором на диск (п. 4.4) — дані, а не код
+spool/*
+!spool/.gitkeep
 # резервні копії сховищ (scripts/backup) — дані, а не код
 backups/
 __pycache__/

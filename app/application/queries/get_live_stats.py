@@ -20,6 +20,7 @@ from app.domain.ports import (
     ResourceMonitor,
 )
 from app.domain.services import MemoryPolicy
+from app.domain.values import DEFERRED_LIMIT_FACTOR, ZoneBounds, zone_partition
 
 log = logging.getLogger("api")
 
@@ -36,14 +37,21 @@ class GetLiveStatsHandler:
     Діагностика запису (п. 4.8): середня тривалість етапів пакета за 5 с
     з лічильників ingest.batch.*, останній зріз розміру сховищ, недоступні
     розділи документного сховища й відкладені частини пакетів (п. 4.4).
-    Якщо підрахунок за шардами не вдався (шард вимкнено), панель показує
-    останній вдалий і пробує знову через 10 с, а не чекає щосекунди.
+    Якщо підрахунок за шардами не вдався (шард вимкнено), живі шарди
+    рахуються окремими запитами в їхні зони (count_by_zone): маршрутизатор
+    спрямовує такий запит лише на шард зони, тож вимкнений шард його не
+    зупиняє. Зона, позначена недоступною, не опитується зовсім — для її шарда
+    панель показує останню відому кількість; підрахунок $collStats
+    пробується знову через 10 с.
     """
 
     #: Скільки останніх запитів показує панель (таблиця 4.16)
     RECENT_QUERIES_LIMIT = 20
     SHARDS_CACHE_KEY = "stats:adventures_by_shard"
     SHARDS_CACHE_TTL_SECONDS = 1
+    #: Підрахунок за зонами (шард недоступний) — дорожчий: кешується на 3 с
+    ZONES_CACHE_KEY = "stats:adventures_by_zone"
+    ZONES_CACHE_TTL_SECONDS = 3
     #: Спільні ключі конфігурації: цільова швидкість (ConfigureRateUseCase)
     #: і кількість живих екземплярів генератора, яку зберігає сам генератор
     RATE_KEY = "config:generator_rate"
@@ -81,6 +89,7 @@ class GetLiveStatsHandler:
         monitor: ResourceMonitor | None = None,
         policy: MemoryPolicy | None = None,
         default_adaptive: bool = True,
+        zones: Sequence[ZoneBounds] = (),
     ) -> None:
         self._metrics = metrics
         self._cache = cache
@@ -95,6 +104,7 @@ class GetLiveStatsHandler:
         self._monitor = monitor
         self._policy = policy or MemoryPolicy()
         self._default_adaptive = default_adaptive
+        self._zones = tuple(zones)
 
     async def handle(self) -> LiveStatsDTO:
         """Лічильники, швидкості, глибина черги, документи на шардах,
@@ -103,7 +113,8 @@ class GetLiveStatsHandler:
         counters: dict[str, int] = snapshot.get("counters", {})
         queries = [self._query(item) for item in snapshot.get("recent_queries", [])]
         latencies = sorted(q.latency_ms for q in queries)
-        shards, stale = await self._shards()
+        partitions = await self._partition_states()
+        shards, source, unavailable, stale = await self._shards(partitions)
         rates = snapshot.get("rates", {})
         deferred_batches, deferred_documents = (
             await self._deferred.deferred_depth(self.QUEUE_TOPIC) if self._deferred is not None else (0, 0))
@@ -130,10 +141,13 @@ class GetLiveStatsHandler:
             crawler_stage=self._crawler_stage(counters),
             pipeline=self._pipeline(rates),
             storage=await self._json_value(self.STORAGE_KEY),
-            partitions=await self._partition_states(),
+            partitions=partitions,
             deferred_batches=deferred_batches,
             deferred_documents=deferred_documents,
+            deferred_limit=self._queue_limit * DEFERRED_LIMIT_FACTOR,
             shards_stale=stale,
+            shards_source=source,
+            shards_unavailable=unavailable,
             adaptive=self._default_adaptive if flag is None else flag not in (b"0", "0"),
             governor=governor,
             write_capacity=capacity,
@@ -191,21 +205,58 @@ class GetLiveStatsHandler:
 
     # --- джерела ---
 
-    async def _shards(self) -> tuple[dict[str, int], bool]:
+    async def _shards(self, partitions: dict[str, dict]) -> tuple[dict[str, int], str, list[str], bool]:
+        """Кількість пригод на шардах, звідки вона ("collstats" чи "zones"),
+        шарди, для яких показано останню відому кількість, і чи є такі."""
         payload = await self._cache.get(self.SHARDS_CACHE_KEY)
         if payload is not None:
-            return json.loads(payload), False
-        if time.monotonic() < self._shards_retry_at:
-            return self._last_shards, True
+            return json.loads(payload), "collstats", [], False
+        if time.monotonic() >= self._shards_retry_at:
+            try:
+                shards = await self._adventures.count_by_shard()
+            except ConnectionError as error:
+                self._shards_retry_at = time.monotonic() + self.SHARDS_RETRY_SECONDS
+                log.warning("кількість документів на шардах недоступна, рахую живі шарди за зонами: %s", error)
+            else:
+                self._last_shards = shards
+                await self._cache.set(self.SHARDS_CACHE_KEY, json.dumps(shards).encode("utf-8"),
+                                      self.SHARDS_CACHE_TTL_SECONDS)
+                return shards, "collstats", [], False
+        return await self._shards_by_zone(partitions)
+
+    async def _shards_by_zone(self, partitions: dict[str, dict]) -> tuple[dict[str, int], str, list[str], bool]:
+        """Запасний підрахунок, поки $collStats відмовляє: кількість у кожній
+        доступній зоні — окремим запитом лише на її шард. Зона i лежить на
+        шарді i (стандартне розміщення, етап E), тож назву шарда дає
+        останній вдалий підрахунок; без нього рядок підписано номером зони."""
+        if not self._zones:
+            return self._last_shards, "collstats", sorted(self._last_shards), True
+        payload = await self._cache.get(self.ZONES_CACHE_KEY)
+        if payload is not None:
+            cached = json.loads(payload)
+            return cached["shards"], "zones", cached["unavailable"], bool(cached["unavailable"])
+        names = sorted(self._last_shards)
+        if len(names) != len(self._zones):
+            names = [f"зона {zone.index + 1}" for zone in self._zones]
+        down = {p for p, state in partitions.items() if state.get("state") == "down"}
+        live = [zone for zone in self._zones if zone_partition(zone.index) not in down]
         try:
-            shards = await self._adventures.count_by_shard()
+            counts = await self._adventures.count_by_zone(live) if live else {}
         except ConnectionError as error:
-            self._shards_retry_at = time.monotonic() + self.SHARDS_RETRY_SECONDS
-            log.warning("кількість документів на шардах недоступна, показано останню: %s", error)
-            return self._last_shards, True
-        self._last_shards = shards
-        await self._cache.set(self.SHARDS_CACHE_KEY, json.dumps(shards).encode("utf-8"), self.SHARDS_CACHE_TTL_SECONDS)
-        return shards, False
+            log.warning("підрахунок за зонами недоступний: %s", error)
+            counts = {}
+        shards: dict[str, int] = {}
+        unavailable: list[str] = []
+        for zone, name in zip(self._zones, names):
+            count = counts.get(zone.index)
+            if count is None:
+                unavailable.append(name)
+                count = self._last_shards.get(name, 0)
+            shards[name] = count
+        await self._cache.set(self.ZONES_CACHE_KEY, json.dumps({"shards": shards, "unavailable": unavailable},
+                                                               ensure_ascii=False).encode("utf-8"),
+                              self.ZONES_CACHE_TTL_SECONDS)
+        return shards, "zones", unavailable, bool(unavailable)
 
     async def _json_value(self, key: str) -> dict | None:
         payload = await self._cache.get(key)

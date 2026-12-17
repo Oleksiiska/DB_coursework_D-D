@@ -52,6 +52,7 @@ from app.application.ports import (
     LikeAdventureUseCase,
     LoginUseCase,
     LogoutUseCase,
+    ManageDeferredUseCase,
     RegisterUserUseCase,
     ReviewAdventureUseCase,
     SearchLogsUseCase,
@@ -330,6 +331,32 @@ class ShardController:
 
     async def assign(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
         return dto_to_dict(await self._configure_shards.handle(int(payload["shards"]), actor))
+
+
+class DeferredController:
+    """`GET /api/admin/deferred`, `POST /api/admin/deferred/dump`, `…/restore`,
+    `…/clear` — відкладені частини, коли їх забагато: стан, вивантаження на
+    диск, повернення з диска й очищення (п. 4.4, адміністратор)."""
+
+    def __init__(self, manage_deferred: ManageDeferredUseCase | None) -> None:
+        self._manage_deferred = manage_deferred
+
+    def _use_case(self) -> ManageDeferredUseCase:
+        if self._manage_deferred is None:
+            raise ConnectionError("дії з відкладеним не налаштовані в цьому процесі")
+        return self._manage_deferred
+
+    async def state(self, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._use_case().state(actor))
+
+    async def dump(self, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._use_case().dump(actor))
+
+    async def restore(self, payload: dict[str, Any], actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._use_case().restore(str(payload["file"]), actor))
+
+    async def clear(self, actor: PrincipalDTO | None) -> dict[str, Any]:
+        return dto_to_dict(await self._use_case().clear(actor))
 
 
 class SystemController:

@@ -778,7 +778,16 @@ class LiveStatsDTO:
     deferred_batches: int = 0
     deferred_documents: int = 0
     #: Кількість документів на шардах — з останнього вдалого підрахунку
+    #: (хоча б для одного шарда: його назва — у shards_unavailable)
     shards_stale: bool = False
+    #: Звідки кількості на шардах: collstats — метадані колекції з усіх шардів
+    #: одним запитом; zones — окремі запити в зони живих шардів, коли один шард
+    #: недоступний і запит на всі шарди відмовляє (п. 4.4, 4.9)
+    shards_source: str = "collstats"
+    shards_unavailable: list[str] = field(default_factory=list)
+    #: Межа відкладених частин: понад неї — переповнення, джерела на паузі, а
+    #: адміністратор обирає дію (вивантажити на диск чи очистити, п. 4.4)
+    deferred_limit: int = 150
     #: Регулятор швидкості генератора (п. 4.8): чи увімкнено, останнє рішення
     #: (ефективна швидкість, режим, причина) і межа запису — скільки сховища
     #: встигають записати; basis — звідки межа: регулятор чи насичена черга
@@ -890,6 +899,9 @@ __all__ = [
     "AuthorCardDTO",
     "CampaignQueryDTO",
     "CharacterCardDTO",
+    "DeferredActionDTO",
+    "DeferredFileDTO",
+    "DeferredStateDTO",
     "EncounterCardDTO",
     "IngestReport",
     "LiveStatsDTO",
@@ -1186,6 +1198,61 @@ class ActivityDTO:
     rating_avg: float | None = None
     reviews: list[UserReviewDTO] = field(default_factory=list)
     my_review: UserReviewDTO | None = None
+
+
+@dataclass(slots=True)
+class DeferredFileDTO:
+    """Файл вивантажених на диск відкладених частин (панель «Відкладені документи»)."""
+
+    name: str
+    parts: int
+    documents: int
+    size_bytes: int
+    created_at: datetime
+    partitions: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DeferredStateDTO:
+    """Відкладені частини й дії з ними (панель «Відкладені документи» в «Кузні»,
+    лише адміністратор, п. 4.4).
+
+    `overflow` — частин понад межу `limit`: джерела стоять на паузі, і
+    адміністратор обирає дію. `partitions` — по розділу: скільки частин і
+    документів чекає, коли відкладено найдавнішу. `discarded_pending` — ключі
+    очищених документів, чиї записи в індексі й графі ще чекають прибирання
+    (воно йде, щойно розділ документа знову доступний).
+    """
+
+    parts: int = 0
+    documents: int = 0
+    limit: int = 150
+    overflow: bool = False
+    partitions: list[dict[str, Any]] = field(default_factory=list)
+    files: list[DeferredFileDTO] = field(default_factory=list)
+    #: Тека файлів вивантаження; помилка — якщо тека зараз недоступна
+    spool: str = ""
+    spool_error: str | None = None
+    discarded_pending: int = 0
+
+
+@dataclass(slots=True)
+class DeferredActionDTO:
+    """Підсумок дії з відкладеним: dump — вивантаження на диск, restore —
+    повернення з диска, clear — очищення.
+
+    `skipped` — частини, яких дія не торкнулася: при вивантаженні й очищенні їх
+    тим часом повернув у чергу процес запису, при поверненні вони вже чекали.
+    `discarded_keys` — ключі очищених пригод, чиї проекції буде прибрано.
+    """
+
+    action: str
+    parts: int = 0
+    documents: int = 0
+    file: str | None = None
+    skipped: int = 0
+    discarded_keys: int = 0
+    state: DeferredStateDTO | None = None
 
 
 @dataclass(slots=True)

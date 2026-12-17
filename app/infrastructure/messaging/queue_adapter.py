@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 from typing import Any, AsyncIterator, Sequence
 
 from app.domain.errors import ResourceExhausted
-from app.domain.values import QueuedBatch
+from app.domain.values import DeferredPart, QueuedBatch
 from app.infrastructure.observability.resources import is_out_of_memory
 
 log = logging.getLogger("db.redis")
@@ -35,9 +35,35 @@ redis.call('XADD', KEYS[4], '*', 'documents', payload, 'attempt', ARGV[2])
 return 1
 """
 
+#: Вилучення частин адміністратором (вивантаження на диск, очищення) тим самим
+#: правилом: частина вилучається, лише якщо її ZREM прибрав саме цей виклик —
+#: частину, яку тим часом повернув у чергу процес запису, не зачіпає
+_REMOVE_SCRIPT = """
+local removed = {}
+for _, id in ipairs(ARGV) do
+  if redis.call('ZREM', KEYS[1], id) == 1 then
+    redis.call('HDEL', KEYS[2], id)
+    redis.call('HDEL', KEYS[3], id)
+    removed[#removed + 1] = id
+  end
+end
+return removed
+"""
+
+#: Повернення частини з диска: опис, документи й готовність — однією дією;
+#: частина, що вже чекає, не дублюється
+_RESTORE_SCRIPT = """
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[3])
+redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+return 1
+"""
+
 
 class QueueAdapter:
-    """Реалізує три порти: `EventPublisher`, `EventConsumer` і `DeferredQueue`.
+    """Реалізує чотири порти: `EventPublisher`, `EventConsumer`, `DeferredQueue`
+    і `DeferredArchive`.
 
     Один адаптер — вузькі контракти: джерела бачать лише публікацію,
     процес запису — читання й відкладення. Запис потоку — один пакет документів;
@@ -50,7 +76,9 @@ class QueueAdapter:
 
     Відкладені частини пакетів — документи недоступних розділів сховища —
     чекають поза потоком (п. 4.4): упорядкована множина з часом готовності
-    як вагою, тексти документів і опис частини — у двох хешах.
+    як вагою, тексти документів і опис частини — у двох хешах. Ключі
+    документів, які адміністратор відкинув (очищення відкладеного), чекають
+    прибирання проекцій у множині DISCARDED_KEY.
     """
 
     TOPIC_DOCUMENTS = "documents"
@@ -59,6 +87,7 @@ class QueueAdapter:
     DEFERRED_KEY = "queue:{}:deferred"
     DEFERRED_PAYLOAD_KEY = "queue:{}:deferred:payload"
     DEFERRED_META_KEY = "queue:{}:deferred:meta"
+    DISCARDED_KEY = "queue:{}:discarded"
     CLAIM_IDLE_MS = 60_000
     #: Як часто шукати завислі пакети, якщо нових немає
     CLAIM_INTERVAL_SECONDS = 5.0
@@ -176,6 +205,93 @@ class QueueAdapter:
     async def deferred_depth(self, topic: str) -> tuple[int, int]:
         metas = await self._client.hvals(self.DEFERRED_META_KEY.format(topic))
         return len(metas), sum(int(json.loads(raw).get("documents", 0)) for raw in metas)
+
+    # --- дії адміністратора з відкладеним (порт DeferredArchive, п. 4.4) ---
+
+    async def deferred_parts(self, topic: str, chunk: int = 20) -> AsyncIterator[list[DeferredPart]]:
+        """Знімок ключів відкладених частин, далі документи порціями по `chunk`:
+        увесь вміст відкладеного не опиняється в пам'яті процесу одночасно."""
+        keys = (self.DEFERRED_KEY.format(topic), self.DEFERRED_PAYLOAD_KEY.format(topic),
+                self.DEFERRED_META_KEY.format(topic))
+        ids = [_text(entry_id) for entry_id in await self._client.zrange(keys[0], 0, -1)]
+        step = max(1, chunk)
+        for start in range(0, len(ids), step):
+            batch = ids[start:start + step]
+            async with self._client.pipeline(transaction=False) as pipe:
+                pipe.zmscore(keys[0], batch)
+                pipe.hmget(keys[1], batch)
+                pipe.hmget(keys[2], batch)
+                scores, payloads, metas = await pipe.execute()
+            parts = []
+            for entry_id, due, payload, raw in zip(batch, scores, payloads, metas):
+                if due is None or payload is None:
+                    continue  # частину тим часом повернув у чергу процес запису
+                meta = json.loads(raw) if raw else {}
+                parts.append(DeferredPart(
+                    entry_id=entry_id, partitions=tuple(meta.get("partitions") or ()),
+                    attempt=int(meta.get("attempt", 1)), documents=int(meta.get("documents", 0)),
+                    payload=_text(payload), due=float(due), deferred_at=meta.get("deferred_at"),
+                    reason=str(meta.get("reason") or ""),
+                ))
+            if parts:
+                yield parts
+
+    async def remove_deferred(self, topic: str, entry_ids: Sequence[str]) -> list[str]:
+        """Атомарне вилучення частин (скрипт _REMOVE_SCRIPT)."""
+        if not entry_ids:
+            return []
+        removed = await self._client.eval(
+            _REMOVE_SCRIPT, 3,
+            self.DEFERRED_KEY.format(topic), self.DEFERRED_PAYLOAD_KEY.format(topic),
+            self.DEFERRED_META_KEY.format(topic), *entry_ids,
+        )
+        return [_text(entry_id) for entry_id in removed or []]
+
+    async def restore_deferred(self, topic: str, parts: Sequence[DeferredPart]) -> int:
+        """Частини з диска — знову у відкладених, готові «зараз»: процес запису
+        поверне їх у чергу в найближчому такті, якщо розділи доступні, і не
+        швидше, ніж черга має місце (п. 4.4). Готовність зростає на мікросекунду
+        від частини до частини: порядок повернення — порядок файла. Redis на
+        межі maxmemory — ResourceExhausted, а не аварія."""
+        now = time.time()
+        restored_at = datetime.now(timezone.utc).isoformat()
+        added = 0
+        try:
+            for position, part in enumerate(parts):
+                meta = json.dumps({
+                    "partitions": sorted(part.partitions), "attempt": part.attempt, "documents": part.documents,
+                    "reason": part.reason[:300], "deferred_at": part.deferred_at or restored_at,
+                    "restored_at": restored_at,
+                }, ensure_ascii=False)
+                added += int(await self._client.eval(
+                    _RESTORE_SCRIPT, 3,
+                    self.DEFERRED_KEY.format(topic), self.DEFERRED_PAYLOAD_KEY.format(topic),
+                    self.DEFERRED_META_KEY.format(topic), part.entry_id, part.payload, meta,
+                    repr(now + position * 1e-6),
+                ))
+        except Exception as error:
+            if is_out_of_memory(error):
+                raise ResourceExhausted("Redis відхилив повернення відкладених частин: пам'ять на межі maxmemory") \
+                    from error
+            raise
+        return added
+
+    async def discard_keys(self, topic: str, keys: Sequence[str]) -> int:
+        if not keys:
+            return 0
+        return int(await self._client.sadd(self.DISCARDED_KEY.format(topic), *keys))
+
+    async def discarded_keys(self, topic: str, limit: int) -> list[str]:
+        members = await self._client.srandmember(self.DISCARDED_KEY.format(topic), max(1, limit))
+        return [_text(member) for member in members or []]
+
+    async def forget_discarded(self, topic: str, keys: Sequence[str]) -> int:
+        if not keys:
+            return 0
+        return int(await self._client.srem(self.DISCARDED_KEY.format(topic), *keys))
+
+    async def discarded_count(self, topic: str) -> int:
+        return int(await self._client.scard(self.DISCARDED_KEY.format(topic)))
 
     async def _ensure_group(self, stream: str) -> None:
         """Група споживачів читає потік від початку: пакети, опубліковані до

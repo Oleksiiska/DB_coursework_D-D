@@ -10,6 +10,7 @@ import inspect
 
 from app.application import ports
 from app.application.commands import (
+    CleanDiscardedHandler,
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
     ConfigureReadRateHandler,
@@ -20,6 +21,7 @@ from app.application.commands import (
     LikeAdventureHandler,
     LoginHandler,
     LogoutHandler,
+    ManageDeferredHandler,
     ManageReplicationHandler,
     RebuildProjectionsHandler,
     MigrateDataHandler,
@@ -89,6 +91,8 @@ HANDLERS = {
     ports.GetSystemStateUseCase: GetSystemStateHandler,
     ports.ManageReplicationUseCase: ManageReplicationHandler,
     ports.RebuildProjectionsUseCase: RebuildProjectionsHandler,
+    ports.ManageDeferredUseCase: ManageDeferredHandler,
+    ports.CleanDiscardedUseCase: CleanDiscardedHandler,
 }
 
 

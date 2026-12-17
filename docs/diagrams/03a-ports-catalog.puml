@@ -23,7 +23,9 @@ interface CacheStore <<вихідний порт>> #D2EADF
 interface CharacterRepository <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredArchive <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DeferredSpool <<вихідний порт>> #D2EADF
 interface DocumentEraser <<вихідний порт>> #D2EADF
 interface DocumentSource <<вихідний порт>> #D2EADF
 interface EncounterRepository <<вихідний порт>> #D2EADF
@@ -39,6 +41,7 @@ interface MonsterRepository <<вихідний порт>> #D2EADF
 interface ResourceMonitor <<вихідний порт>> #D2EADF
 interface SearchIndex <<вихідний порт>> #D2EADF
 interface StorageHealth <<вихідний порт>> #D2EADF
+class FileDeferredSpool <<адаптер>> #E1E1E1
 class QueueAdapter <<адаптер>> #E1E1E1
 class FileDataQualityLog <<адаптер>> #E1E1E1
 class MemoryProbeAdapter <<адаптер>> #E1E1E1
@@ -58,6 +61,7 @@ class GeneratorSource <<адаптер>> #E1E1E1
 DocumentSource <|.. CrawlerSource
 DocumentSource <|.. CsvSource
 DataQualityLog <|.. FileDataQualityLog
+DeferredSpool <|.. FileDeferredSpool
 DocumentSource <|.. GeneratorSource
 GraphEraser <|.. GraphAdapter
 GraphPresence <|.. GraphAdapter
@@ -70,6 +74,7 @@ DocumentEraser <|.. MongoCrudRepository
 EncounterRepository <|.. MongoEncounterRepository
 MonsterRepository <|.. MongoMonsterRepository
 StorageHealth <|.. PartitionHealth
+DeferredArchive <|.. QueueAdapter
 DeferredQueue <|.. QueueAdapter
 EventConsumer <|.. QueueAdapter
 EventPublisher <|.. QueueAdapter
@@ -87,6 +92,7 @@ MongoCrudRepository <|-- MongoCharacterRepository
 MongoCrudRepository <|-- MongoEncounterRepository
 MongoCrudRepository <|-- MongoMonsterRepository
 CrudRepository <|-- MonsterRepository
+MongoAdventureRepository -[hidden]-> EventConsumer
 MongoAdventureRepository -[hidden]-> EventPublisher
 MongoAdventureRepository -[hidden]-> GraphEraser
 MongoAdventureRepository -[hidden]-> GraphPresence

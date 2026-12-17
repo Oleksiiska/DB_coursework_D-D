@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app.application.commands import (
+    CleanDiscardedHandler,
     ConfigureLogLevelHandler,
     ConfigureRateHandler,
     ConfigureReadRateHandler,
@@ -28,6 +29,7 @@ from app.application.commands import (
     LikeAdventureHandler,
     LoginHandler,
     LogoutHandler,
+    ManageDeferredHandler,
     ManageReplicationHandler,
     MigrateDataHandler,
     RebuildProjectionsHandler,
@@ -70,6 +72,7 @@ from app.domain.ports import (
     CharacterRepository,
     CrudRepository,
     DataQualityLog,
+    DeferredArchive,
     DeferredQueue,
     DocumentSource,
     EncounterRepository,
@@ -98,9 +101,16 @@ from app.domain.services import (
     ShardKeyService,
     VocabularyNormalizer,
 )
-from app.domain.values import PRIMARY_PARTITION, DocumentKind, SourceOrigin, StoreKind, zone_partition
+from app.domain.values import (
+    DEFERRED_LIMIT_FACTOR,
+    PRIMARY_PARTITION,
+    DocumentKind,
+    SourceOrigin,
+    StoreKind,
+    zone_partition,
+)
 from app.infrastructure.auth import RedisSessionStore, ScryptPasswordHasher
-from app.infrastructure.messaging import QueueAdapter
+from app.infrastructure.messaging import FileDeferredSpool, QueueAdapter
 from app.infrastructure.observability import (
     FileDataQualityLog,
     LoggingConfigurator,
@@ -204,6 +214,13 @@ class Settings:
     #: Межа глибини черги в пакетах і пауза перед повторною перевіркою (п. 4.8)
     queue_limit: int = 50
     queue_pause_ms: int = 100
+    #: Тека файлів, у які адміністратор вивантажує відкладені частини, коли їх
+    #: забагато (п. 4.4); у контейнері — /app/spool, змонтована з хоста
+    spool_dir: str = "./spool"
+    #: Скільки секунд процес після SIGTERM дописує поточну роботу (пакет запису),
+    #: перш ніж скасувати її: менше за паузу Docker до SIGKILL (10 с, для
+    #: процесу запису — stop_grace_period у docker-compose.cluster.yml)
+    shutdown_grace_seconds: int = 8
     #: Через скільки мілісекунд непідтверджений пакет забирає інший екземпляр
     #: процесу запису (повторна доставка, п. 4.4); для показу відмови шарда — менше
     queue_claim_idle_ms: int = 60000
@@ -335,6 +352,8 @@ class Adapters:
     replication: ReplicationControl | None = None
     #: Стовпцеве сховище аналітики (етап 16); None — не налаштоване
     analytics: AnalyticsStore | None = None
+    #: Дії адміністратора з відкладеним, коли його забагато (п. 4.4)
+    archive: DeferredArchive | None = None
     sources: dict[str, DocumentSource] = field(default_factory=dict)
 
 
@@ -374,6 +393,8 @@ class UseCases:
     sync_activity: SyncActivityHandler
     delete_data: DeleteDataHandler
     configure_shards: ConfigureShardLayoutHandler
+    #: Відкладені частини, коли їх забагато: вивантаження, повернення, очищення (п. 4.4)
+    manage_deferred: ManageDeferredHandler
     #: Стан системи, реплікація й міграції (етапи 16, 21)
     system_state: GetSystemStateHandler
     replication: ManageReplicationHandler
@@ -774,6 +795,7 @@ class Container:
             cluster=cluster,
             replication=ReplicationControlAdapter(cluster),
             analytics=self.analytics_store(),
+            archive=queue,
         )
 
     async def ensure_storage(self, adapters: Adapters) -> None:
@@ -811,7 +833,7 @@ class Container:
                 queue_limit=self._settings.queue_limit, default_rate=self._settings.default_rate,
                 deferred=adapters.deferred, partitions=self.partitions(),
                 monitor=self.resource_monitor(), policy=self.memory_policy(),
-                default_adaptive=bool(self._settings.generator_adaptive)),
+                default_adaptive=bool(self._settings.generator_adaptive), zones=s["shard_keys"].zones()),
             ingest=self.ingest_handler(adapters),
             configure_rate=ConfigureRateHandler(adapters.cache, default_rate=self._settings.default_rate,
                                                 monitor=self.resource_monitor(), policy=self.memory_policy(),
@@ -862,6 +884,7 @@ class Container:
                                               buffered=buffered),
             delete_data=DeleteDataHandler(self.purge_handler(adapters)),
             configure_shards=ConfigureShardLayoutHandler(adapters.shard_layout),
+            manage_deferred=self.manage_deferred_handler(adapters),
             system_state=self.system_state_handler(adapters),
             replication=ManageReplicationHandler(adapters.replication or ReplicationControlAdapter(
                 self.cluster_inspector())),
@@ -870,6 +893,24 @@ class Container:
         )
 
     # --- стан системи, міграції, стовпцеве сховище (етапи 16, 21) ---
+
+    @property
+    def deferred_limit(self) -> int:
+        """Межа відкладених частин: понад неї джерела стають на паузу (п. 4.4)."""
+        return self._settings.queue_limit * DEFERRED_LIMIT_FACTOR
+
+    def deferred_spool(self) -> FileDeferredSpool:
+        return FileDeferredSpool(self._settings.spool_dir)
+
+    def manage_deferred_handler(self, adapters: Adapters) -> ManageDeferredHandler:
+        """Дії адміністратора з відкладеним: черга Redis і тека файлів на диску."""
+        queue = adapters.archive or self.queue()
+        return ManageDeferredHandler(queue, adapters.deferred, self.deferred_spool(), limit=self.deferred_limit)
+
+    def clean_discarded_handler(self, adapters: Adapters) -> CleanDiscardedHandler:
+        """Прибирання проекцій очищених відкладених пригод (процес запису)."""
+        return CleanDiscardedHandler(adapters.archive or self.queue(), adapters.adventures,
+                                     adapters.indexes[DocumentKind.ADVENTURE], adapters.graph)
 
     def system_state_handler(self, adapters: Adapters) -> GetSystemStateHandler:
         return GetSystemStateHandler(
@@ -883,6 +924,7 @@ class Container:
                 "read_preference": self._settings.mongo_read_preference,
                 "accounts_store": "postgres" if self.accounts_in_postgres else "mongo",
                 "clickhouse": bool(self._settings.clickhouse_url),
+                "deferred_limit": self.deferred_limit,
             })
 
     def schema_migrators(self) -> list[Any]:

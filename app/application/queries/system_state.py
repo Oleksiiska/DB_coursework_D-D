@@ -185,7 +185,12 @@ class GetSystemStateHandler:
         elif lag is not None and lag > self.ANALYTICS_LAG_WARNING:
             problems.append(f"ClickHouse відстає від MongoDB на {lag:.0f} с")
         deferred = state.queue.get("deferred_documents") or 0
-        if deferred:
+        parts, limit = state.queue.get("deferred_parts") or 0, self._settings.get("deferred_limit")
+        if limit and parts > limit:
+            problems.append(f"відкладена черга переповнена: {parts} частин ({deferred} документів) при межі {limit} — "
+                            "джерела на паузі; оберіть дію в «Кузні» → «Відкладені документи»: вивантажити на диск "
+                            "або очистити")
+        elif deferred:
             problems.append(f"відкладено документів недоступних зон: {deferred}")
         problems.extend(self._load_problems(state))
         return problems

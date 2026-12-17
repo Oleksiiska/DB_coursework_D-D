@@ -6,6 +6,7 @@
 .pytest_cache
 .git
 logs
+spool
 docs
 tests
 tools

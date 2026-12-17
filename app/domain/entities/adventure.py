@@ -155,6 +155,10 @@ class Adventure:
             self.duration_hours is None or self.duration_hours > filters.max_duration_hours
         ):
             return False
+        if filters.min_duration_hours is not None and (
+            self.duration_hours is None or self.duration_hours < filters.min_duration_hours
+        ):
+            return False
         if filters.publication_language is not None and self.publication_language != filters.publication_language:
             return False
         if filters.year_from is not None and (self.published_year is None or self.published_year < filters.year_from):

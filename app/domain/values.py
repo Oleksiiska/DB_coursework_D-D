@@ -105,7 +105,10 @@ class SortOrder(str, Enum):
     RATING = "rating"
     REVIEWS = "reviews"
     YEAR = "year"
+    #: Тривалість: коротші спершу; DURATION_DESC — довші спершу, тож зміна
+    #: верхньої межі тривалості змінює й першу сторінку видачі
     DURATION = "duration"
+    DURATION_DESC = "duration_desc"
     #: Популярність за діями користувачів (блок K): поля індексу оновлюються
     #: пакетом раз на кілька секунд, а не на кожну подію (п. 4.4)
     LIKES = "likes"
@@ -219,9 +222,10 @@ class AdventureFilters:
     """Обмеження видачі пригод (групи запитів 2 і 6).
 
     Поля відповідають фільтрам інтерфейсу (таблиця 4.16): рівень
-    персонажів, кількість гравців, тривалість, система, складність, світ,
-    теги, безкоштовність, мова видання, рік. Потреба в додаткових книгах
-    правил не визначається (таблиця 1.5), тому такого фільтра немає.
+    персонажів, кількість гравців, тривалість (від і до), система,
+    складність, світ, теги, безкоштовність, мова видання, рік. Потреба в
+    додаткових книгах правил не визначається (таблиця 1.5), тому такого
+    фільтра немає.
     """
 
     level: int | None = None
@@ -232,6 +236,9 @@ class AdventureFilters:
     setting_id: str | None = None
     is_free: bool | None = None
     max_duration_hours: float | None = None
+    #: Нижня межа тривалості: «від 4 год» відсікає короткі пригоди, тож видача
+    #: «від 4» і «від 8» різна навіть без верхньої межі
+    min_duration_hours: float | None = None
     publication_language: str | None = None
     year_from: int | None = None
     year_to: int | None = None
@@ -652,6 +659,43 @@ PRIMARY_PARTITION = "primary"
 def zone_partition(zone_index: int) -> str:
     """Назва розділу зони: «zone1» для зони з індексом 0 — як у docker/mongo-init.js."""
     return f"zone{zone_index + 1}"
+
+
+#: Межа відкладених частин відносно межі черги: понад стільки частин джерела
+#: стають на паузу (зворотний тиск), а адміністратор отримує сповіщення про
+#: переповнення й обирає дію — вивантажити частини на диск чи очистити (п. 4.4)
+DEFERRED_LIMIT_FACTOR = 3
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredPart:
+    """Відкладена частина пакета — документи розділів, недоступних на момент запису.
+
+    `payload` — документи JSON-масивом саме в тому вигляді, в якому частину
+    відкладено: вивантаження на диск і повернення переносять його без розбору,
+    тож документ повертається в чергу байт у байт (з тією самою версією).
+    """
+
+    entry_id: str
+    partitions: tuple[str, ...]
+    attempt: int
+    documents: int
+    payload: str
+    due: float = 0.0
+    deferred_at: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SpoolFile:
+    """Файл вивантажених на диск відкладених частин (JSON Lines: рядок — частина)."""
+
+    name: str
+    parts: int
+    documents: int
+    size_bytes: int
+    created_at: datetime
+    partitions: tuple[str, ...] = ()
 
 
 # --------------------------------------------------------------------------

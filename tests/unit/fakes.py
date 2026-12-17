@@ -163,6 +163,10 @@ class InMemoryAdventureRepository(InMemoryRepository[Adventure]):
     async def count_by_shard(self) -> dict[str, int]:
         return {"shard1": len(self._items)}
 
+    async def count_by_zone(self, zones: Sequence[ZoneBounds]) -> dict[int, int | None]:
+        return {zone.index: None if zone.index in self.failing_zones
+                else sum(1 for a in self._items.values() if self._in_zone(a, zone)) for zone in zones}
+
     async def author_stats(self, author_ids: Sequence[str]) -> dict[str, dict]:
         stats: dict[str, dict] = {}
         for author_id in author_ids:

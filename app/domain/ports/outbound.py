@@ -30,6 +30,7 @@ from app.domain.values import (
     CatalogScope,
     ChangeBatch,
     DatabaseNode,
+    DeferredPart,
     DocumentKind,
     LogRecord,
     MemoryState,
@@ -52,6 +53,7 @@ from app.domain.values import (
     ShardLayout,
     SortOrder,
     SourceBatch,
+    SpoolFile,
     ZoneBounds,
     ZonePartial,
 )
@@ -114,6 +116,13 @@ class AdventureRepository(CrudRepository[Adventure], Protocol):
         динаміку й співвідношення шардів, а точні кількості для розділу 6 дає
         countDocuments за діапазоном shard_key кожної зони (п. 4.9).
         """
+        ...
+
+    async def count_by_zone(self, zones: Sequence[ZoneBounds]) -> dict[int, int | None]:
+        """Кількість документів кожної зони окремим запитом, який маршрутизатор
+        спрямовує лише на шард зони: підрахунок живих шардів, коли один шард
+        недоступний і $collStats (запит на всі шарди) відмовляє. None —
+        зону зараз не пораховано (її шард недоступний)."""
         ...
 
     async def author_stats(self, author_ids: Sequence[str]) -> dict[str, dict]:
@@ -437,6 +446,78 @@ class DeferredQueue(Protocol):
 
     async def deferred_depth(self, topic: str) -> tuple[int, int]:
         """Скільки частин і документів чекають відновлення розділів."""
+        ...
+
+
+@runtime_checkable
+class DeferredArchive(Protocol):
+    """Дії адміністратора з відкладеними частинами, коли їх стало забагато:
+    вивантажити на диск, повернути з диска, очистити (п. 4.4).
+
+    Окремий вузький порт: процесу запису й джерелам ці дії не потрібні.
+    Ключі відкинутих документів (очищення) чекають тут прибирання їхніх
+    проекцій — запису в індексі й графі, який шлях запису зробив раніше.
+    """
+
+    async def deferred_parts(self, topic: str, chunk: int = 20) -> AsyncIterator[list[DeferredPart]]:
+        """Усі відкладені частини з документами, порціями в порядку готовності;
+        частину, яку тим часом повернуто в чергу, пропускає."""
+        ...
+
+    async def remove_deferred(self, topic: str, entry_ids: Sequence[str]) -> list[str]:
+        """Атомарне вилучення частин; повертає ті, які справді вилучено (решту
+        тим часом повернув у чергу процес запису)."""
+        ...
+
+    async def restore_deferred(self, topic: str, parts: Sequence[DeferredPart]) -> int:
+        """Повернення частин у відкладені з готовністю «зараз»; частина, що вже
+        там є, не дублюється. Повертає кількість доданих."""
+        ...
+
+    async def discard_keys(self, topic: str, keys: Sequence[str]) -> int:
+        """Ключі відкинутих документів — до прибирання їхніх проекцій."""
+        ...
+
+    async def discarded_keys(self, topic: str, limit: int) -> list[str]:
+        """До `limit` ключів, що чекають прибирання (без вилучення)."""
+        ...
+
+    async def forget_discarded(self, topic: str, keys: Sequence[str]) -> int:
+        """Ключі, проекції яких уже прибрано."""
+        ...
+
+    async def discarded_count(self, topic: str) -> int:
+        ...
+
+
+@runtime_checkable
+class DeferredSpool(Protocol):
+    """Файли вивантажених відкладених частин на диску (JSON Lines)."""
+
+    @property
+    def location(self) -> str:
+        """Де лежать файли — для підказки адміністраторові."""
+        ...
+
+    async def save(self, parts: AsyncIterator[list[DeferredPart]]) -> SpoolFile | None:
+        """Запис порцій у новий файл; файл з'являється під своїм ім'ям лише
+        повністю записаним (тимчасове ім'я, fsync, перейменування). None — частин не було."""
+        ...
+
+    async def drop_parts(self, name: str, entry_ids: Sequence[str]) -> SpoolFile:
+        """Файл без частин, які вивантаження не вилучило з черги (їх тим часом
+        повернув у чергу процес запису) — щоб повернення не повторило їх."""
+        ...
+
+    async def files(self) -> list[SpoolFile]:
+        """Файли, які ще можна повернути, від новіших."""
+        ...
+
+    async def load(self, name: str, chunk: int = 20) -> AsyncIterator[list[DeferredPart]]:
+        ...
+
+    async def archive(self, name: str) -> None:
+        """Файл повернуто: він лишається на диску з позначкою й більше не пропонується."""
         ...
 
 

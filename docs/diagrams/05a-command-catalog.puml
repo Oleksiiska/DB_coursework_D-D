@@ -25,20 +25,25 @@ class ReaderWorker <<процес>> #FCE9B8
 class StorageCheck <<процес>> #FCE9B8
 class AdminController <<контролер>> #F1E0C0
 class AdminDataController <<контролер>> #F1E0C0
+class DeferredController <<контролер>> #F1E0C0
 class ShardController <<контролер>> #F1E0C0
+class CleanDiscardedHandler <<обробник>> #E2D8F3
 class ConfigureRateHandler <<обробник>> #E2D8F3
 class ConfigureReadRateHandler <<обробник>> #E2D8F3
 class ConfigureShardLayoutHandler <<обробник>> #E2D8F3
 class DeleteDataHandler <<обробник>> #E2D8F3
 class IngestDocumentHandler <<обробник>> #E2D8F3
+class ManageDeferredHandler <<обробник>> #E2D8F3
 class MonitorStorageHandler <<обробник>> #E2D8F3
 class PurgeDocumentsHandler <<обробник>> #E2D8F3
 class RebuildProjectionsHandler <<обробник>> #E2D8F3
+interface CleanDiscardedUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureReadRateUseCase <<вхідний порт>> #E2D8F3
 interface ConfigureShardLayoutUseCase <<вхідний порт>> #E2D8F3
 interface DeleteDataUseCase <<вхідний порт>> #E2D8F3
 interface IngestDocumentUseCase <<вхідний порт>> #E2D8F3
+interface ManageDeferredUseCase <<вхідний порт>> #E2D8F3
 interface MonitorStorageUseCase <<вхідний порт>> #E2D8F3
 interface PurgeDocumentsUseCase <<вхідний порт>> #E2D8F3
 interface RebuildProjectionsUseCase <<вхідний порт>> #E2D8F3
@@ -48,7 +53,9 @@ interface CacheEraser <<вихідний порт>> #D2EADF
 interface CacheStore <<вихідний порт>> #D2EADF
 interface CrudRepository <<вихідний порт>> #D2EADF
 interface DataQualityLog <<вихідний порт>> #D2EADF
+interface DeferredArchive <<вихідний порт>> #D2EADF
 interface DeferredQueue <<вихідний порт>> #D2EADF
+interface DeferredSpool <<вихідний порт>> #D2EADF
 interface DocumentEraser <<вихідний порт>> #D2EADF
 interface DocumentSource <<вихідний порт>> #D2EADF
 interface EventConsumer <<вихідний порт>> #D2EADF
@@ -70,17 +77,23 @@ class RateGovernor <<служба>> #D2EADF
 class ShadowReadPlanner <<служба>> #D2EADF
 class ShardKeyService <<служба>> #D2EADF
 class VocabularyNormalizer <<служба>> #D2EADF
+CleanDiscardedUseCase <|.. CleanDiscardedHandler
 ConfigureRateUseCase <|.. ConfigureRateHandler
 ConfigureReadRateUseCase <|.. ConfigureReadRateHandler
 ConfigureShardLayoutUseCase <|.. ConfigureShardLayoutHandler
 DeleteDataUseCase <|.. DeleteDataHandler
 IngestDocumentUseCase <|.. IngestDocumentHandler
+ManageDeferredUseCase <|.. ManageDeferredHandler
 MonitorStorageUseCase <|.. MonitorStorageHandler
 PurgeDocumentsUseCase <|.. PurgeDocumentsHandler
 RebuildProjectionsUseCase <|.. RebuildProjectionsHandler
 AdminController --> ConfigureRateUseCase
 AdminController --> "0..1" ConfigureReadRateUseCase
 AdminDataController --> DeleteDataUseCase
+CleanDiscardedHandler --> CrudRepository : [Adventure]
+CleanDiscardedHandler --> DeferredArchive
+CleanDiscardedHandler --> GraphEraser
+CleanDiscardedHandler --> IndexEraser
 ConfigureRateHandler --> CacheStore
 ConfigureRateHandler --> "0..1" MemoryPolicy
 ConfigureRateHandler --> "0..1" ResourceMonitor
@@ -98,6 +111,7 @@ CsvLoader --> EventPublisher
 CsvLoader --> "0..1" MemoryPolicy
 CsvLoader --> MetricsSink
 CsvLoader --> "0..1" ResourceMonitor
+DeferredController --> "0..1" ManageDeferredUseCase
 DeleteDataHandler --> PurgeDocumentsUseCase
 GeneratorWorker --> CacheStore
 GeneratorWorker --> DocumentSource
@@ -116,11 +130,15 @@ IngestDocumentHandler --> MetricsSink
 IngestDocumentHandler --> "*" SearchIndex : реєстр
 IngestDocumentHandler --> ShardKeyService
 IngestDocumentHandler --> VocabularyNormalizer
+IngestWorker --> "0..1" CleanDiscardedUseCase
 IngestWorker --> "0..1" DeferredQueue
 IngestWorker --> EventConsumer
 IngestWorker --> "0..1" EventPublisher
 IngestWorker --> IngestDocumentUseCase
 IngestWorker --> "0..1" StorageHealth
+ManageDeferredHandler --> DeferredArchive
+ManageDeferredHandler --> DeferredQueue
+ManageDeferredHandler --> DeferredSpool
 MonitorStorageHandler --> CacheStore
 MonitorStorageHandler --> StorageInspector
 PurgeDocumentsHandler --> "0..1" ActivityRepository

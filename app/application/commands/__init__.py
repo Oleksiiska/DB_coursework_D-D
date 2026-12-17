@@ -11,6 +11,7 @@ from app.application.commands.activity import (
 from app.application.commands.configure_log_level import ConfigureLogLevelHandler
 from app.application.commands.configure_rate import ConfigureRateHandler, ConfigureReadRateHandler
 from app.application.commands.configure_shards import ConfigureShardLayoutHandler
+from app.application.commands.deferred import CleanDiscardedHandler, ManageDeferredHandler
 from app.application.commands.ingest_document import IngestDocumentHandler
 from app.application.commands.migrations import MigrateDataHandler, MigrateSchemaHandler, first_accounts_migration
 from app.application.commands.monitor_storage import MonitorStorageHandler
@@ -20,6 +21,7 @@ from app.application.commands.replication import ManageReplicationHandler
 from app.application.commands.users import LoginHandler, LogoutHandler, RegisterUserHandler
 
 __all__ = [
+    "CleanDiscardedHandler",
     "ConfigureLogLevelHandler",
     "ConfigureRateHandler",
     "ConfigureReadRateHandler",
@@ -30,6 +32,7 @@ __all__ = [
     "LikeAdventureHandler",
     "LoginHandler",
     "LogoutHandler",
+    "ManageDeferredHandler",
     "ManageReplicationHandler",
     "MigrateDataHandler",
     "MigrateSchemaHandler",

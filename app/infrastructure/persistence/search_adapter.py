@@ -36,6 +36,7 @@ INDEX_DEFINITIONS: dict[str, dict[str, Any]] = {
             SortOrder.REVIEWS: [{"reviews_count": {"order": "desc", "missing": "_last"}}],
             SortOrder.YEAR: [{"published_year": {"order": "desc", "missing": "_last"}}],
             SortOrder.DURATION: [{"duration_hours": {"order": "asc", "missing": "_last"}}],
+            SortOrder.DURATION_DESC: [{"duration_hours": {"order": "desc", "missing": "_last"}}],
             SortOrder.LIKES: [{"likes_count": {"order": "desc", "missing": "_last"}}],
             SortOrder.DOWNLOADS: [{"downloads_count": {"order": "desc", "missing": "_last"}}],
         },
@@ -52,7 +53,8 @@ INDEX_DEFINITIONS: dict[str, dict[str, Any]] = {
         "text_fields": {"narrative_text": 1},
         "properties": index_properties("encounters"),
         "default_sort": [{"started_at": {"order": "desc"}}],
-        "sorts": {SortOrder.DURATION: [{"duration_seconds": {"order": "asc", "missing": "_last"}}]},
+        "sorts": {SortOrder.DURATION: [{"duration_seconds": {"order": "asc", "missing": "_last"}}],
+                  SortOrder.DURATION_DESC: [{"duration_seconds": {"order": "desc", "missing": "_last"}}]},
         "tag_aggregation": False,
     },
 }
@@ -343,7 +345,7 @@ class SearchIndexAdapter:
             term("is_free", spec.is_free)
             for tag in spec.tags:
                 term("tags", tag)
-            between("duration_hours", high=spec.max_duration_hours)
+            between("duration_hours", spec.min_duration_hours, spec.max_duration_hours)
             between("published_year", spec.year_from, spec.year_to)
         elif isinstance(spec, MonsterFilters):
             low, high = spec.challenge_bounds()

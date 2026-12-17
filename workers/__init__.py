@@ -15,6 +15,7 @@ import time
 from app.domain.errors import ResourceExhausted
 from app.domain.ports import DeferredQueue, EventPublisher, MetricsSink, ResourceMonitor
 from app.domain.services import MemoryPolicy
+from app.domain.values import DEFERRED_LIMIT_FACTOR
 
 #: Тема черги пакетів документів
 TOPIC = "documents"
@@ -54,8 +55,9 @@ class BackpressurePublisher:
     тривале насичення не засмічує журнал.
     """
 
-    #: Межа відкладених частин відносно межі черги
-    DEFERRED_FACTOR = 3
+    #: Межа відкладених частин відносно межі черги (правило предметної області):
+    #: понад неї адміністратор отримує сповіщення про переповнення й обирає дію
+    DEFERRED_FACTOR = DEFERRED_LIMIT_FACTOR
     RESUMED = {
         "queue": "черга нижче межі — публікацію відновлено",
         "deferred": "відкладених частин менше за межу — публікацію відновлено",

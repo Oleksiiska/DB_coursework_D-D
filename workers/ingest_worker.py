@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import logging
 import time
+from typing import AsyncIterator
 
-from app.application.ports import IngestDocumentUseCase
+from app.application.ports import CleanDiscardedUseCase, IngestDocumentUseCase
 from app.domain.ports import DeferredQueue, EventConsumer, EventPublisher, StorageHealth
+from app.domain.values import QueuedBatch
 
 log = logging.getLogger("ingest")
 
@@ -27,7 +29,13 @@ class IngestWorker:
     пакет, тож документи не губляться й не блокують запису в доступні
     розділи (п. 4.4). Фонове завдання раз на секунду повертає відкладені
     частини в чергу: одразу — якщо їхні розділи знову доступні, по одній
-    на розділ як перевірку — коли настав час спроби.
+    на розділ як перевірку — коли настав час спроби. Те саме завдання
+    прибирає записи індексу й графа для пригод, чиї відкладені частини
+    адміністратор очистив (CleanDiscardedUseCase), — щойно їхні зони доступні.
+
+    Коректна зупинка (`stop`, SIGTERM від `docker compose stop`): процес
+    дописує пакет, який уже обробляє, підтверджує його й виходить; якщо він
+    чекав на чергу, виходить одразу — нічого не обірвано посередині.
     """
 
     TOPIC = "documents"
@@ -48,6 +56,7 @@ class IngestWorker:
         health: StorageHealth | None = None,
         publisher: EventPublisher | None = None,
         queue_limit: int = 50,
+        cleanup: CleanDiscardedUseCase | None = None,
     ) -> None:
         self._consumer = consumer
         self._ingest = ingest
@@ -56,36 +65,84 @@ class IngestWorker:
         self._health = health
         self._publisher = publisher
         self._queue_limit = queue_limit
+        self._cleanup = cleanup
         self._running = False
+        self._stopping: asyncio.Event | None = None
+        #: Пакет, який зараз обробляється (None — процес чекає на чергу)
+        self.current_batch: str | None = None
 
     async def run(self) -> None:
         """Читання пакета, обробка, відкладення недоступного, підтвердження за `batch_id`."""
         self._running = True
-        releaser = asyncio.create_task(self._release_loop()) if self._deferred is not None else None
+        if self._stopping is None:
+            self._stopping = asyncio.Event()
+        background = asyncio.create_task(self._release_loop()) \
+            if self._deferred is not None or self._cleanup is not None else None
+        batches = self._consumer.consume(self.TOPIC, self._batch_size).__aiter__()
         try:
-            async for batch in self._consumer.consume(self.TOPIC, self._batch_size):
-                origins = sorted({f"{d.get('origin')}:{d.get('kind')}" for d in batch.documents})
-                try:
-                    report = await self._ingest.handle(batch.documents, ", ".join(origins) or "—")
-                    if report is not None and report.deferred:
-                        await self._defer(batch.batch_id, batch.attempt + 1, report.deferred,
-                                          report.deferred_partitions)
-                except Exception as error:  # noqa: BLE001 — пакет лишається непідтвердженим
-                    log.error("пакет %s не записано: %s", batch.batch_id, str(error) or type(error).__name__)
-                    await asyncio.sleep(self.FAILURE_PAUSE_SECONDS)
-                else:
-                    await self._consumer.acknowledge(self.TOPIC, batch.batch_id)
-                if not self._running:
+            while self._running:
+                batch = await self._next(batches)
+                if batch is None:
                     break
+                self.current_batch = batch.batch_id
+                try:
+                    await self._handle(batch)
+                finally:
+                    self.current_batch = None
         finally:
-            if releaser is not None:
-                releaser.cancel()
+            with contextlib.suppress(Exception):
+                await batches.aclose()
+            if background is not None:
+                background.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await releaser
+                    await background
 
     async def stop(self) -> None:
-        """Зупинка після завершення поточного пакета."""
+        """Зупинка після завершення поточного пакета; якщо пакета немає —
+        одразу, не чекаючи наступного з черги."""
         self._running = False
+        if self._stopping is None:
+            self._stopping = asyncio.Event()
+        self._stopping.set()
+
+    async def _next(self, batches: AsyncIterator[QueuedBatch]) -> QueuedBatch | None:
+        """Наступний пакет; None — черга скінченна й дочитана або попросили
+        зупинитися, поки процес чекав. Пакет, який черга вже видала, але який
+        збігся в часі із зупинкою, не відкидається: його теж буде дописано."""
+        assert self._stopping is not None
+        if self._stopping.is_set():
+            return None
+        getter = asyncio.create_task(self._pull(batches))
+        stopper = asyncio.create_task(self._stopping.wait())
+        try:
+            await asyncio.wait({getter, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopper.cancel()
+            if not getter.done():
+                getter.cancel()
+                await asyncio.wait({getter})
+        if getter.cancelled():
+            return None
+        return getter.result()
+
+    @staticmethod
+    async def _pull(batches: AsyncIterator[QueuedBatch]) -> QueuedBatch | None:
+        try:
+            return await batches.__anext__()
+        except StopAsyncIteration:
+            return None
+
+    async def _handle(self, batch: QueuedBatch) -> None:
+        origins = sorted({f"{d.get('origin')}:{d.get('kind')}" for d in batch.documents})
+        try:
+            report = await self._ingest.handle(batch.documents, ", ".join(origins) or "—")
+            if report is not None and report.deferred:
+                await self._defer(batch.batch_id, batch.attempt + 1, report.deferred, report.deferred_partitions)
+        except Exception as error:  # noqa: BLE001 — пакет лишається непідтвердженим
+            log.error("пакет %s не записано: %s", batch.batch_id, str(error) or type(error).__name__)
+            await asyncio.sleep(self.FAILURE_PAUSE_SECONDS)
+        else:
+            await self._consumer.acknowledge(self.TOPIC, batch.batch_id)
 
     async def _defer(self, batch_id: str, attempt: int, documents: list[dict], partitions: tuple[str, ...]) -> None:
         if self._deferred is None:
@@ -103,6 +160,11 @@ class IngestWorker:
                 await self.release_ready()
             except Exception as error:  # noqa: BLE001 — повернення повториться в наступному такті
                 log.warning("відкладені частини не повернуто в чергу: %s", error)
+            if self._cleanup is not None:
+                try:
+                    await self._cleanup.handle()
+                except Exception as error:  # noqa: BLE001 — прибирання повториться в наступному такті
+                    log.debug("проекції очищених пригод не прибрано: %s", error)
 
     async def release_ready(self) -> int:
         """Повертає в чергу частини, чиї розділи доступні: усі готові — якщо

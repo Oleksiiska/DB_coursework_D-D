@@ -19,11 +19,12 @@ COPY workers ./workers
 # Версійні міграції схем MongoDB, PostgreSQL і ClickHouse (етап 16)
 COPY migrations ./migrations
 
-# Непривілейований користувач. Каталог журналів у Compose монтується
-# з хоста, тож журнали лишаються після видалення контейнера.
+# Непривілейований користувач. Каталоги журналів і вивантажених відкладених
+# частин у Compose монтуються з хоста, тож файли лишаються після видалення
+# контейнера.
 RUN useradd --uid 1000 --create-home app \
-    && mkdir -p /app/logs \
-    && chown app:app /app/logs
+    && mkdir -p /app/logs /app/spool \
+    && chown app:app /app/logs /app/spool
 USER app
 
 ENV LOG_DIR=/app/logs

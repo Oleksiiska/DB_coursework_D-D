@@ -34,7 +34,7 @@ from app.domain.services import (
     ShardKeyService,
     VocabularyNormalizer,
 )
-from app.domain.values import AdventureFilters, DocumentKind
+from app.domain.values import AdventureFilters, DocumentKind, zone_partition
 
 log = logging.getLogger("ingest")
 
@@ -179,6 +179,8 @@ class IngestDocumentHandler:
             report.indexed += indexed
             report.graph_edges += edges
             await self._metrics.inc(f"ingest.saved.{kind.value}", saved)
+            if kind is DocumentKind.ADVENTURE:
+                await self._count_zones(entities, set(deferred.failed_keys) if deferred is not None else set())
             if deferred is not None:
                 keys = set(deferred.failed_keys)
                 report.deferred.extend(originals[key] for key in deferred.failed_keys if key in originals)
@@ -336,6 +338,21 @@ class IngestDocumentHandler:
         indexed = results[1] if kind.is_indexed else 0
         edges = results[-1] if graph_batch else 0
         return saved, indexed, edges, partial
+
+    async def _count_zones(self, adventures: list[Any], deferred: set[str]) -> None:
+        """Скільки пригод пакета записано й скільки відкладено в кожній зоні —
+        лічильники ingest.zone.saved.<зона> і ingest.zone.deferred.<зона>.
+        За ними «Кузня» показує, що живі шарди отримують свою частку запису,
+        поки документи недоступної зони відкладаються (п. 4.4)."""
+        counts: dict[str, int] = {}
+        for adventure in adventures:
+            key = adventure.shard_key or self._shard_keys.key_value(adventure.adventure_id)
+            zone = zone_partition(self._shard_keys.zone_of_key(key))
+            state = "deferred" if adventure.adventure_id in deferred else "saved"
+            name = f"ingest.zone.{state}.{zone}"
+            counts[name] = counts.get(name, 0) + 1
+        if counts:
+            await self._metrics.inc_many(counts)
 
     async def _after_write(self, kind: DocumentKind, entities: list[Any]) -> None:
         """Статистика заповненості полів, перевірка тегів за довідником і

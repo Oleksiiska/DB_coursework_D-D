@@ -124,6 +124,7 @@ m_processes_generator_worker --> m_domain_ports
 m_processes_generator_worker --> m_domain_services
 m_processes_ingest_worker --> m_application_ports
 m_processes_ingest_worker --> m_domain_ports
+m_processes_ingest_worker --> m_domain_values
 m_processes_launcher --> m_domain_values
 m_processes_launcher --> m_infrastructure_config
 m_processes_launcher --> m_processes_analytics_sync_worker
